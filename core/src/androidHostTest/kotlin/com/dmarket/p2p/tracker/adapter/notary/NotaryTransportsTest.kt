@@ -241,15 +241,26 @@ class NotaryTransportsTest {
         transport.shutdownOutput()
         assertEquals(EgressMessage.Fin(EgressChannel.CLIENT, 2), server.nextFrame().message)
 
-        // The Worker's FIN is the end of the stream, the session stays for the proof's tail.
-        server.sendBinary(EgressFrame(SESSION, EgressMessage.Fin(EgressChannel.CLIENT, 3)).encode())
-        assertEquals(-1, transport.read(buffer))
-
+        // Only our FIN went out, so nothing but the abort can end the socket.
         transport.close()
         assertTrue(server.disconnected.await(5, TimeUnit.SECONDS))
         assertEquals(1L, server.closeFrame.count, "the session is aborted, never closed with a close frame")
         assertNull(transport.closeCode, "our own abort is no dropped session")
         assertNull(failureOver(transport) as? ProofFailure.SessionClosed)
+    }
+
+    @Test
+    fun the_workers_fin_is_the_end_of_the_stream_once_its_tail_is_read() {
+        val server = worker()
+        val transport = ready(server)
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Data(EgressChannel.CLIENT, 0, byteArrayOf(4))).encode())
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Fin(EgressChannel.CLIENT, 1)).encode())
+
+        val buffer = ByteArray(4)
+        assertEquals(1, transport.read(buffer))
+        assertEquals(-1, transport.read(buffer))
+        transport.close()
+        assertTrue(server.disconnected.await(5, TimeUnit.SECONDS))
     }
 
     @Test
@@ -309,7 +320,7 @@ class NotaryTransportsTest {
         transport.close()
 
         // The session's own deadline runs from the connect: a Worker that never sends HELLO is unreachable.
-        val silent = egressConnectFailure(worker(), timeoutMs = 300)
+        val silent = egressConnectFailure(worker(), timeoutMs = 1_000)
         assertIs<NotaryConnectException>(silent)
         assertTrue("before HELLO: timeout" in silent.message.orEmpty())
     }

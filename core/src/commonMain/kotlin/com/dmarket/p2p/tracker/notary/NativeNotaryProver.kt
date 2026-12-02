@@ -63,8 +63,8 @@ data class ProofTraffic(val bytesSent: Long = 0, val bytesReceived: Long = 0)
 
 /**
  * The mobile [NotaryProver]: the steam-provenance C ABI through a platform's [engine] (Android: JNI, OkHttp's
- * WebSocket to the notary or, with `transport = "egress"`, to the Worker frontend; TCP to Steam). Everything but the connections and the bridge calls is here, so it is the
- * same on every platform and tested with a fake engine.
+ * WebSocket to the notary or, with `transport = "egress"`, to the Worker frontend; TCP to Steam). Everything but the
+ * connections and the bridge calls is here, so it is the same on every platform and tested with a fake engine.
  *
  * Per proof, in order, each a [ProofFailure] thrown as [HostedProofException] (the loop's `ProofFailed` reason is
  * its summary, so a refusal naming its online budget still teaches the loop):

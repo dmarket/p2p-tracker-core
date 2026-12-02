@@ -422,7 +422,8 @@ under one lock and waits on its own condition, woken by `onChange`.
   `Sec-WebSocket-Protocol: tlsn.notary.egress.v1, bearer.<DMarket token>` and returns once the Worker sent HELLO
   (the web's `whenReady()`), within the 30 s connect timeout. A refused upgrade keeps its status (401 →
   `UpgradeRefused`); no answer, another selected subprotocol, or a session that ends before HELLO is
-  `NotaryUnreachable`. Both are failures before a notary session, so the update permit does not count them.
+  `NotaryUnreachable`. The update permit counts neither: this assumes the Worker spends no notary session before
+  its HELLO (not yet checked against a live Worker).
 - `read` blocks until the session has bytes (it credits what it hands out), `write` until the bytes went out as DATA,
   `shutdownOutput` sends FIN, `close` aborts the session and cancels the socket. Every wait is bounded by the
   session's deadline (240 s from the connect, or HELLO + the Worker's lifetime when shorter), which fails the
