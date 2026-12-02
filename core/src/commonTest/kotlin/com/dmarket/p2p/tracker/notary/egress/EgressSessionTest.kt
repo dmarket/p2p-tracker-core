@@ -17,12 +17,19 @@ class EgressSessionTest {
 
     private class FakeSocket(override var protocol: String? = Egress.SUBPROTOCOL) : EgressSocket {
         val sent = mutableListOf<ByteArray>()
+        var last: ByteArray? = null
+        var keep = true
         var accepting = true
         var closed = false
         var aborted = false
         var session: EgressSession? = null
 
-        override fun send(message: ByteArray): Boolean = accepting.also { if (it) sent += message.copyOf() }
+        override fun send(message: ByteArray): Boolean = accepting.also {
+            if (it) {
+                last = message
+                if (keep) sent += message.copyOf()
+            }
+        }
 
         // Both report the close back synchronously, as a real socket may.
         override fun close() {
@@ -221,6 +228,49 @@ class EgressSessionTest {
         assertNull(io.failure)
         io.onMessage(frame(5, offset, byteArrayOf(1)))
         assertEquals(EgressFailure.INVALID_FRAME, io.failure)
+    }
+
+    @Test
+    fun writingBeyondTheClientCeilingFails() {
+        val (ws, io) = pair(timeoutMs = Egress.MAX_LIFETIME_MS, lifetimeMs = Egress.MAX_LIFETIME_MS)
+        ws.keep = false // 256 MiB of frames would not fit in a list
+        val chunk = ByteArray(Egress.MAX_QUEUED_BYTES)
+        var end = 0L
+        while (end < Egress.MAX_CLIENT_BYTES) {
+            end = io.write(chunk)
+            while (!io.isSent(end)) {
+                val last = ws.last!!
+                io.onMessage(frame(7, u64At19(last) + last.size - 27))
+            }
+        }
+        assertEquals(Egress.MAX_CLIENT_BYTES, end)
+        assertNull(io.failure)
+        assertFailsWith<EgressException> { io.write(byteArrayOf(1)) }.also { assertEquals(EgressFailure.LIMIT, it.failure) }
+    }
+
+    @Test
+    fun theTailOutlivesTheDeadlineAfterAnOrderlyClose() {
+        val (ws, io) = pair(timeoutMs = 20)
+        io.onMessage(frame(5, 0, byteArrayOf(4, 5, 6)))
+        io.onMessage(frame(6, 3))
+        io.onClosed()
+        time += 21.milliseconds
+        assertFalse(io.expireIfDue())
+        assertContentEquals(byteArrayOf(4, 5, 6), io.readAll())
+        assertEquals(-1, io.read(ByteArray(8)))
+        assertNull(io.failure)
+        assertFalse(ws.aborted)
+    }
+
+    @Test
+    fun aZeroLengthReadSendsNoCredit() {
+        val (ws, io) = pair()
+        io.onMessage(frame(5, 0, byteArrayOf(1, 2)))
+        assertEquals(0, io.read(ByteArray(8), 0, 0))
+        assertEquals(0, ws.tags().count { it == 7 })
+        assertEquals(2, io.read(ByteArray(8)))
+        assertEquals(1, ws.tags().count { it == 7 })
+        assertNull(io.failure)
     }
 
     @Test

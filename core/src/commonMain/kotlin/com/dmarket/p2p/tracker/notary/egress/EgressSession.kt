@@ -86,9 +86,12 @@ internal class EgressSession(
     /** Time left before the deadline, zero once it has passed. */
     fun remaining(): Duration = (-deadline.elapsedNow()).coerceAtLeast(Duration.ZERO)
 
-    /** Fails the session with [EgressFailure.TIMEOUT] once the deadline has passed; `true` when it has failed. */
+    /**
+     * Fails the session with [EgressFailure.TIMEOUT] once the deadline has passed; `true` when it has failed. A socket
+     * closed after the server's FIN ended orderly: the deadline no longer applies and the tail stays readable.
+     */
     fun expireIfDue(): Boolean {
-        if (failure == null && deadline.hasPassedNow()) fail(EgressFailure.TIMEOUT)
+        if (failure == null && !closed && deadline.hasPassedNow()) fail(EgressFailure.TIMEOUT)
         return failure != null
     }
 
@@ -127,6 +130,7 @@ internal class EgressSession(
         check()
         if (queued == 0) return if (finReceived) -1 else 0
         val n = minOf(queued, length)
+        if (n == 0) return 0 // an unchanged CREDIT is terminal for the peer
         val first = minOf(n, Egress.WINDOW - position)
         ring.copyInto(buffer, offset, position, position + first)
         ring.copyInto(buffer, offset + first, 0, n - first)
