@@ -211,6 +211,7 @@ fun createBrowserLoop(
         surface = RuntimeSurface.WebChrome,
         mode = TrackerMode.Background,
         tunables = config,
+        unansweredCreateGrace = HeadlessTracker.UNANSWERED_CREATE_GRACE,
     )
     return TradeTrackerCore(GameRegistry.v1(config.game)).createLoop(
         config = loopConfig,

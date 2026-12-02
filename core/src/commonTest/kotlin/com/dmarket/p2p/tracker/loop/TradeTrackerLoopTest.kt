@@ -6925,6 +6925,36 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_respawned_worker_settles_a_held_create_long_before_the_next_heartbeat() = runTest {
+        val clock = FakeClock()
+        val claims = PersistedDealWriteClaimStore()
+        val loopState = InMemoryLoopStateStore()
+        val reader = FakeSteamReadClient()
+        val mp = createLease(createDirective()).apply { heartbeatResponse = heartbeatResponse.copy(ttlSeconds = 3600) }
+        fun worker() = loop(
+            marketplace = mp,
+            creator = FakeSteamOfferCreator(result = unanswered),
+            reader = reader,
+            claims = claims,
+            loopState = loopState,
+            clock = clock,
+            directivesEnabled = true,
+            unansweredCreateGrace = 2.minutes,
+        )
+        worker().runOnce()
+        mp.heartbeatResponse = mp.heartbeatResponse.copy(directives = emptyList())
+        reader.sentOffers = listOf(sentOffer(createdAt = clock.now()))
+        clock.advance(3.minutes)
+
+        // The next worker has no tracking list and its heartbeat is an hour away.
+        worker().runOnce()
+
+        val outcome = mp.directiveOutcomes.single()
+        assertEquals(DirectiveStatus.NEEDS_CONFIRMATION to OfferId("offer-77"), outcome.status to outcome.steamOfferId)
+        assertEquals(ClaimPhase.COMPLETED, claims.all().single().phase)
+    }
+
+    @Test
     fun past_the_create_deadline_nothing_is_read_or_reported() = runTest {
         val clock = FakeClock()
         val observer = RecordingEventObserver()

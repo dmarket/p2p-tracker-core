@@ -1092,6 +1092,11 @@ class TradeTrackerLoop(
         return UnansweredCreate(partner, directive.assetIds.toSet(), directive.deadline)
     }
 
+    /** Whether a create Steam did not answer is held for [reconcileUnansweredCreates] to settle. */
+    private suspend fun holdsUnansweredCreate(): Boolean = config.unansweredCreateGrace != null &&
+        directivesEnabled &&
+        claims.all().any { it.phase == ClaimPhase.IN_FLIGHT && it.unanswered != null }
+
     /** What a create whose answer is this offer, found among the account's sent offers, produced. */
     private fun SteamSentOffer.createResult(): CreateOfferResult =
         if (state == STEAM_OFFER_NEEDS_CONFIRMATION) CreateOfferResult.NeedsConfirmation(offerId) else CreateOfferResult.Created(offerId)
@@ -1650,9 +1655,16 @@ class TradeTrackerLoop(
         // DMarket logout is surfaced by the host's cookie watch (a forced heartbeat marks the
         // schedule due) or, at the latest, by the next due heartbeat.
         val cached = lastActiveTracking
+
         // A changed Steam session state is news for DMarket, but not while a refused DMarket credential is backed off.
-        val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) ||
-            (consecutiveAuthFailures == 0 && steamSessionResendAt.let { it == null || clock.now() >= it } && steamSessionChangedSinceSent())
+        suspend fun sessionNews() = consecutiveAuthFailures == 0 &&
+            steamSessionResendAt.let { it == null || clock.now() >= it } &&
+            steamSessionChangedSinceSent()
+
+        // A respawned worker would idle to the next heartbeat (up to an hour) past the claim's TTL: a held create needs
+        // a cycle that reads the sent offers, and only a heartbeat gives a cache-less instance one.
+        suspend fun heldCreate() = consecutiveAuthFailures == 0 && cached == null && holdsUnansweredCreate()
+        val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) || sessionNews() || heldCreate()
         val action = CyclePolicy.decide(heartbeatDue, hasTrackingList = cached != null)
         if (action == CycleAction.IDLE) return@withLock TickOutcome.EMPTY
         // Backing off a refused credential: until the retry is due the cycle does nothing, so the watch pass on a
