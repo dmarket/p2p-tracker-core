@@ -1545,8 +1545,14 @@ class TradeTrackerLoop(
      */
     private var mismatchTokenSteamId: SteamId? = null
 
-    /** Records a resolved wrong-account verdict in memory + store, skipping an unchanged write. */
+    /**
+     * Records a resolved wrong-account verdict in memory + store, skipping an unchanged write. With the session in the
+     * core's vault ([LoopConfig.steamSessionInVault]) only the verdict is kept of another account: its cached token is
+     * dropped (owner's decision 2026-12-02), on every verdict, since the wrong-account guard keeps such a session off
+     * the credential path anyway.
+     */
     private suspend fun setMismatchTokenSteamId(tokenSteamId: SteamId?) {
+        if (tokenSteamId != null && config.steamSessionInVault) credentials.dropCachedCredential(tokenSteamId)
         if (mismatchTokenSteamId == tokenSteamId) return
         mismatchTokenSteamId = tokenSteamId
         runCatching { loopState.setSteamMismatchTokenId(tokenSteamId?.value) }
@@ -1883,9 +1889,9 @@ class TradeTrackerLoop(
 
     /**
      * The Steam session's state as the app shows it (`TrackerState.steamSession`) and the mobile heartbeat sends it,
-     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to (an
-     * expired one Steam would re-mint is not gone: the expected account's reads `NEEDS_REFRESH`, another's
-     * `OTHER_ACCOUNT`);
+     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to (on
+     * mobile an expired one is not gone: another account's reads `OTHER_ACCOUNT`, the expected account's
+     * `NEEDS_REFRESH` while Steam can re-mint it);
      * otherwise a wrong-account verdict ([linkedSteamIdMismatch]) or a session not the linked account's reads
      * [SteamWebSessionState.OTHER_ACCOUNT]. A verdict about a token the core's own session no longer names (a new
      * session was imported since) does not count: the next cycle judges the new one. No network.

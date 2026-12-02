@@ -17,14 +17,15 @@ enum class SteamWebSessionState {
      * The session is still usable but inside the refresher's headroom (or its token is unreadable), so
      * this is the window in which it must be renewed. Renewal is retried on every cycle in this window:
      * each attempt is a real chance, and the window itself bounds the retries. On mobile also an expired
-     * token with `steamRefresh_steam` that Steam has not refused: re-minted, at most once per
-     * `remintRetryAfter` after a temporary failure.
+     * token of the expected account with `steamRefresh_steam` that Steam has not refused: re-minted, after a
+     * temporary failure on a backoff (30 s doubling to 10 min).
      */
     NEEDS_REFRESH,
 
     /**
      * The session is perfectly healthy — but it belongs to a **different Steam account** than the
-     * credential the caller is asking about.
+     * credential the caller is asking about. On mobile also an expired session of another account, whatever its
+     * cookies: it is not re-minted, and only this verdict is kept of it.
      *
      * Its own state rather than a flavour of [GONE] or [NEEDS_REFRESH] because neither of their remedies
      * applies: there is nothing to renew and nothing to mint (the session is fine), and telling the user to
@@ -39,7 +40,8 @@ enum class SteamWebSessionState {
      * refresher will not re-mint it. On the web every expired token reads so: the loop asks Steam for one mint
      * per episode and otherwise waits for the host's sign-in. A mobile refresher re-mints an expired token from
      * `steamRefresh_steam` (an expired one with that cookie reads [NEEDS_REFRESH]), so there `GONE` means no
-     * refresh cookie, or Steam refused that token's re-mint (`success:false`, 401/403). No request is worth
+     * refresh cookie, or Steam refused that token's re-mint (`success:false`, 401/403); an expired session of
+     * another account reads [OTHER_ACCOUNT] there either way. No request is worth
      * spending here: the host prompts for a sign-in.
      *
      * This KDoc once said Steam answers any expired session `InvalidParam` (`{"success":false,"error":8}`) even

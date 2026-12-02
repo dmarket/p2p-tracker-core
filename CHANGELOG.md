@@ -20,7 +20,7 @@ GitHub Release.
 
 ### Fixed
 
-- Mobile: a Steam session whose access token expired while the app was idle is renewed from the Steam refresh cookie, on the app's return and on the next cycle, instead of reading `GONE` and asking the user to sign in to Steam again; `GONE` now means no refresh cookie, or Steam refused it. Such an expired session of another account now reads `OTHER_ACCOUNT` (DMA-662).
+- Mobile: a Steam session whose access token expired while the app was idle is renewed from the Steam refresh cookie, on the app's return and on the next cycle, instead of reading `GONE` and asking the user to sign in to Steam again; `GONE` now means no refresh cookie, or Steam refused it. An expired session of another account now reads `OTHER_ACCOUNT`, with or without a refresh cookie (DMA-662).
 
 ## [1.5.0-beta] - 2026-11-26
 

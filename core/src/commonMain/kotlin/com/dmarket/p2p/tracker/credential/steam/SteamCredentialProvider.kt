@@ -241,6 +241,11 @@ class SteamCredentialProvider(
         }
     }
 
+    /** Drops the cached credential when it is [steamId]'s: the wrong-account verdict keeps no token of that account. */
+    suspend fun dropCachedCredential(steamId: SteamId) = mutex.withLock {
+        if (vault.readSteamCredential()?.subjectSteamId == steamId) vault.clearSteamCredential()
+    }
+
     /** [SteamSessionRefresher.sessionState] with the port's fail-open contract enforced locally. No network. */
     suspend fun sessionState(expectedSteamId: SteamId? = null): SteamWebSessionState =
         runCatching { sessionRefresher.sessionState(expectedSteamId) }.getOrDefault(SteamWebSessionState.ALIVE)
