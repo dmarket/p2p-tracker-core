@@ -148,6 +148,21 @@ class HeaderSessionSteamWritersTest {
     }
 
     @Test
+    fun a_create_refused_with_a_str_error_ending_in_eresult_16_reads_as_unanswered() = runTest {
+        val body = """{"strError":"There was an error sending your trade offer.  Please try again later. (16)"}"""
+        for (status in listOf(HttpStatusCode.OK, HttpStatusCode.InternalServerError)) {
+            val creator = HeaderSessionSteamOfferCreator(
+                createHttpClient(engine(mutableListOf()) { respond(body, status, json) }),
+                sessionId = "s",
+            )
+            val result = assertIs<CreateOfferResult.Failed>(creator.createOffer(credential, draft), "$status")
+            assertEquals(SteamOfferWire.CREATE_TIMEOUT, result.error)
+        }
+        val midText = SteamOfferWire.createRefusal(500, """{"strError":"Error (16) happened later"}""")
+        assertTrue(midText.error != SteamOfferWire.CREATE_TIMEOUT, midText.error)
+    }
+
+    @Test
     fun a_cancel_posts_the_fixed_url_with_the_session_headers() = runTest {
         val seen = mutableListOf<HttpRequestData>()
         val canceller = HeaderSessionSteamOfferCanceller(

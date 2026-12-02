@@ -21,9 +21,11 @@ GitHub Release.
 ### Changed
 
 - Every `create_offer` now reads the account's sent offers first, on the extension and in the headless package too, and reports a found offer to the same partner with exactly the directive's assets instead of sending a second one; while that read fails, the create waits for the next serve. A host that builds its own loop with `TradeTrackerCore.createLoop` must pass a `SteamReadClient` that implements `sentOffers`, or no create is sent, and `SteamWriteConfig.bindLookbackMarginMs` now defaults to 125 min (DMA-1022).
+- Extension: a `create_offer` Steam did not answer is now held and checked against the account's sent offers, so an offer Steam made despite the timeout is reported with its id instead of `failed`. Every create that fails without Steam's answer (offline, `failed to fetch`) is held up to 2 minutes before it is reported `failed` (DMA-1117).
 
 ### Fixed
 
+- A create that Steam answers with a `strError` ending in `(16)` and no `success` is now read as unanswered, like `{"success":16}`, instead of being reported as `failed` (DMA-1117).
 - Mobile: a Steam session whose access token expired while the app was idle is renewed from the Steam refresh cookie, on the app's return and on the next cycle, instead of reading `GONE` and asking the user to sign in to Steam again; `GONE` now means no refresh cookie, or Steam refused it. An expired session of another account now reads `OTHER_ACCOUNT`, with or without a refresh cookie (DMA-662).
 
 ## [1.5.0-beta] - 2026-11-26
