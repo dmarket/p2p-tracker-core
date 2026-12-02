@@ -207,6 +207,23 @@ class EgressSessionTest {
     }
 
     @Test
+    fun receivingBeyondTheClientCeilingFails() {
+        val (_, io) = pair(timeoutMs = Egress.MAX_LIFETIME_MS, lifetimeMs = Egress.MAX_LIFETIME_MS)
+        val data = frame(5, 0, ByteArray(Egress.MAX_DATA))
+        val buffer = ByteArray(Egress.MAX_DATA)
+        var offset = 0L
+        while (offset < Egress.MAX_CLIENT_BYTES) {
+            for (i in 0 until 8) data[19 + i] = (offset ushr (56 - 8 * i)).toByte()
+            io.onMessage(data)
+            assertEquals(Egress.MAX_DATA, io.read(buffer))
+            offset += Egress.MAX_DATA
+        }
+        assertNull(io.failure)
+        io.onMessage(frame(5, offset, byteArrayOf(1)))
+        assertEquals(EgressFailure.INVALID_FRAME, io.failure)
+    }
+
+    @Test
     fun resetIsTerminal() {
         val (ws, io) = pair()
         io.onMessage(frame(8))
