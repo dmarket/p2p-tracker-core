@@ -6,6 +6,8 @@ import com.dmarket.p2p.tracker.game.GameAdapter
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.steam.SteamCredential
+import com.dmarket.p2p.tracker.notary.egress.checkEgressUrl
+import com.dmarket.p2p.tracker.notary.egress.egressSubprotocols
 import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.port.notary.NoSteamProofCookieSource
 import com.dmarket.p2p.tracker.port.notary.NotaryProver
@@ -61,17 +63,17 @@ data class ProofTraffic(val bytesSent: Long = 0, val bytesReceived: Long = 0)
 
 /**
  * The mobile [NotaryProver]: the steam-provenance C ABI through a platform's [engine] (Android: JNI, OkHttp's
- * WebSocket to the notary, TCP to Steam). Everything but the connections and the bridge calls is here, so it is the
+ * WebSocket to the notary or, with `transport = "egress"`, to the Worker frontend; TCP to Steam). Everything but the connections and the bridge calls is here, so it is the
  * same on every platform and tested with a fake engine.
  *
  * Per proof, in order, each a [ProofFailure] thrown as [HostedProofException] (the loop's `ProofFailed` reason is
  * its summary, so a refusal naming its online budget still teaches the loop):
- *  - a kind outside [NotaryConfig.enabledReads], Worker egress, or no native library for this device:
- *    [ProofFailure.NotStarted];
+ *  - a kind outside [NotaryConfig.enabledReads], or no native library for this device: [ProofFailure.NotStarted];
  *  - at most [maxConcurrency] proofs run at once; a further one waits for a permit;
  *  - once it holds the permit, a Steam token with less than [minTokenLifetime] left:
  *    [ProofFailure.NotStarted] with [PROOF_TOKEN_EXPIRING_REASON], as in [HostedNotaryProver];
- *  - no DMarket session for the notary, or a read whose credentials are missing: [ProofFailure.NotStarted];
+ *  - no DMarket session for the notary, a read whose credentials are missing, or (egress) a Worker URL or token
+ *    `tlsn.notary.egress.v1` refuses: [ProofFailure.NotStarted], before any connection;
  *  - the issuance, over [NotaryConfig.mode] (`mpc`: notary + Steam connections; `proxy`: the notary only), within
  *    [deadline]: past it, [ProofFailure.ProverKilled] with [KillCause.SESSION_DEADLINE];
  *  - its outcome through [ProofFailures.classify]: a refused upgrade, an unreachable notary, a version mismatch, a
@@ -123,14 +125,19 @@ class NativeNotaryProver(
     @OptIn(ExperimentalEncodingApi::class)
     override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission {
         if (kind !in config.enabledReads) notStarted("$kind is not in NotaryConfig.enabledReads, so no proof may be spent on it")
-        if (config.transport != "direct") notStarted("the native prover has no Worker egress transport")
         engine.unavailableReason()?.let(::notStarted)
         return gate.withPermit {
             // Checked once the permit is held: a proof that queued behind another one is older by then.
             if (credential.expiresAt - clock.now() < minTokenLifetime) notStarted(PROOF_TOKEN_EXPIRING_REASON)
             val request = try {
                 val subject = credential.subjectSteamId
-                prepareProveRequest(config, tokenProvider, mapper, adapter, cookies, binding, kind, subject, credential.token)
+                prepareProveRequest(config, tokenProvider, mapper, adapter, cookies, binding, kind, subject, credential.token).also {
+                    // Refused here, not by the engine: a failure there would read as a spent notary session.
+                    if (it.transport == "egress") {
+                        checkEgressUrl(it.notaryUrl)
+                        egressSubprotocols(it.notaryToken)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -147,6 +154,7 @@ class NativeNotaryProver(
                 body = request.proverHttpRequest().body?.encodeToByteArray(),
                 policy = nativePolicyJson(request.spec.proverRevealPolicy()),
                 deadline = deadline,
+                transport = request.transport,
             )
             val outcome = issue(binding.dealId, issuance)
             val presentation = outcome.presentation

@@ -16,7 +16,7 @@ GitHub Release.
 
 ### Added
 
-- Android: the core now carries an internal client of the Worker egress protocol `tlsn.notary.egress.v1`; native proofs do not use it yet and no public API changed.
+- Android: native proofs in proxy mode reach the notary through the Worker frontend when `NotaryConfig.transport` is `"egress"`, as the web prover does; `notaryUrl` is then the Worker's WSS address.
 
 ### Changed
 

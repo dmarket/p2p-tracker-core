@@ -94,6 +94,7 @@ class NativeNotaryProverTest {
         assertEquals(Base64.encode(PRESENTATION), proof.proofPayload)
         val issuance = engine.issued.single()
         assertEquals(IssuanceMode.MPC, issuance.mode)
+        assertEquals("direct", issuance.transport)
         assertEquals(NOTARY_TOKEN, issuance.notaryToken)
         assertEquals("tlsn.notary.v2", issuance.subprotocol)
         assertEquals("api.steampowered.com", issuance.targetHost)
@@ -116,8 +117,42 @@ class NativeNotaryProverTest {
 
         val issuance = engine.issued.single()
         assertEquals(IssuanceMode.PROXY, issuance.mode)
+        assertEquals("direct", issuance.transport)
         val config = Json.parseToJsonElement(issuance.config).jsonObject
         assertTrue("proxy" in config && "mpc" !in config)
+    }
+
+    @Test
+    fun worker_egress_in_proxy_mode_reaches_the_engine_with_the_worker_url_and_mpc_with_egress_is_refused() = runTest {
+        val engine = FakeEngine()
+        val config = NotaryConfig(mode = "proxy", transport = "egress", notaryUrl = WORKER_URL)
+
+        val proof = prover(engine, config).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential())
+
+        assertEquals(Base64.encode(PRESENTATION), proof.proofPayload)
+        val issuance = engine.issued.single()
+        assertEquals("egress", issuance.transport)
+        assertEquals(IssuanceMode.PROXY, issuance.mode)
+        assertEquals(WORKER_URL, issuance.notaryUrl)
+        assertEquals(NOTARY_TOKEN, issuance.notaryToken)
+        assertTrue("proxy" in Json.parseToJsonElement(issuance.config).jsonObject)
+        assertFailsWith<IllegalArgumentException> { NotaryConfig(mode = "mpc", transport = "egress", notaryUrl = WORKER_URL) }
+    }
+
+    @Test
+    fun an_egress_url_or_token_the_worker_protocol_refuses_starts_no_proof_and_names_neither() = runTest {
+        val engine = FakeEngine()
+        val plain = NotaryConfig(mode = "proxy", transport = "egress", notaryUrl = "ws://worker.example/notary/egress/v1")
+        val badUrl = failureOf { prover(engine, plain).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential()) }
+        assertIs<ProofFailure.NotStarted>(badUrl)
+        assertFalse("worker.example" in badUrl.summary)
+
+        val egress = NotaryConfig(mode = "proxy", transport = "egress", notaryUrl = WORKER_URL)
+        val commaToken = NativeNotaryProver(egress, NotaryTokenProvider { "secret,token" }, engine, clock)
+        val badToken = failureOf { commaToken.proveRead(binding, ProvenReadKind.TRADE_OFFER, credential()) }
+        assertIs<ProofFailure.NotStarted>(badToken)
+        assertFalse("secret" in badToken.summary)
+        assertTrue(engine.issued.isEmpty())
     }
 
     @Test
@@ -344,6 +379,7 @@ class NativeNotaryProverTest {
     private companion object {
         const val TOKEN = "eyJhbGciOiJIUzI1NiJ9.steam-token.sig"
         const val NOTARY_TOKEN = "dmarket-access-token"
+        const val WORKER_URL = "wss://worker.example/notary/egress/v1"
         const val STEAM_ID = "76561198000000001"
         val PRESENTATION = byteArrayOf(1, 2, 3, 4)
     }

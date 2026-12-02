@@ -40,7 +40,7 @@ MPC instead.
 ### Worker egress for proxy issuance
 
 Select `NotaryConfig(mode = "proxy", transport = "egress", notaryUrl = workerUrl)` on the browser/hosted
-path. Headless and SDK configuration use the same two choices under `prover`:
+path (Android's native prover takes the same config: "The native Worker egress client" below). Headless and SDK configuration use the same two choices under `prover`:
 
 ```json
 {
@@ -334,14 +334,15 @@ go. The transports and the `NotaryProver` over this are in `:core` (next section
 `NativeNotaryProver` (commonMain, `id = "tlsn"`) holds every rule of a mobile proof; the platform gives only a
 `NativeProverEngine` (connect, issue, present, report what the connections saw). Per proof, in order:
 
-1. a kind outside `NotaryConfig.enabledReads`, `transport = "egress"` (no Worker egress natively) or an engine
-   without its library (`unavailableReason()`: no `.so` for the device's ABI, a `LinkageError` caught once) end at
-   once as `ProofFailure.NotStarted`;
+1. a kind outside `NotaryConfig.enabledReads` or an engine without its library (`unavailableReason()`: no `.so` for
+   the device's ABI, a `LinkageError` caught once) end at once as `ProofFailure.NotStarted`;
 2. at most `NotaryConfig.maxConcurrency` proofs run (`Semaphore`, one per process); a further one waits;
 3. holding the permit, a Steam token with less than 30 min left ends as `NotStarted` with
    `PROOF_TOKEN_EXPIRING_REASON`, as `HostedNotaryProver` does for headless;
 4. `prepareProveRequest` (shared with `WasmNotaryProver`) gets the DMarket token for the notary
-   (`MarketplaceNotaryTokenProvider`), the read's spec and the send budget; a failure there is `NotStarted`;
+   (`MarketplaceNotaryTokenProvider`), the read's spec and the send budget; a failure there is `NotStarted`, and so
+   is, with `transport = "egress"`, a Worker URL or token the egress client refuses (`checkEgressUrl`,
+   `egressSubprotocols`), before any connection;
 5. the request becomes the C ABI's JSON in common code (`nativeConfigJson`: `abi_version` 1, `server_name`, the
    request, `mpc` or `proxy` limits, `roots_der_hex` from `rootStorePem`; `nativePolicyJson`). The policy is
    always passed: the ABI's default reveals the request target, which carries the Steam token on both trade axes;
@@ -368,6 +369,7 @@ every handle.
   also fail the socket above 16 MiB of a ~40–60 MB MPC upload). EOF is only the notary's close: the phase-two
   attestation runs on the same socket. `shutdownOutput` sends the close frame and keeps reading; the release
   cancels the socket.
+- **Worker** (`OkHttpEgressTransport`, `transport = "egress"`, proxy only): see "The native Worker egress client".
 - **Target** (`LazyTcpTransport`, MPC only): TCP to `serverName:443` through the client's socket factory,
   `TCP_NODELAY`, dialled on the first write like the web's `lazyTargetChannel` (MPC setup outlasts Steam's idle
   timeout). Proxy mode opens the notary socket only; the notary dials Steam.
@@ -381,11 +383,11 @@ It is wired but off: `AndroidTracker.install(nativeProofs = true)` (`MobileTrack
 mobile loop prove through it; `AndroidTracker.prover` exposes it.
 
 Host tests cover the common prover with a fake engine (`NativeNotaryProverTest`), the JSON (`NativeProverJsonTest`)
-and both transports against local servers (`NotaryTransportsTest`). A live proof needs a device and a notary.
+and the three transports against local servers (`NotaryTransportsTest`). A live proof needs a device and a notary.
 
-### The native Worker egress client (not wired yet)
+### The native Worker egress client
 
-The native prover will reach a Worker frontend the way the web does (`transport = "egress"`), with the
+The native prover reaches a Worker frontend the way the web does (`transport = "egress"`), with the
 Worker framing handled in Kotlin: steam-provenance's C ABI takes only the notary's payload bytes and leaves
 `tlsn.notary.egress.v1` to the host (`client-cffi/README.md`). The client side of the protocol is in
 `notary/egress/` (commonMain, `internal`), written from `egress-protocol/README.md` and `src/lib.rs` (wire)
@@ -410,9 +412,27 @@ and `client-wasm/ts/src/egress.ts` (client behaviour):
   the Worker's service credential never reaches the app). Errors carry neither the URL nor the token.
 
 The session is not thread-safe and never blocks: its owner serializes the socket's events and the app's calls
-under one lock and waits on its own condition, woken by `onChange`. What is left: an OkHttp `EgressSocket` and the
-blocking `NativeProverTransport` over the session (androidMain), then `NativeNotaryProver` accepting
-`transport = "egress"` (it refuses it today) and aborting the session at the end of a proof, as the web does.
+under one lock and waits on its own condition, woken by `onChange`.
+
+`OkHttpEgressTransport` (androidMain) is that owner, a `NativeProverTransport` like the direct notary's, so
+`NativeProverStream` and `issueProxy` are unchanged. `NativeNotaryProver` passes `transport` on
+(`NativeIssuance.transport`) and `OkHttpNativeProverEngine` picks the transport by it:
+
+- `connect` opens the WebSocket at `notaryUrl` on the host's `OkHttpClient` (read timeout lifted) with
+  `Sec-WebSocket-Protocol: tlsn.notary.egress.v1, bearer.<DMarket token>` and returns once the Worker sent HELLO
+  (the web's `whenReady()`), within the 30 s connect timeout. A refused upgrade keeps its status (401 →
+  `UpgradeRefused`); no answer, another selected subprotocol, or a session that ends before HELLO is
+  `NotaryUnreachable`. Both are failures before a notary session, so the update permit does not count them.
+- `read` blocks until the session has bytes (it credits what it hands out), `write` until the bytes went out as DATA,
+  `shutdownOutput` sends FIN, `close` aborts the session and cancels the socket. Every wait is bounded by the
+  session's deadline (240 s from the connect, or HELLO + the Worker's lifetime when shorter), which fails the
+  session on its own; the proof's 180 s deadline and the user's cancel close the transport as on the direct route.
+- The end is an abort, as on the web (`notaryIo.abort()`): the stream's release and the engine's `finally` close the
+  transport on success, failure and cancel; a FIN alone would leave a session blocked on credits.
+- A session the Worker or the network ended after HELLO (RESET, a close before the Worker's FIN, a dropped socket,
+  a broken frame, its deadline) reports `closeCode` = the Worker's abnormal close code, else 1006, with
+  `closeReason` = `egress <failure>`, so the proof reads as `SessionClosed` and the app shows the dropped secure
+  connection. Our own abort reports nothing, so a prover-side failure keeps its own class.
 
 ### Proofs on the device (D2)
 

@@ -1,5 +1,13 @@
 package com.dmarket.p2p.tracker.adapter.notary
 
+import com.dmarket.p2p.tracker.notary.NativeIssuanceOutcome
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProofFailures
+import com.dmarket.p2p.tracker.notary.egress.Egress
+import com.dmarket.p2p.tracker.notary.egress.EgressChannel
+import com.dmarket.p2p.tracker.notary.egress.EgressFrame
+import com.dmarket.p2p.tracker.notary.egress.EgressMessage
+import com.dmarket.p2p.tracker.notary.failure
 import okhttp3.OkHttpClient
 import java.io.DataInputStream
 import java.io.IOException
@@ -41,7 +49,38 @@ class NotaryTransportsTest {
     @AfterTest
     fun tearDown() = servers.forEach { runCatching { it.close() } }
 
-    private fun notary(refuseWith: Int? = null) = TinyWebSocketServer(refuseWith).also { servers += it }
+    private fun notary(refuseWith: Int? = null, protocol: String = "tlsn.notary.v2") =
+        TinyWebSocketServer(refuseWith, protocol).also { servers += it }
+
+    private fun worker(refuseWith: Int? = null) = notary(refuseWith, Egress.SUBPROTOCOL)
+
+    /** Connects to [server] on a thread of its own: the connect returns only after the Worker's HELLO. */
+    private fun connectEgress(server: TinyWebSocketServer, timeoutMs: Int = Egress.DEFAULT_TIMEOUT_MS) = CompletableFuture.supplyAsync {
+        OkHttpEgressTransport.connect(client, server.url, TOKEN, connectTimeoutMs = 5_000, timeoutMs = timeoutMs)
+    }
+
+    /** Why [connectEgress] to [server] failed. */
+    private fun egressConnectFailure(server: TinyWebSocketServer, timeoutMs: Int = Egress.DEFAULT_TIMEOUT_MS): Throwable? =
+        runCatching { connectEgress(server, timeoutMs).get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause
+
+    /** The Worker's side of HELLO -> READY. */
+    private fun ready(server: TinyWebSocketServer, lifetimeMs: Int = 60_000): OkHttpEgressTransport {
+        val transport = connectEgress(server)
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Hello(lifetimeMs)).encode())
+        assertEquals(EgressMessage.Ready, server.nextFrame().message)
+        return transport.get(5, TimeUnit.SECONDS)
+    }
+
+    private fun TinyWebSocketServer.nextFrame(): EgressFrame = EgressFrame.decode(assertNotNull(received.poll(5, TimeUnit.SECONDS)))
+
+    /** What [ProofFailures.classify] makes of a failed issuance over [transport], as the engine reports it. */
+    private fun failureOver(transport: OkHttpEgressTransport) = NativeIssuanceOutcome(
+        status = 4,
+        diagnostic = "IO (4): stream failed",
+        closeCode = transport.closeCode,
+        closeReason = transport.closeReason,
+    )
+        .failure()
 
     private fun connect(server: TinyWebSocketServer) =
         OkHttpNotaryTransport.connect(client, server.url, "tlsn.notary.v2", TOKEN, connectTimeoutMs = 5_000)
@@ -174,6 +213,108 @@ class NotaryTransportsTest {
     }
 
     @Test
+    fun the_egress_upgrade_offers_the_marker_and_the_bearer_and_the_connect_waits_for_hello() {
+        val server = worker()
+        val connect = connectEgress(server)
+
+        assertEquals("tlsn.notary.egress.v1, bearer.$TOKEN", server.headers.get(5, TimeUnit.SECONDS)["sec-websocket-protocol"])
+        Thread.sleep(200)
+        assertTrue(!connect.isDone, "no stream before the Worker's HELLO")
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Hello(60_000)).encode())
+        assertEquals(EgressFrame(SESSION, EgressMessage.Ready), server.nextFrame())
+        connect.get(5, TimeUnit.SECONDS).close()
+    }
+
+    @Test
+    fun the_payload_rides_data_frames_with_credit_and_fin_and_the_end_is_an_abort() {
+        val server = worker()
+        val transport = ready(server)
+
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Data(EgressChannel.CLIENT, 0, byteArrayOf(1, 2, 3))).encode())
+        val buffer = ByteArray(16)
+        assertEquals(3, transport.read(buffer))
+        assertContentEquals(byteArrayOf(1, 2, 3), buffer.copyOf(3))
+        assertEquals(EgressMessage.Credit(EgressChannel.CLIENT, 3), server.nextFrame().message, "credit means consumed")
+
+        transport.write(byteArrayOf(5, 6), 2)
+        assertEquals(EgressMessage.Data(EgressChannel.CLIENT, 0, byteArrayOf(5, 6)), server.nextFrame().message)
+        transport.shutdownOutput()
+        assertEquals(EgressMessage.Fin(EgressChannel.CLIENT, 2), server.nextFrame().message)
+
+        // The Worker's FIN is the end of the stream, the session stays for the proof's tail.
+        server.sendBinary(EgressFrame(SESSION, EgressMessage.Fin(EgressChannel.CLIENT, 3)).encode())
+        assertEquals(-1, transport.read(buffer))
+
+        transport.close()
+        assertTrue(server.disconnected.await(5, TimeUnit.SECONDS))
+        assertEquals(1L, server.closeFrame.count, "the session is aborted, never closed with a close frame")
+        assertNull(transport.closeCode, "our own abort is no dropped session")
+        assertNull(failureOver(transport) as? ProofFailure.SessionClosed)
+    }
+
+    @Test
+    fun a_refused_worker_upgrade_keeps_its_status_and_is_an_upgrade_refusal() {
+        val refused = assertIs<NotaryConnectException>(egressConnectFailure(worker(refuseWith = 401)))
+
+        assertEquals(401, refused.upgradeStatus)
+        assertEquals(
+            ProofFailure.UpgradeRefused(401),
+            NativeIssuanceOutcome(upgradeStatus = refused.upgradeStatus, notaryConnected = false, diagnostic = refused.message).failure(),
+        )
+        assertTrue(TOKEN !in refused.message.orEmpty())
+    }
+
+    @Test
+    fun a_worker_that_selects_another_subprotocol_is_refused_before_hello() {
+        val failure = egressConnectFailure(notary())
+
+        val refused = assertIs<NotaryConnectException>(failure)
+        assertNull(refused.upgradeStatus)
+        assertIs<ProofFailure.NotaryUnreachable>(NativeIssuanceOutcome(notaryConnected = false, diagnostic = refused.message).failure())
+    }
+
+    @Test
+    fun a_reset_and_a_dropped_socket_after_hello_are_a_closed_notary_session() {
+        val resetServer = worker()
+        val reset = ready(resetServer)
+        val read = CompletableFuture.supplyAsync { runCatching { reset.read(ByteArray(4)) } }
+        resetServer.sendBinary(EgressFrame(SESSION, EgressMessage.Reset).encode())
+
+        assertIs<IOException>(read.get(5, TimeUnit.SECONDS).exceptionOrNull())
+        assertEquals(ProofFailure.SessionClosed(1006, "egress reset"), failureOver(reset))
+        reset.close()
+        assertEquals(1006, reset.closeCode, "the abort at the end keeps the Worker's failure")
+
+        // No close frame, the TCP connection just ends: WebSocket's 1006.
+        val dropServer = worker()
+        val dropped = ready(dropServer)
+        val pending = CompletableFuture.supplyAsync { runCatching { dropped.read(ByteArray(4)) } }
+        dropServer.close()
+
+        assertIs<IOException>(pending.get(5, TimeUnit.SECONDS).exceptionOrNull())
+        assertEquals(ProofFailure.SessionClosed(1006, "egress socket"), failureOver(dropped))
+        dropped.close()
+    }
+
+    @Test
+    fun the_sessions_absolute_deadline_ends_a_blocked_read_and_a_connect_without_hello() {
+        // HELLO's lifetime shortens the 240 s deadline; nothing else arrives, so only the deadline wakes the read.
+        val server = worker()
+        val transport = ready(server, lifetimeMs = 300)
+        val started = System.nanoTime()
+
+        assertFailsWith<IOException> { transport.read(ByteArray(4)) }
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(4))
+        assertEquals(ProofFailure.SessionClosed(1006, "egress timeout"), failureOver(transport))
+        transport.close()
+
+        // The session's own deadline runs from the connect: a Worker that never sends HELLO is unreachable.
+        val silent = egressConnectFailure(worker(), timeoutMs = 300)
+        assertIs<NotaryConnectException>(silent)
+        assertTrue("before HELLO: timeout" in silent.message.orEmpty())
+    }
+
+    @Test
     fun the_target_is_dialled_on_the_first_write_and_a_read_before_it_waits() {
         val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).also { servers += it }
         val accepted = CompletableFuture<Socket>()
@@ -262,9 +403,11 @@ class NotaryTransportsTest {
     }
 
     /** One connection: answers the upgrade (or [refuseWith]), collects binary payloads, sends frames on demand. */
-    private class TinyWebSocketServer(private val refuseWith: Int?) : AutoCloseable {
+    private class TinyWebSocketServer(private val refuseWith: Int?, private val protocol: String) : AutoCloseable {
         private val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
         private val connection = CompletableFuture<Socket>()
+
+        @Volatile private var accepted: Socket? = null
         val url = "ws://127.0.0.1:${server.localPort}/"
         val headers = CompletableFuture<Map<String, String>>()
         val received = LinkedBlockingQueue<ByteArray>()
@@ -277,7 +420,7 @@ class NotaryTransportsTest {
 
         private fun serve() {
             val socket = server.accept()
-            connection.complete(socket)
+            accepted = socket
             val input = DataInputStream(socket.getInputStream())
             val head = readHead(input)
             headers.complete(head)
@@ -294,10 +437,12 @@ class NotaryTransportsTest {
             out.write(
                 (
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-                        "Sec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: tlsn.notary.v2\r\n\r\n"
+                        "Sec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $protocol\r\n\r\n"
                     ).toByteArray(),
             )
             out.flush()
+            // Frames go out only after the 101.
+            connection.complete(socket)
             while (true) {
                 val first = input.read()
                 if (first < 0) break
@@ -330,7 +475,7 @@ class NotaryTransportsTest {
         }
 
         override fun close() {
-            runCatching { connection.getNow(null)?.close() }
+            runCatching { accepted?.close() }
             server.close()
         }
 
@@ -361,5 +506,6 @@ class NotaryTransportsTest {
 
     private companion object {
         const val TOKEN = "eyJhbGciOiJIUzI1NiJ9.dmarket.sig"
+        val SESSION = ByteArray(Egress.SESSION_BYTES) { (it + 1).toByte() }
     }
 }
