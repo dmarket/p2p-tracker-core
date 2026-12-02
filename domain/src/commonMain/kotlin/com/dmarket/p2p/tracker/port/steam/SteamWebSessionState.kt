@@ -16,7 +16,9 @@ enum class SteamWebSessionState {
     /**
      * The session is still usable but inside the refresher's headroom (or its token is unreadable), so
      * this is the window in which it must be renewed. Renewal is retried on every cycle in this window:
-     * each attempt is a real chance, and the window itself bounds the retries.
+     * each attempt is a real chance, and the window itself bounds the retries. On mobile also an expired
+     * token with `steamRefresh_steam` that Steam has not refused: re-minted, at most once per
+     * `remintRetryAfter` after a temporary failure.
      */
     NEEDS_REFRESH,
 
@@ -33,11 +35,18 @@ enum class SteamWebSessionState {
     OTHER_ACCOUNT,
 
     /**
-     * There is no usable session: the cookie is absent, or its embedded token has already expired.
-     * **Nothing the client can do restores this** — Steam's renew endpoint refreshes a *live* session and
-     * rejects a dead one (`InvalidParam`) even when the durable "remember me" cookie is still valid; only
-     * Steam's own login flow mints a new session from that. So no request is worth spending here: the host
-     * prompts for a sign-in, and a host that watches the session cookie is woken when one reappears.
+     * There is no usable session: the cookie is absent, or its embedded token has already expired and the
+     * refresher will not re-mint it. On the web every expired token reads so: the loop asks Steam for one mint
+     * per episode and otherwise waits for the host's sign-in. A mobile refresher re-mints an expired token from
+     * `steamRefresh_steam` (an expired one with that cookie reads [NEEDS_REFRESH]), so there `GONE` means no
+     * refresh cookie, or Steam refused that token's re-mint (`success:false`, 401/403). No request is worth
+     * spending here: the host prompts for a sign-in.
+     *
+     * This KDoc once said Steam answers any expired session `InvalidParam` (`{"success":false,"error":8}`) even
+     * with a valid refresh cookie. The request behind that measurement is not on record; it was either the
+     * `ajaxrefresh` GET query string (answered exactly so, see `DefaultSteamSessionRefresher`) or a request
+     * that carried no `login.steampowered.com` cookie. The form POST with `steamRefresh_steam` re-mints a
+     * token that expired ≈3 and ≈5 days earlier (measured 2026-11-30 and 2026-12-02).
      */
     GONE,
 }

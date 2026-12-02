@@ -100,6 +100,16 @@ object SteamRefreshResponseParser {
         return SteamRefreshResponse.Unusable
     }
 
+    /**
+     * Whether Steam explicitly refused the refresh: a JSON object with `"success": false` (`InvalidParam`, error 8, is
+     * one). A body that is not Steam's JSON (a login page, a captive portal) is no refusal. Never throws.
+     */
+    fun refused(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return false
+        return (root["success"] as? JsonPrimitive)?.content == "false"
+    }
+
     private fun JsonObject.stringOrNull(key: String): String? {
         val primitive = this[key] as? JsonPrimitive ?: return null
         return primitive.content.ifBlank { null }

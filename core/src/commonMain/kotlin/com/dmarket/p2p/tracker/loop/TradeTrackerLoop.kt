@@ -1703,8 +1703,10 @@ class TradeTrackerLoop(
         }
         var acquired = credentials.current()
         // First cycle of an episode that finds the session gone: ask Steam to mint a new one from the
-        // durable "remember me" credential the platform still holds. That is the only way back — a session
-        // past its expiry cannot be renewed — and it is why the user's own "log in" click on Steam completes
+        // durable "remember me" credential the platform still holds. On the web that is the only way back (an
+        // expired session reads GONE there; a mobile refresher re-mints it before it gets here, and answers this
+        // mint without a request when it has no refresh cookie or Steam refused the token) — and it is why the
+        // user's own "log in" click on Steam completes
         // instantly with no password: the same handshake, run by Steam's page.
         //
         // Exactly ONE attempt per episode, gated on the persisted flag still being clear: a refused mint
@@ -1881,7 +1883,9 @@ class TradeTrackerLoop(
 
     /**
      * The Steam session's state as the app shows it (`TrackerState.steamSession`) and the mobile heartbeat sends it,
-     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to;
+     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to (an
+     * expired one Steam would re-mint is not gone: the expected account's reads `NEEDS_REFRESH`, another's
+     * `OTHER_ACCOUNT`);
      * otherwise a wrong-account verdict ([linkedSteamIdMismatch]) or a session not the linked account's reads
      * [SteamWebSessionState.OTHER_ACCOUNT]. A verdict about a token the core's own session no longer names (a new
      * session was imported since) does not count: the next cycle judges the new one. No network.

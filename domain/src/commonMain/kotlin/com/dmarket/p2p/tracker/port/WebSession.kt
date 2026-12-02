@@ -9,6 +9,13 @@ package com.dmarket.p2p.tracker.port
 class TransientSessionException(message: String? = null, cause: Throwable? = null) : Exception(message, cause)
 
 /**
+ * Thrown by the mobile [com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway] when Steam answered a session
+ * request with 401 or 403: Steam refused it, which a retry does not change. Web gateways never throw it (there 403
+ * stays a [TransientSessionException]).
+ */
+class SteamSessionRefusedException(message: String? = null) : Exception(message)
+
+/**
  * A cookie as seen by [com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway].
  * [expiresAtEpochSeconds] is the absolute expiry in epoch seconds, or `null` for a session cookie (one with
  * no persistent expiry).

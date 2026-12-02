@@ -4,19 +4,26 @@ import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.steam.SteamSessionCookie
 import com.dmarket.p2p.tracker.net.SteamHosts
 import com.dmarket.p2p.tracker.port.SessionRefreshOutcome
+import com.dmarket.p2p.tracker.port.SteamSessionRefusedException
 import com.dmarket.p2p.tracker.port.WebCookie
 import com.dmarket.p2p.tracker.port.host.Clock
+import com.dmarket.p2p.tracker.port.host.DeviceKeyValueStore
 import com.dmarket.p2p.tracker.port.steam.SteamSessionRefresher
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 /**
  * The single, platform-agnostic Steam web-session keep-alive algorithm. Every platform shares this;
- * only the [SteamWebSessionGateway] differs (web: `chrome.cookies` + `window.fetch`; mobile: the
- * in-app WebView's cookie jar + native HTTP). It never reads the durable `steamRefresh_steam` token —
- * it lets Steam re-mint `steamLoginSecure`, one **audience-scoped** cookie per Steam web domain.
+ * only the [SteamWebSessionGateway] differs (web: `chrome.cookies` + `window.fetch`; mobile: the core's
+ * cookie store + Ktor). It never reads the value of the durable `steamRefresh_steam` token (the gateway
+ * sends it to `login.steampowered.com` only); with [expiredRemint] (mobile) it asks the gateway whether
+ * that cookie exists. It lets Steam re-mint `steamLoginSecure`, one **audience-scoped** cookie per Steam
+ * web domain.
  *
  * Steps (mirrors the original web flow, now shared + unit-testable):
  * 1. **Self-gate** — if the current community `steamLoginSecure` still has more than [gateHeadroom] of
@@ -46,8 +53,24 @@ import kotlin.time.Duration.Companion.hours
  * secrets are POSTed to them, so a poisoned response cannot redirect them off Steam.
  * Best-effort: any failure is caught and returned as [SessionRefreshOutcome.FAILED]; it never throws.
  *
+ * **An expired access token (mobile, [expiredRemint]).** The re-mint above works from an access token that
+ * expired days ago, as long as `steamRefresh_steam` is valid: measured 2026-11-30 and 2026-12-02 on one
+ * session, ≈3 and ≈5 days after its `steamLoginSecure` expired, `ajaxrefresh` answered `success:true` and
+ * both `settoken` `result:1`, from the same refresh token every time. So with [expiredRemint] an expired
+ * session with a `steamRefresh_steam` reads [SteamWebSessionState.NEEDS_REFRESH] and is re-minted.
+ * Steam's refusal of that token (`ajaxrefresh` `success:false` for community, or 401/403) is kept in
+ * [expiredRemint] as the token's `<steamid>:<exp>`, so that token reads [SteamWebSessionState.GONE] and is
+ * never offered again, in this process or the next; a new session (an import) has another `exp`. Any other
+ * failure (network, 5xx, a body that is not Steam's JSON, a `settoken` that did not land) is temporary: the
+ * state stays `NEEDS_REFRESH`, and the next re-mint of that token waits [remintRetryAfter]. Without a
+ * `steamRefresh_steam` there is nothing to re-mint from: `GONE`, and no request. Off (`null`) on the web
+ * and headless, where an expired session reads `GONE` and is left to the loop's one mint per episode.
+ *
  * @param gateHeadroom skip the network refresh while the session cookie has at least this much life
  *   left (default 1h) — avoids hammering `ajaxrefresh` on rapid successive refreshes.
+ * @param expiredRemint the store that keeps Steam's refusal across processes; non-`null` turns on the re-mint
+ *   of an expired access token (the mobile tracker passes its install store).
+ * @param remintRetryAfter how long a re-mint of an expired token waits after a temporary failure.
  */
 class DefaultSteamSessionRefresher(
     private val gateway: SteamWebSessionGateway,
@@ -58,7 +81,15 @@ class DefaultSteamSessionRefresher(
     private val storeBaseUrl: String = "https://store.steampowered.com",
     private val sessionCookieName: String = "steamLoginSecure",
     private val sessionIdCookieName: String = "sessionid",
+    private val expiredRemint: DeviceKeyValueStore? = null,
+    private val remintRetryAfter: Duration = 5.minutes,
 ) : SteamSessionRefresher {
+
+    /** Host of [loginBaseUrl], where `steamRefresh_steam` lives. */
+    private val loginDomain = loginBaseUrl.substringAfter("://").substringBefore('/')
+
+    /** Mobile: no re-mint of an expired token before this, after a temporary failure. Per process. */
+    private var remintNotBefore: Instant? = null
 
     /**
      * One settoken POST: the endpoint plus the exact form to send it (see [handshake]).
@@ -76,7 +107,7 @@ class DefaultSteamSessionRefresher(
     }
 
     override suspend fun refreshSession(force: Boolean): SessionRefreshOutcome =
-        runCatching { doRefresh(force) }.getOrElse { SessionRefreshOutcome.FAILED }
+        runCatching { expiredRemint?.let { refreshOrRemint(force, it) } ?: doRefresh(force) }.getOrElse { SessionRefreshOutcome.FAILED }
 
     /**
      * One cookie-store lookup, no network: classify the community session by the **embedded** token's
@@ -84,9 +115,8 @@ class DefaultSteamSessionRefresher(
      * credential and know when to call [refreshSession] (see [SteamSessionRefresher.sessionState]).
      *
      * An unreadable value counts as [SteamWebSessionState.NEEDS_REFRESH] — the same "fall through to a
-     * re-mint attempt" that step 1 does — while an already-expired one is [SteamWebSessionState.GONE]:
-     * the renew endpoint refreshes a live session, so past expiry there is nothing left to renew and a
-     * request would only ever come back rejected. Fails open to [SteamWebSessionState.ALIVE].
+     * re-mint attempt" that step 1 does — while an already-expired one is [SteamWebSessionState.GONE]
+     * (without [expiredRemint]; with it, see [expiredState]). Fails open to [SteamWebSessionState.ALIVE].
      *
      * With an [expectedSteamId] the same read also answers *whose* session it is: the cookie carries the
      * steamid in front of the token (the id this class already prefers for the settoken form, see
@@ -121,7 +151,7 @@ class DefaultSteamSessionRefresher(
         val secondsLeft = cookie.expiresAt.epochSeconds - clock.now().epochSeconds
         when {
             // A session that is not there belongs to nobody, so liveness is judged first.
-            secondsLeft <= 0 -> SteamWebSessionState.GONE
+            secondsLeft <= 0 -> expiredState(cookie, expectedSteamId)
             // Identity outranks the renewal window: renewing somebody else's session buys the caller
             // nothing, and the credential it is holding is wrong whichever side of the headroom we are on.
             // Only judged when the caller supplied an id, so we never claim a switch on an unknown identity.
@@ -138,7 +168,61 @@ class DefaultSteamSessionRefresher(
 
     // ---- private -----------------------------------------------------------------------------------
 
-    private suspend fun doRefresh(force: Boolean = false): SessionRefreshOutcome {
+    /**
+     * An expired session: [SteamWebSessionState.GONE] without [expiredRemint]. With it: `GONE` without a
+     * `steamRefresh_steam` or once Steam refused this token; else another account's is
+     * [SteamWebSessionState.OTHER_ACCOUNT] (never re-minted) and the expected one's [SteamWebSessionState.NEEDS_REFRESH].
+     */
+    private suspend fun expiredState(cookie: SteamSessionCookie, expectedSteamId: SteamId?): SteamWebSessionState {
+        val refusals = expiredRemint ?: return SteamWebSessionState.GONE
+        return when {
+            // A session nothing can bring back belongs to nobody, so that is judged first, as for a live one.
+            !hasRefreshCookie() || refusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == refusalKey(cookie) -> SteamWebSessionState.GONE
+            expectedSteamId != null && cookie.steamId != expectedSteamId -> SteamWebSessionState.OTHER_ACCOUNT
+            else -> SteamWebSessionState.NEEDS_REFRESH
+        }
+    }
+
+    /**
+     * [doRefresh] on mobile ([expiredRemint]): a live or unreadable session and a missing one are renewed or minted as
+     * before (a missing one only with a `steamRefresh_steam`); an expired one is re-minted once per token, and Steam's
+     * refusal is kept in [refusals] (see the class).
+     */
+    private suspend fun refreshOrRemint(force: Boolean, refusals: DeviceKeyValueStore): SessionRefreshOutcome {
+        val value = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)?.value
+        val expired = value?.let { SteamSessionCookie.parse(it) }?.takeIf { it.expiresAt.epochSeconds <= clock.now().epochSeconds }
+        if (value != null && expired == null) return doRefresh(force)
+        if (!hasRefreshCookie()) return SessionRefreshOutcome.NOT_LOGGED_IN
+        if (expired == null) return doRefresh(force)
+        if (refusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == refusalKey(expired)) return SessionRefreshOutcome.NOT_LOGGED_IN
+        remintNotBefore?.let { if (clock.now() < it) return SessionRefreshOutcome.FAILED }
+        var refused = false
+        val outcome = try {
+            doRefresh(force) { refused = true }
+        } catch (e: SteamSessionRefusedException) {
+            refused = true
+            SessionRefreshOutcome.NOT_LOGGED_IN
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SessionRefreshOutcome.FAILED
+        }
+        when {
+            outcome == SessionRefreshOutcome.REFRESHED -> remintNotBefore = null
+            refused -> refusals.set(DeviceVaultKeys.STEAM_REMINT_REFUSED, refusalKey(expired))
+            else -> remintNotBefore = clock.now() + remintRetryAfter
+        }
+        return outcome
+    }
+
+    /** Whether `steamRefresh_steam` is in the store; its value is never read here. */
+    private suspend fun hasRefreshCookie(): Boolean = gateway.readCookie(loginDomain, REFRESH_COOKIE) != null
+
+    /** The token, not the cookie value: `<steamid>:<exp>` names it without the access token in storage. */
+    private fun refusalKey(cookie: SteamSessionCookie): String = "${cookie.steamId.value}:${cookie.expiresAt.epochSeconds}"
+
+    /** @param onCommunityRefused called when the community `ajaxrefresh` answers `success:false`. */
+    private suspend fun doRefresh(force: Boolean = false, onCommunityRefused: () -> Unit = {}): SessionRefreshOutcome {
         // 1. Self-gate on the EMBEDDED access-token's expiry — the real ~24h session life — NOT the
         // cookie's browser `expirationDate`. Steam persists `steamLoginSecure` with a far-future
         // browser expiry (months out) while rotating the short-lived access token inside it, so
@@ -154,7 +238,7 @@ class DefaultSteamSessionRefresher(
 
         // 2 + 3. Let Steam re-mint, then push the per-domain settoken calls. Each settoken response's
         // Set-Cookie lands the fresh, domain-scoped cookie in the gateway's store directly.
-        val jobs = requestSetTokenJobs(current)
+        val jobs = requestSetTokenJobs(current, onCommunityRefused)
         if (jobs.isEmpty()) return SessionRefreshOutcome.NOT_LOGGED_IN
         // Steam answers each transfer with an EResult. If every one was rejected the session did not come
         // back, and saying so here is more truthful than inferring it from a cookie read that could race a
@@ -190,7 +274,7 @@ class DefaultSteamSessionRefresher(
         return tokenExpiry - clock.now().epochSeconds > gateHeadroom.inWholeSeconds
     }
 
-    private suspend fun requestSetTokenJobs(currentCookie: WebCookie?): List<SetTokenJob> {
+    private suspend fun requestSetTokenJobs(currentCookie: WebCookie?, onCommunityRefused: () -> Unit): List<SetTokenJob> {
         // Prefer the steamId from the existing cookie (no JSON-number precision risk); else the response's.
         val parsedCookie = currentCookie?.let { SteamSessionCookie.parse(it.value) }
         val cookieSteamId = parsedCookie?.steamId?.value
@@ -201,16 +285,23 @@ class DefaultSteamSessionRefresher(
         // transfer minted for community must never be POSTed at store — it would write a wrong-audience
         // cookie the page cannot repair. This is the same reason the response carries `login_url`.
         return listOf(communityBaseUrl, storeBaseUrl).flatMap { redir ->
-            handshake(redir, cookieSteamId, priorToken, sessionId)
+            handshake(redir, cookieSteamId, priorToken, sessionId, onCommunityRefused)
         }
     }
 
     /** The refresh handshake for one `redir` domain: POST `ajaxrefresh`, turn the answer into settoken jobs. */
-    private suspend fun handshake(redir: String, cookieSteamId: String?, priorToken: String?, sessionId: String?): List<SetTokenJob> {
+    private suspend fun handshake(
+        redir: String,
+        cookieSteamId: String?,
+        priorToken: String?,
+        sessionId: String?,
+        onCommunityRefused: () -> Unit,
+    ): List<SetTokenJob> {
         // POST with `redir` as a FORM FIELD — the shape Steam's own login page and every reference client
         // use. Sending it as a GET query string is answered `{"success":false,"error":8}` (InvalidParam),
         // measured back-to-back against this call on one live session: the GET failed, the POST succeeded.
         val body = gateway.postFormWithSession("$loginBaseUrl/jwt/ajaxrefresh", mapOf("redir" to redir))
+        if (redir == communityBaseUrl && SteamRefreshResponseParser.refused(body)) onCommunityRefused()
         return when (val parsed = SteamRefreshResponseParser.parse(body)) {
             is SteamRefreshResponse.Transfers ->
                 // The per-domain settoken URL is read from the (network-fetched) refresh response, so a
@@ -287,6 +378,9 @@ class DefaultSteamSessionRefresher(
     internal companion object {
         /** The domain of the `steamLoginSecure` session cookie; also where [com.dmarket.p2p.tracker.client.steam.CookieSteamSessionScraper] reads it. */
         const val COMMUNITY_DOMAIN = "steamcommunity.com"
+
+        /** The durable refresh cookie on the login host; only its presence is read ([expiredRemint]). */
+        const val REFRESH_COOKIE = "steamRefresh_steam"
 
         // The `steamid || access_token` separator, in both the forms a cookie store hands back — used only
         // to recover the steamid from a value whose token half [SteamSessionCookie.parse] could not read.
