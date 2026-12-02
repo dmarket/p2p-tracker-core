@@ -14,6 +14,10 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- Android: the core now carries an internal client of the Worker egress protocol `tlsn.notary.egress.v1`; native proofs do not use it yet and no public API changed.
+
 ### Changed
 
 - Every `create_offer` now reads the account's sent offers first, on the extension and in the headless package too, and reports a found offer to the same partner with exactly the directive's assets instead of sending a second one; while that read fails, the create waits for the next serve. A host that builds its own loop with `TradeTrackerCore.createLoop` must pass a `SteamReadClient` that implements `sentOffers`, or no create is sent, and `SteamWriteConfig.bindLookbackMarginMs` now defaults to 125 min (DMA-1022).
