@@ -14,7 +14,8 @@ import kotlin.concurrent.thread
 
 /**
  * The Android [NativeProverEngine]: [NativeProverBridge] (the steam-provenance C ABI through JNI), the notary over
- * [client]'s WebSocket ([OkHttpNotaryTransport]) and, for MPC, Steam over TCP ([LazyTcpTransport]) through [client]'s
+ * [client]'s WebSocket ([OkHttpNotaryTransport], or the Worker frontend's [OkHttpEgressTransport] when
+ * [NativeIssuance.transport] is `egress`) and, for MPC, Steam over TCP ([LazyTcpTransport]) through [client]'s
  * socket factory. [client] is the host's `OkHttpClient`, so the notary call takes the app's network setup.
  *
  * Each proof gets its own context, cancel handle and worker thread: a context runs one issuance at a time, and an
@@ -55,7 +56,7 @@ class OkHttpNativeProverEngine(private val client: OkHttpClient, private val con
 
         private var freed = false
 
-        @Volatile private var notary: OkHttpNotaryTransport? = null
+        @Volatile private var notary: NotaryLink? = null
 
         @Volatile private var target: LazyTcpTransport? = null
 
@@ -82,19 +83,32 @@ class OkHttpNativeProverEngine(private val client: OkHttpClient, private val con
 
         private fun connectAndIssue(): NativeIssuanceOutcome {
             val notary = try {
-                OkHttpNotaryTransport.connect(
-                    client,
-                    issuance.notaryUrl,
-                    issuance.subprotocol,
-                    issuance.notaryToken,
-                    connectTimeoutMs,
-                    listener::onBytes,
-                ) { started ->
-                    // Stored before the wait for the `101`, so a cancel() closes it instead of waiting out the timeout.
+                // Stored before the wait for the `101`, so a cancel() closes it instead of waiting out the timeout.
+                val onStarted: (NotaryLink) -> Unit = { started ->
                     synchronized(this) {
                         this.notary = started
                         if (cancelled) started.close()
                     }
+                }
+                if (issuance.transport == "egress") {
+                    OkHttpEgressTransport.connect(
+                        client,
+                        issuance.notaryUrl,
+                        issuance.notaryToken,
+                        connectTimeoutMs,
+                        onBytes = listener::onBytes,
+                        onStarted = onStarted,
+                    )
+                } else {
+                    OkHttpNotaryTransport.connect(
+                        client,
+                        issuance.notaryUrl,
+                        issuance.subprotocol,
+                        issuance.notaryToken,
+                        connectTimeoutMs,
+                        listener::onBytes,
+                        onStarted,
+                    )
                 }
             } catch (e: NotaryConnectException) {
                 if (cancelled) return NativeIssuanceOutcome(status = NativeIssuanceOutcome.STATUS_CANCELLED)
@@ -123,7 +137,7 @@ class OkHttpNativeProverEngine(private val client: OkHttpClient, private val con
             }
         }
 
-        private fun issue(context: Long, notary: OkHttpNotaryTransport, target: LazyTcpTransport?): NativeIssuanceOutcome {
+        private fun issue(context: Long, notary: NotaryLink, target: LazyTcpTransport?): NativeIssuanceOutcome {
             val notaryStream = NativeProverStream(notary)
             val targetStream = target?.let {
                 runCatching { NativeProverStream(it) }.getOrElse { e ->

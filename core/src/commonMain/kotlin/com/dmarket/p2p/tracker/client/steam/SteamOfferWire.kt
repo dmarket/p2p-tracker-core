@@ -101,8 +101,13 @@ internal object SteamOfferWire {
     /** A create Steam answered EResult `16`: worded so the default transport markers (`timeout`) read it as unanswered. */
     const val CREATE_TIMEOUT = "Steam create answered EResult 16 (Timeout)"
 
+    /** `success`, else the EResult a `strError` ends with (`... try again later. (16)`); anchored, so a mid-text `(16)` is not one. */
     private fun JsonObject.eresult(): String? =
         get("success")?.takeUnless { it is JsonNull }?.let { (it as? JsonPrimitive)?.content ?: it.toString() }
+            ?: (get("strError") as? JsonPrimitive)?.takeIf { it.isString }
+                ?.let { STR_ERROR_ERESULT.find(it.content)?.groupValues?.get(1) }
+
+    private val STR_ERROR_ERESULT = Regex("""\((\d+)\)\s*$""")
 
     /**
      * Reads a cancel's answer: its HTTP [status] and its [body] (`null` when none could be read). The body is read on

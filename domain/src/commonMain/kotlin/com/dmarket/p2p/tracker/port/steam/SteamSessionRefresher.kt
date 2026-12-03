@@ -11,11 +11,11 @@ import com.dmarket.p2p.tracker.port.SessionRefreshOutcome
  * (see `CookieSteamSessionScraper` / `FetchSteamOfferCanceller`). In the foreground the browser
  * re-mints that ~24h cookie itself on navigation; in an MV3 **background** service worker nothing
  * navigates, so the cookie silently expires and the next scrape reports "logged out". This port
- * re-mints the session ahead of that, **without ever reading the durable refresh token**
- * (`steamRefresh_steam`) — the highest-sensitivity credential, kept out of this client by design
- * (the audit boundary). The web actual triggers Steam's own refresh flow and mirrors the resulting
- * cookie across the Steam web domains; a future native actual mints from an app-held refresh token
- * and writes the cookie via the platform cookie store.
+ * re-mints the session ahead of that, **without ever reading the value of the durable refresh token**
+ * (`steamRefresh_steam`) — the highest-sensitivity credential: the gateway's cookie store sends it to
+ * `login.steampowered.com` and nowhere else. Every actual runs Steam's own refresh flow (`ajaxrefresh`,
+ * then `settoken` per domain); on mobile it also re-mints a session whose access token already expired,
+ * which Steam does while the refresh token is valid.
  *
  * Contract: best-effort and idempotent. Implementations **must not throw** on the common paths —
  * a refresh failure must never break credential acquisition; it just leaves the session as-is for
@@ -28,9 +28,9 @@ interface SteamSessionRefresher {
      *
      * @param force run the handshake even though the session is [SteamWebSessionState.GONE] — i.e. ask
      *   Steam to mint a NEW session from the durable "remember me" credential the platform still holds,
-     *   rather than renew a live one. This is the only way back from a session that expired while nothing
-     *   was running; callers must bound how often they ask, since a refused mint would otherwise repeat
-     *   on every wake.
+     *   rather than renew a live one. On the web this is the only way back from a session that expired
+     *   while nothing was running; callers must bound how often they ask, since a refused mint would
+     *   otherwise repeat on every wake.
      */
     suspend fun refreshSession(force: Boolean = false): SessionRefreshOutcome
 
@@ -47,8 +47,9 @@ interface SteamSessionRefresher {
      * 2. **Scheduling the keep-alive.** [SteamWebSessionState.NEEDS_REFRESH] tells the caller when to
      *    call [refreshSession], so the renewal happens on the *session's* clock. Hanging it off the
      *    scraped credential's staleness instead lets the session expire un-renewed whenever the two
-     *    clocks drift apart, which loses the session outright — and once it is gone, nothing here can
-     *    bring it back.
+     *    clocks drift apart. On the web an expired session is then gone (one mint per episode is all that
+     *    is left); a mobile refresher re-mints an expired token from `steamRefresh_steam` and reports it
+     *    `NEEDS_REFRESH` meanwhile.
      * 3. **Identity.** Expiry alone cannot tell an account *switch* from a renewal: Steam re-`Set-Cookie`s
      *    `steamLoginSecure` for whoever signs in next, so after a re-login the cookie reads perfectly
      *    healthy while the caller's cached credential still belongs to the previous account. Pass

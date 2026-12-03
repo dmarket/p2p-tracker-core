@@ -19,10 +19,12 @@ import kotlin.time.Instant
  * @property accountMismatch whether that account and the Steam token's disagree; every Steam request stops.
  * @property steamSession the state of the Steam session in the core's vault, and the one field the app reads for it on
  *   Android and iOS (never combined with [block]). Read after every cycle, import and check:
- *   [SteamWebSessionState.ALIVE], [SteamWebSessionState.NEEDS_REFRESH] (renewed on the next cycle or check),
- *   [SteamWebSessionState.GONE] (sign in to Steam again, T-20) or [SteamWebSessionState.OTHER_ACCOUNT] (the session or
- *   the token belongs to another account than the linked one; no Steam request goes out). Ranked like [block]: a gone
- *   session reads `GONE` whoever it belonged to. While a loop runs and the session is not read yet, it says what [block]
+ *   [SteamWebSessionState.ALIVE], [SteamWebSessionState.NEEDS_REFRESH] (renewed on the next cycle or check; also an
+ *   access token that expired while the app was idle, re-minted from Steam's refresh cookie, which after a failure that
+ *   was not Steam's refusal stays so for 30 s to 10 min; not a sign-in prompt), [SteamWebSessionState.GONE] (no refresh
+ *   cookie, or Steam refused it: sign in to Steam again, T-20) or [SteamWebSessionState.OTHER_ACCOUNT] (the session or
+ *   the token belongs to another account than the linked one, an expired one included; no Steam request goes out).
+ *   Ranked like [block]: a gone session reads `GONE` whoever it belonged to, except an expired one of another account. While a loop runs and the session is not read yet, it says what [block]
  *   says of the session: [TrackerBlock.STEAM_SESSION_MISSING] reads `GONE`, [TrackerBlock.STEAM_ACCOUNT_MISMATCH] reads
  *   `OTHER_ACCOUNT`, any other block `null`. `null` while no loop runs. An import before the start (even before the
  *   tracker is built) is read by the first cycle after it.

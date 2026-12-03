@@ -9,6 +9,7 @@ import com.dmarket.p2p.tracker.adapter.steam.NoOpSteamOfferCanceller
 import com.dmarket.p2p.tracker.adapter.steam.NoOpSteamOfferCreator
 import com.dmarket.p2p.tracker.client.HttpStatusException
 import com.dmarket.p2p.tracker.client.HttpTransportException
+import com.dmarket.p2p.tracker.client.SteamProxyUnreachableException
 import com.dmarket.p2p.tracker.client.marketplace.RateLimitedException
 import com.dmarket.p2p.tracker.client.steam.SteamRateLimitedException
 import com.dmarket.p2p.tracker.credential.steam.SteamCredentialProvider
@@ -86,6 +87,7 @@ import com.dmarket.p2p.tracker.model.steam.SteamSentOffer
 import com.dmarket.p2p.tracker.model.steam.SteamTransfer
 import com.dmarket.p2p.tracker.model.steam.TradeDraft
 import com.dmarket.p2p.tracker.model.steam.isIndividualSteamId64
+import com.dmarket.p2p.tracker.net.STEAM_PROXY_UNREACHABLE_REASON
 import com.dmarket.p2p.tracker.net.redactedRemoteText
 import com.dmarket.p2p.tracker.net.redactedSummary
 import com.dmarket.p2p.tracker.notary.HostedProofException
@@ -241,7 +243,7 @@ private const val PARTNER_PARKED_MID_CHAIN = "counterparty's create chain stoppe
 internal const val LEASE_LAPSED_DROP_REASON = "lease lapsed before the Steam write"
 
 /**
- * Why a mobile create was not run: the account's sent offers, which may hold the offer an earlier lease made, could not
+ * Why a create was not run: the account's sent offers, which may hold the offer an earlier lease made, could not
  * be read. Unreported; the read runs again when the backend serves the directive again.
  */
 internal const val BIND_READ_FAILED_DROP_REASON = "sent offers unread before a create"
@@ -1090,6 +1092,11 @@ class TradeTrackerLoop(
         return UnansweredCreate(partner, directive.assetIds.toSet(), directive.deadline)
     }
 
+    /** Whether a create Steam did not answer is held for [reconcileUnansweredCreates] to settle. */
+    private suspend fun holdsUnansweredCreate(): Boolean = config.unansweredCreateGrace != null &&
+        directivesEnabled &&
+        claims.all().any { it.phase == ClaimPhase.IN_FLIGHT && it.unanswered != null }
+
     /** What a create whose answer is this offer, found among the account's sent offers, produced. */
     private fun SteamSentOffer.createResult(): CreateOfferResult =
         if (state == STEAM_OFFER_NEEDS_CONFIRMATION) CreateOfferResult.NeedsConfirmation(offerId) else CreateOfferResult.Created(offerId)
@@ -1543,8 +1550,14 @@ class TradeTrackerLoop(
      */
     private var mismatchTokenSteamId: SteamId? = null
 
-    /** Records a resolved wrong-account verdict in memory + store, skipping an unchanged write. */
+    /**
+     * Records a resolved wrong-account verdict in memory + store, skipping an unchanged write. With the session in the
+     * core's vault ([LoopConfig.steamSessionInVault]) only the verdict is kept of another account: its cached token is
+     * dropped (owner's decision 2026-12-02), on every verdict, since the wrong-account guard keeps such a session off
+     * the credential path anyway.
+     */
     private suspend fun setMismatchTokenSteamId(tokenSteamId: SteamId?) {
+        if (tokenSteamId != null && config.steamSessionInVault) credentials.dropCachedCredential(tokenSteamId)
         if (mismatchTokenSteamId == tokenSteamId) return
         mismatchTokenSteamId = tokenSteamId
         runCatching { loopState.setSteamMismatchTokenId(tokenSteamId?.value) }
@@ -1642,9 +1655,16 @@ class TradeTrackerLoop(
         // DMarket logout is surfaced by the host's cookie watch (a forced heartbeat marks the
         // schedule due) or, at the latest, by the next due heartbeat.
         val cached = lastActiveTracking
+
         // A changed Steam session state is news for DMarket, but not while a refused DMarket credential is backed off.
-        val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) ||
-            (consecutiveAuthFailures == 0 && steamSessionResendAt.let { it == null || clock.now() >= it } && steamSessionChangedSinceSent())
+        suspend fun sessionNews() = consecutiveAuthFailures == 0 &&
+            steamSessionResendAt.let { it == null || clock.now() >= it } &&
+            steamSessionChangedSinceSent()
+
+        // A respawned worker would idle to the next heartbeat (up to an hour) past the claim's TTL: a held create needs
+        // a cycle that reads the sent offers, and only a heartbeat gives a cache-less instance one.
+        suspend fun heldCreate() = consecutiveAuthFailures == 0 && cached == null && holdsUnansweredCreate()
+        val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) || sessionNews() || heldCreate()
         val action = CyclePolicy.decide(heartbeatDue, hasTrackingList = cached != null)
         if (action == CycleAction.IDLE) return@withLock TickOutcome.EMPTY
         // Backing off a refused credential: until the retry is due the cycle does nothing, so the watch pass on a
@@ -1701,8 +1721,10 @@ class TradeTrackerLoop(
         }
         var acquired = credentials.current()
         // First cycle of an episode that finds the session gone: ask Steam to mint a new one from the
-        // durable "remember me" credential the platform still holds. That is the only way back — a session
-        // past its expiry cannot be renewed — and it is why the user's own "log in" click on Steam completes
+        // durable "remember me" credential the platform still holds. On the web that is the only way back (an
+        // expired session reads GONE there; a mobile refresher re-mints it before it gets here, and answers this
+        // mint without a request when it has no refresh cookie or Steam refused the token) — and it is why the
+        // user's own "log in" click on Steam completes
         // instantly with no password: the same handshake, run by Steam's page.
         //
         // Exactly ONE attempt per episode, gated on the persisted flag still being clear: a refused mint
@@ -1879,7 +1901,9 @@ class TradeTrackerLoop(
 
     /**
      * The Steam session's state as the app shows it (`TrackerState.steamSession`) and the mobile heartbeat sends it,
-     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to;
+     * ranked like [TrackerBlock]: a session that is gone reads [SteamWebSessionState.GONE] whoever it belonged to (on
+     * mobile an expired one is not gone: another account's reads `OTHER_ACCOUNT`, the expected account's
+     * `NEEDS_REFRESH` while Steam can re-mint it);
      * otherwise a wrong-account verdict ([linkedSteamIdMismatch]) or a session not the linked account's reads
      * [SteamWebSessionState.OTHER_ACCOUNT]. A verdict about a token the core's own session no longer names (a new
      * session was imported since) does not count: the next cycle judges the new one. No network.
@@ -2309,23 +2333,24 @@ class TradeTrackerLoop(
     /**
      * The `time_historical_cutoff` of a create's bind read: where the lease before this one may have started (this
      * lease's start, counted back on the lease clock and turned into Steam's time by the wall clock, less one lease TTL),
-     * less [com.dmarket.p2p.tracker.config.SteamWriteConfig.bindLookbackMargin].
+     * less [com.dmarket.p2p.tracker.config.SteamWriteConfig.bindLookbackMargin]. Without a [leaseClock] no lease start is
+     * known, and the read counts back from now.
      */
-    private suspend fun bindCutoff(directive: Directive, lease: ElapsedClock): Instant = leaseLock.withLock {
+    private suspend fun bindCutoff(directive: Directive): Instant = leaseLock.withLock {
         val window = leases[directive.directiveId]
-        val sinceLeased = window?.let { lease.elapsed() - it.leasedAt } ?: Duration.ZERO
+        val sinceLeased = leaseClock?.let { lease -> window?.let { lease.elapsed() - it.leasedAt } } ?: Duration.ZERO
         val ttl = window?.ttl ?: directive.leaseTtl ?: config.leaseTtl
         clock.now() - sinceLeased - ttl - config.tunables.steamWrites.bindLookbackMargin
     }
 
     /**
-     * Before a mobile create writes, the offer an earlier lease of it made, maybe on another device that never reported
-     * it (the backend serves the same `create_offer` again and does not say so): a sent offer to [partner] giving exactly
-     * the directive's assets, in a state [CreateOfferMatch.BINDABLE_STATES] names, read with `active_only=1` from
-     * [bindCutoff], and not another deal's ([offersOfOtherDeals]). Its result is reported as the create's own, and
-     * nothing is created. [Result.success] of `null`: no
-     * such offer, or no read to make (no [leaseClock]: web and headless run as before). A failed read is a
+     * Before every create writes, on every host, the offer an earlier lease of it made, maybe on another device that
+     * never reported it (the backend serves the same `create_offer` again and does not say so): a sent offer to [partner]
+     * giving exactly the directive's assets, in a state [CreateOfferMatch.BINDABLE_STATES] names, read with
+     * `active_only=1` from [bindCutoff], and not another deal's ([offersOfOtherDeals]). Its result is reported as the
+     * create's own, and nothing is created. [Result.success] of `null`: no such offer. A failed read is a
      * [Result.failure]: the caller creates nothing this cycle, and the read runs again when the directive is served again.
+     * A Steam read client that does not list sent offers fails every read, so a host without one creates nothing.
      * The read is the cycle's one ([CreateBindScope.sentOffers]), made by the first create that gets here.
      */
     private suspend fun boundOffer(
@@ -2335,10 +2360,9 @@ class TradeTrackerLoop(
         tracking: List<TrackedDeal>,
         bind: CreateBindScope,
     ): Result<CreateOfferResult?> {
-        val lease = leaseClock ?: return Result.success(null)
         val read = bind.sentOffers {
             // One read covers every create of the cycle, so it reaches back to the earliest cutoff among them.
-            val cutoff = (bind.creates + directive).minOf { bindCutoff(it, lease) }
+            val cutoff = (bind.creates + directive).minOf { bindCutoff(it) }
             // A stopped cycle is no failed read: let it through to withDealClaim, which releases the claim on disk.
             runCatchingUnlessCancelled { steamReader.sentOffers(credential, cutoff) }.onFailure {
                 // Once per cycle, into the throttle before anything awaits, as a refused POST is: chains re-gate on
@@ -3094,6 +3118,13 @@ class TradeTrackerLoop(
             directive.dealId?.let { offerGuard?.addLease(CreateLease(it, partner, directive.assetIds.toSet(), clock.now())) }
             // An unread offer list is no proof there is no offer: creating now could make the deal's second one.
             val bound = boundOffer(directive, partner, credential, activeTracking, bind).getOrElse {
+                // The proxy kept the read from Steam: the create is not sent, exactly as when it keeps the POST.
+                if (it is SteamProxyUnreachableException) {
+                    val notSent = CreateOfferResult.NotSent(STEAM_PROXY_UNREACHABLE_REASON)
+                    emitDeferred(directive, notSent.reason, retryAfterSeconds = null)
+                    resolveCreateWaiter(directive, notSent)
+                    return@withDealClaim WriteAttempt(stopChain = true, reason = notSent.reason, notSent = notSent) to ClaimEnd.Released
+                }
                 emitDropped(directive, BIND_READ_FAILED_DROP_REASON)
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(BIND_READ_FAILED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = BIND_READ_FAILED_DROP_REASON) to ClaimEnd.Released

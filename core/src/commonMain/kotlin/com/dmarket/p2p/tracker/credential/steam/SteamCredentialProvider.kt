@@ -55,7 +55,8 @@ import kotlin.time.Duration
  * [SteamSessionRefresher.refreshSession] exactly when the session enters its renewal window — including
  * on the fresh-cache fast path, which is the case that matters. Driving it off this credential's
  * staleness alone (the only trigger before) means that whenever the two ~24h clocks drift apart the
- * session expires un-renewed, and a session that has expired cannot be renewed at all. This is what lets
+ * session expires un-renewed, and on the web an expired session reads `GONE` and waits for the loop's one
+ * mint per episode (a mobile refresher re-mints it from `steamRefresh_steam`). This is what lets
  * a background (no-navigation) host stay logged in. Fire-and-forget: any failure is swallowed and the
  * scrape proceeds regardless, so session-refresh can never break credential acquisition. Defaults to a
  * no-op refresher, which reports `ALIVE` and never renews.
@@ -92,7 +93,7 @@ class SteamCredentialProvider(
 
     /**
      * `true` when there is **corroborated** proof that no Steam web session exists at all: the
-     * `steamLoginSecure` cookie is gone or already expired (see
+     * `steamLoginSecure` cookie is gone, or expired and not re-mintable (see
      * [SteamSessionRefresher.sessionState]) on a path that
      * could not produce a credential. Reset to `false` on any successful acquisition, including the
      * cheap fresh-cache confirmation below.
@@ -135,7 +136,9 @@ class SteamCredentialProvider(
 
     /**
      * Ask Steam to mint a NEW web session from the durable "remember me" credential the platform holds —
-     * the only way back from a session that expired while nothing was running. Returns `true` when a
+     * on the web the only way back from a session that expired while nothing was running (a mobile refresher
+     * re-mints an expired session on the ordinary path, and refuses this mint without a refresh cookie or for a
+     * token Steam refused). Returns `true` when a
      * usable session exists afterwards.
      *
      * Separate from [current] on purpose: it is the one call here that spends requests on a session
@@ -193,8 +196,8 @@ class SteamCredentialProvider(
      *   inline, so the caller gets the new account's credential on this very call.
      * - `NEEDS_REFRESH` → renew the session **now**, on the session's own clock. This is the only place
      *   that can: hanging the keep-alive off the scraped credential's staleness (the sole trigger before)
-     *   means that whenever the two ~24h clocks drift apart, the session expires un-renewed and is lost
-     *   for good. The cached credential is returned either way — it is still fresh, and a failed re-mint
+     *   means that whenever the two ~24h clocks drift apart, the session expires un-renewed (on the web
+     *   that is a `GONE` session). The cached credential is returned either way — it is still fresh, and a failed re-mint
      *   costs nothing but is retried on the next cycle, bounded by the headroom window.
      * - `GONE` → report logged-out so the loop surfaces it; no request, nothing here can restore it.
      *
@@ -207,7 +210,7 @@ class SteamCredentialProvider(
         when (sessionState(fresh.subjectSteamId)) {
             SteamWebSessionState.GONE -> {
                 sessionMissing = true
-                vault.clearSteamCredential() // see refreshLocked's GONE branch — same reason.
+                vault.clearSteamCredential() // see goneLocked — same reason.
                 null
             }
 
@@ -236,6 +239,11 @@ class SteamCredentialProvider(
                 fresh
             }
         }
+    }
+
+    /** Drops the cached credential when it is [steamId]'s: the wrong-account verdict keeps no token of that account. */
+    suspend fun dropCachedCredential(steamId: SteamId) = mutex.withLock {
+        if (vault.readSteamCredential()?.subjectSteamId == steamId) vault.clearSteamCredential()
     }
 
     /** [SteamSessionRefresher.sessionState] with the port's fail-open contract enforced locally. No network. */
@@ -272,24 +280,15 @@ class SteamCredentialProvider(
         if (!force && cached != null && cached.isFresh(clock.now(), skew)) return cached
 
         // No usable session ⇒ neither call below can succeed, so spend no requests on them (one free
-        // cookie read decides). [sessionRefresher] RENEWS a live session — that is what its own expiry
-        // self-gate is for — and Steam answers a renew for a session that is already gone with
-        // `InvalidParam`, even when the durable refresh cookie is still valid (verified on real traffic).
-        // The scrape then reads its token from that same session cookie, so it can only ever come back
-        // empty. Getting out of this state needs Steam's own login flow, which the host
-        // prompts for; the host also watches the session cookie, so the loop is woken the moment one
-        // reappears — retrying on every wake buys no recovery speed, it just hammers Steam.
+        // cookie read decides). Which sessions read GONE is the refresher's call: on the web an expired one
+        // (the loop's one mint per episode is the way back there; retrying on every wake would only hammer
+        // Steam, and the host's cookie watch wakes the loop when a session reappears); on mobile only one
+        // without `steamRefresh_steam` or whose re-mint Steam refused. An expired token is no dead end by
+        // itself: Steam re-mints from it while `steamRefresh_steam` is valid (measured ≈3 and ≈5 days after
+        // expiry, see DefaultSteamSessionRefresher).
+        val readAt = clock.now()
         val state = sessionState()
-        if (state == SteamWebSessionState.GONE) {
-            lastRefreshFailedLoggedOut = true
-            sessionMissing = true
-            // Drop the cached token with the session it belonged to. A token whose session is gone is
-            // unusable by definition, and keeping it only preserves a stale *identity*: if the user comes
-            // back as a different account, this entry is what the fresh-cache path would otherwise hand out
-            // for the rest of its ~24h life.
-            vault.clearSteamCredential()
-            return null
-        }
+        if (state == SteamWebSessionState.GONE) return goneLocked()
 
         // Best-effort: keep the Steam web session cookie alive before the scrape that relies on it — only
         // when it is actually due (an ALIVE session would just re-read the cookie and report NOT_NEEDED).
@@ -301,6 +300,16 @@ class SteamCredentialProvider(
         } catch (_: Exception) {
             // Transient infra error: don't flip the logged-out flag; return stale-or-null vault.
             return vault.readSteamCredential()
+        }
+
+        // Mobile only: an expired session read NEEDS_REFRESH (it has a refresh cookie) and the re-mint above did not
+        // bring it back. Elsewhere NEEDS_REFRESH means a token still live at [readAt], so this never runs there.
+        // Steam refused it → GONE; a temporary failure → no credential this time and no logged-out verdict, the
+        // cache kept, and the refresher retries later.
+        if (scraped != null && state == SteamWebSessionState.NEEDS_REFRESH && scraped.expiresAt <= readAt) {
+            if (sessionState() == SteamWebSessionState.GONE) return goneLocked()
+            sessionMissing = false
+            return null
         }
 
         if (scraped == null) {
@@ -324,5 +333,17 @@ class SteamCredentialProvider(
         lastRefreshFailedLoggedOut = false
         sessionMissing = false
         return scraped
+    }
+
+    /** No usable session: the logged-out and missing-session verdicts, and the cache dropped. Holds [mutex]. */
+    private suspend fun goneLocked(): SteamCredential? {
+        lastRefreshFailedLoggedOut = true
+        sessionMissing = true
+        // Drop the cached token with the session it belonged to. A token whose session is gone is
+        // unusable by definition, and keeping it only preserves a stale *identity*: if the user comes
+        // back as a different account, this entry is what the fresh-cache path would otherwise hand out
+        // for the rest of its ~24h life.
+        vault.clearSteamCredential()
+        return null
     }
 }

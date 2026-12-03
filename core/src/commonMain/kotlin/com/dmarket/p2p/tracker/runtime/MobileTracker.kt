@@ -193,6 +193,8 @@ class MobileTracker(
             loginBaseUrl = config.steamEndpoints.loginBaseUrl,
             communityBaseUrl = config.steamEndpoints.communityBaseUrl,
             storeBaseUrl = config.steamEndpoints.storeBaseUrl,
+            // An expired access token is re-minted from steamRefresh_steam; Steam's refusal is kept across processes.
+            expiredRemint = platform.remintRefusals,
         )
         val marketplace = hostMarketplaceClient?.create(baseUrl, platform.marketplaceAuthenticator, timeoutMs, config.marketplaceRetry)
             ?: KtorMarketplaceClient(

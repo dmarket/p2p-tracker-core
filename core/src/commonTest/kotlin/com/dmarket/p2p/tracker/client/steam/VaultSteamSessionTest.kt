@@ -1,10 +1,12 @@
 package com.dmarket.p2p.tracker.client.steam
 
+import com.dmarket.p2p.tracker.adapter.host.InMemoryCredentialVault
 import com.dmarket.p2p.tracker.adapter.host.InMemoryDeviceKeyValueStore
 import com.dmarket.p2p.tracker.adapter.host.SealedSteamCookieVault
 import com.dmarket.p2p.tracker.adapter.host.VaultSteamCookieStore
 import com.dmarket.p2p.tracker.client.createSteamHttpClient
 import com.dmarket.p2p.tracker.credential.steam.DefaultSteamSessionRefresher
+import com.dmarket.p2p.tracker.credential.steam.SteamCredentialProvider
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.steam.SteamCookie
 import com.dmarket.p2p.tracker.port.SessionRefreshOutcome
@@ -128,10 +130,11 @@ class VaultSteamSessionTest {
     }
 
     /** Steam's refresh: ajaxrefresh on login, then settoken on the redir domain, whose Set-Cookie is the new session. */
-    private fun steam(seen: MutableList<HttpRequestData>, rotated: String): MockEngine = MockEngine { request ->
+    private fun steam(seen: MutableList<HttpRequestData>, rotated: String, refuse: Boolean = false): MockEngine = MockEngine { request ->
         seen += request
         val path = request.url.encodedPath
         when {
+            refuse && request.url.host == "login.steampowered.com" -> json("""{"success":false,"error":8}""")
             request.url.host == "login.steampowered.com" && path == "/jwt/ajaxrefresh" -> {
                 val redir = (request.body as FormDataContent).formData["redir"]
                 json(
@@ -187,6 +190,46 @@ class VaultSteamSessionTest {
             assertEquals("https://${it.url.host}", it.headers[HttpHeaders.Origin])
         }
         assertEquals(4, seen.size)
+    }
+
+    @Test
+    fun withoutTheMobileOptInAnExpiredSessionReadsGoneAndCostsNoRequest() = runTest {
+        // The web and headless configuration: no expiredRemint store, as JsApi builds it.
+        session(left = (-120).hours)
+        val seen = mutableListOf<HttpRequestData>()
+        val http = createSteamHttpClient(steam(seen, loginSecure(24.hours)), cookies = jar)
+        val gateway = KtorSteamWebSessionGateway(http, jar)
+        val refresher = DefaultSteamSessionRefresher(gateway, clock)
+        val provider = SteamCredentialProvider(InMemoryCredentialVault(), CookieSteamSessionScraper(gateway), clock, refresher)
+
+        assertEquals(SteamWebSessionState.GONE, refresher.sessionState(alice))
+        assertNull(provider.current())
+        assertTrue(provider.sessionMissing)
+        assertTrue(provider.lastRefreshFailedLoggedOut)
+        assertEquals(emptyList(), seen)
+    }
+
+    @Test
+    fun withTheMobileOptInAnExpiredSessionIsReMintedOnceAndARefusalIsKept() = runTest {
+        session(left = (-120).hours)
+        val refusals = InMemoryDeviceKeyValueStore()
+        val seen = mutableListOf<HttpRequestData>()
+        val http = createSteamHttpClient(steam(seen, loginSecure(24.hours), refuse = true), cookies = jar)
+        val refresher = DefaultSteamSessionRefresher(KtorSteamWebSessionGateway(http, jar), clock, expiredRemint = refusals)
+
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, refresher.sessionState(alice))
+        assertEquals(SessionRefreshOutcome.NOT_LOGGED_IN, refresher.refreshSession())
+        assertEquals(SteamWebSessionState.GONE, refresher.sessionState(alice))
+        val asked = seen.size
+        assertEquals(SessionRefreshOutcome.NOT_LOGGED_IN, refresher.refreshSession(force = true))
+        // A new process: a new refresher over the same store.
+        val next = DefaultSteamSessionRefresher(KtorSteamWebSessionGateway(http, jar), clock, expiredRemint = refusals)
+        assertEquals(SteamWebSessionState.GONE, next.sessionState(alice))
+        assertEquals(SessionRefreshOutcome.NOT_LOGGED_IN, next.refreshSession())
+        assertEquals(asked, seen.size)
+        // Only the token's id is stored: no access token, no cookie value.
+        val stored = checkNotNull(refusals.get("steam_remint_refused"))
+        assertFalse(loginSecure((-120).hours).substringAfter("%7C%7C") in stored)
     }
 
     @Test

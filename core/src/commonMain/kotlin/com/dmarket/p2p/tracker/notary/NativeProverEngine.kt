@@ -12,7 +12,8 @@ import kotlin.time.Duration
 
 /**
  * The native prover as [NativeNotaryProver] sees it: the steam-provenance C ABI behind a platform's bridge and its
- * connections (Android: `NativeProverBridge` over JNI, the notary over OkHttp's WebSocket, the target over TCP).
+ * connections (Android: `NativeProverBridge` over JNI, the notary or the Worker frontend over OkHttp's WebSocket, the
+ * target over TCP).
  * The platform part only connects, issues, presents and reports what it observed; every decision is in common code.
  */
 interface NativeProverEngine {
@@ -43,6 +44,8 @@ interface NativeIssuanceListener {
  *
  * @property targetHost the host the MPC target connection dials (port [targetPort]); unused in proxy mode, where the
  *   notary dials it.
+ * @property transport `direct` (the notary at [notaryUrl]) or `egress` (proxy only: the Worker frontend at [notaryUrl],
+ *   `tlsn.notary.egress.v1`), as [com.dmarket.p2p.tracker.config.NotaryConfig.transport].
  */
 class NativeIssuance(
     val mode: IssuanceMode,
@@ -55,9 +58,10 @@ class NativeIssuance(
     val policy: String,
     val deadline: Duration,
     val targetPort: Int = 443,
+    val transport: String = "direct",
 ) {
     override fun toString(): String =
-        "NativeIssuance(mode=$mode, notaryUrl=$notaryUrl, notaryToken=<redacted>, target=$targetHost:$targetPort, " +
+        "NativeIssuance(mode=$mode, transport=$transport, notaryUrl=$notaryUrl, notaryToken=<redacted>, target=$targetHost:$targetPort, " +
             "config=<redacted>, body=${body?.let { "<${it.size} bytes>" }}, policy=$policy, deadline=$deadline)"
 }
 

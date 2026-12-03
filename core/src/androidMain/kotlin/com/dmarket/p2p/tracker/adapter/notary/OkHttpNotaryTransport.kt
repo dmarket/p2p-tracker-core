@@ -16,6 +16,14 @@ import java.util.concurrent.locks.LockSupport
 /** The notary did not open: [upgradeStatus] is its answer to the upgrade, `null` when it never answered. */
 internal class NotaryConnectException(val upgradeStatus: Int?, message: String) : IOException(message)
 
+/** The notary's connection, direct or through the Worker, as the engine reads it once an issuance failed. */
+internal interface NotaryLink : NativeProverTransport {
+    /** The close code that ended the session after it opened, with [closeReason]; `null` while nothing ended it. */
+    val closeCode: Int?
+
+    val closeReason: String?
+}
+
 /**
  * The notary's WebSocket as a [NativeProverTransport]: the binary payload of the authenticated WSS
  * (`notary/CLIENT_CONTRACT.md` §1–2). Opened by [connect], which waits for the `101` before the prover's stream
@@ -29,8 +37,7 @@ internal class NotaryConnectException(val upgradeStatus: Int?, message: String) 
  * - [shutdownOutput] sends the close frame (no more data from us) and keeps reading until the notary's close.
  * - [close] cancels the socket and unblocks a pending [read].
  */
-internal class OkHttpNotaryTransport private constructor(private val onBytes: (sent: Long, received: Long) -> Unit) :
-    NativeProverTransport {
+internal class OkHttpNotaryTransport private constructor(private val onBytes: (sent: Long, received: Long) -> Unit) : NotaryLink {
     private val incoming = LinkedBlockingQueue<Chunk>(INCOMING_FRAMES)
     private val opened = CountDownLatch(1)
     private lateinit var socket: WebSocket
@@ -50,10 +57,10 @@ internal class OkHttpNotaryTransport private constructor(private val onBytes: (s
     @Volatile private var upgradeStatus: Int? = null
 
     /** The notary's close code after the `101`, with [closeReason]; `null` while it has not closed. */
-    @Volatile var closeCode: Int? = null
+    @Volatile override var closeCode: Int? = null
         private set
 
-    @Volatile var closeReason: String? = null
+    @Volatile override var closeReason: String? = null
         private set
 
     /** The subprotocol the notary selected. */

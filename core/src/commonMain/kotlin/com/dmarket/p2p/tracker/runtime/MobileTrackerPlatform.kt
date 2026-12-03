@@ -146,6 +146,9 @@ abstract class MobileTrackerPlatform(tokens: MarketplaceTokenSupplier) {
         override suspend fun clearSteamCookies() = inInstall { writeCookiesLocked(emptyList()) }
     }
 
+    /** Where the refresher keeps Steam's refusal to re-mint an expired token ([installStore]; erased with the account state). */
+    internal val remintRefusals: DeviceKeyValueStore get() = installStore
+
     /**
      * Where the core's Steam session lives: [webCookies] when the host chose it, else the sealed vault ([steamCookies])
      * matched by the core. Each call settles the install first.
@@ -237,6 +240,7 @@ abstract class MobileTrackerPlatform(tokens: MarketplaceTokenSupplier) {
     suspend fun clearAccountState() = mutex.withLock {
         clearAccountStore()
         installStore.remove(ACTIVE_ACCOUNT)
+        installStore.remove(DeviceVaultKeys.STEAM_REMINT_REFUSED)
         sealedVault.clearSteamCredential()
         writeCookiesLocked(emptyList())
         webCookies?.clearSession()
@@ -251,6 +255,7 @@ abstract class MobileTrackerPlatform(tokens: MarketplaceTokenSupplier) {
         if (!installMarker.isSameInstall()) {
             clearAccountStore()
             installStore.remove(ACTIVE_ACCOUNT)
+            installStore.remove(DeviceVaultKeys.STEAM_REMINT_REFUSED)
             sealedVault.clearSteamCredential()
             writeCookiesLocked(emptyList())
             sealedStore.remove(DeviceVaultKeys.DEVICE_ID)
