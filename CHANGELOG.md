@@ -14,6 +14,8 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [1.6.0-beta] - 2026-12-03
+
 ### Added
 
 - Android: native proofs in proxy mode reach the notary through the Worker frontend when `NotaryConfig.transport` is `"egress"`, as the web prover does; `notaryUrl` is then the Worker's WSS address.
@@ -716,7 +718,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...HEAD
+[1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta
 [1.4.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.3.0-beta...v1.4.0-beta
 [1.3.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.2.0-beta...v1.3.0-beta
