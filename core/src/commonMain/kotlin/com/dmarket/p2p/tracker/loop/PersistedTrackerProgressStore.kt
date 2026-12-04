@@ -120,7 +120,10 @@ private fun StoredDirectiveOutcome.toDomain(id: DirectiveId): DirectiveOutcome? 
  * and handled-directive set (single-flight) survive the process: an MV3 service-worker respawn over
  * `chrome.storage.local`, a restart over a file. Every value is a JSON string under its own key.
  */
-class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = InMemoryDeviceKeyValueStore()) : TrackerProgressStore {
+class PersistedTrackerProgressStore(
+    private val storage: DeviceKeyValueStore = InMemoryDeviceKeyValueStore(),
+    private val reportLock: ReportLock = ReportLock(),
+) : TrackerProgressStore {
     private val reportedSerializer = MapSerializer(String.serializer(), StoredReportedStatus.serializer())
     private val handledSerializer = SetSerializer(String.serializer())
     private val outcomesSerializer = MapSerializer(String.serializer(), StoredDirectiveOutcome.serializer())
@@ -154,13 +157,15 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
      * single lock would serialise exactly the writes the concurrent chains exist to overlap.
      * [recordDirectiveOutcome] and [clearDirectiveOutcomes] do share one — they share a key.
      *
+     * The report-journal keys (`tracker_reported`, `tracker_accepted_proofs`) are the exception: they fold
+     * under the injected [reportLock], which the report coroutine's writers share with the cycle's
+     * (ADR-0004), rather than under a private mutex.
+     *
      * Reads are deliberately left unguarded: they mutate nothing, and a reader that races a writer sees
      * either the old or the new value — both are states the caller already tolerates across respawns.
      */
-    private val reportedMutex = Mutex()
     private val handledMutex = Mutex()
     private val outcomesMutex = Mutex()
-    private val acceptedProofsMutex = Mutex()
     private val onlineBudgetsMutex = Mutex()
     private val freshProofMutex = Mutex()
 
@@ -172,7 +177,7 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         }
     }
 
-    override suspend fun recordReported(updates: Map<DealId, ReportedStatus>) = reportedMutex.withLock {
+    override suspend fun recordReported(updates: Map<DealId, ReportedStatus>) = reportLock.withReportLock {
         val merged = (loadReported() + updates).entries.associate { (id, s) ->
             id.value to StoredReportedStatus(s.lastOfferCode, s.lastHistoryCode, s.historyInitiatorReported, s.historySettlementReported)
         }
@@ -213,7 +218,7 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         ProofIntent(DealId(stored.dealId), source, stored.steamStatusCode) to Instant.fromEpochMilliseconds(stored.atMs)
     }.toMap()
 
-    override suspend fun recordAcceptedProof(intent: ProofIntent, at: Instant) = acceptedProofsMutex.withLock {
+    override suspend fun recordAcceptedProof(intent: ProofIntent, at: Instant) = reportLock.withReportLock {
         val entry = StoredAcceptedProof(
             dealId = intent.dealId.value,
             source = intent.source.wireName,
@@ -226,7 +231,7 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         storage.set(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, TrackerJson.encodeToString(acceptedProofsSerializer, merged))
     }
 
-    override suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) = acceptedProofsMutex.withLock {
+    override suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) = reportLock.withReportLock {
         val remaining = loadStoredAcceptedProofs().filterNot { stored -> intents.any { stored.identifies(it) } }
         storage.set(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, TrackerJson.encodeToString(acceptedProofsSerializer, remaining))
     }
