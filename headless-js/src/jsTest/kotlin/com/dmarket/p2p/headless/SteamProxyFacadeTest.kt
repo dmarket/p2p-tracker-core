@@ -3,6 +3,8 @@ package com.dmarket.p2p.headless
 import com.dmarket.p2p.headless.node.LoopbackProxy
 import com.dmarket.p2p.headless.node.LoopbackServer
 import com.dmarket.p2p.headless.node.tempDir
+import com.dmarket.p2p.headless.proxy.STEAM_PROXY_UNREACHABLE_MESSAGE
+import com.dmarket.p2p.headless.proxy.allowLoopbackSteamProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
 import kotlinx.coroutines.delay
@@ -10,6 +12,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -28,8 +31,14 @@ class SteamProxyFacadeTest {
     private val servers = mutableListOf<LoopbackServer>()
     private val handles = mutableListOf<Any>()
 
+    @BeforeTest
+    fun allowLoopbackProxies() {
+        allowLoopbackSteamProxy = true
+    }
+
     @AfterTest
     fun closeAll() {
+        allowLoopbackSteamProxy = false
         handles.forEach { runCatching { stop(it) } }
         proxies.forEach { it.close() }
         servers.forEach { it.close() }
@@ -115,7 +124,7 @@ class SteamProxyFacadeTest {
         )
         val unreachable = host.named("SteamProxyUnreachable").single()
         assertEquals(listOf("deal-1"), (unreachable.dealIds as Array<String>).toList())
-        assertEquals("could not connect to the proxy: ECONNREFUSED", unreachable.detail)
+        assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, unreachable.detail)
         val state = trackerState(handle)
         assertEquals(true, state.steamProxyUnreachable)
         assertEquals(T0.toEpochMilliseconds().toDouble(), state.steamProxyUnreachableSinceMs)

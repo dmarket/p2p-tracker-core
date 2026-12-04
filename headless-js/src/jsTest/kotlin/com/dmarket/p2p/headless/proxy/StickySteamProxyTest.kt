@@ -65,6 +65,7 @@ class StickySteamProxyTest {
 
     @BeforeTest
     fun spyOnGlobalFetch() {
+        allowLoopbackSteamProxy = true
         val global: dynamic = js("globalThis")
         realFetch = global.fetch
         val real = realFetch
@@ -76,6 +77,7 @@ class StickySteamProxyTest {
 
     @AfterTest
     fun closeAll() {
+        allowLoopbackSteamProxy = false
         js("globalThis").fetch = realFetch
         clients.forEach { it.close() }
         proxies.forEach { it.close() }
