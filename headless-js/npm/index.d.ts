@@ -17,30 +17,94 @@ export interface TrackerHandle {
     readonly [trackerHandle]: never;
 }
 
-/** The `prover` option: with it the tracker proves, each proof in a prover process of its own. */
-export interface ProverOptions {
+declare const proverPoolHandle: unique symbol;
+
+/** Identifies one prover pool. Carries nothing. */
+export interface ProverPoolHandle {
+    readonly [proverPoolHandle]: never;
+}
+
+declare const rateGuardHandle: unique symbol;
+
+/** Identifies the process's edge rate guard. Carries nothing. */
+export interface RateGuardHandle {
+    readonly [rateGuardHandle]: never;
+}
+
+/** Where a line given to a pool's `onProverLine` comes from: a prover process's output, or the pool's own line about one. */
+export type ProverLineStream = "stdout" | "stderr" | "host";
+
+/** The options of `createProverPool`. */
+export interface ProverPoolOptions {
+    /** Proof slots, and the most prover processes that exist at once, idle ones included. 1 to 16, 1 by default. */
+    size?: number;
     /** Issuance protocol. Proxy requires an enabled, routed notary and proxy-capable assets; no fallback. */
     mode?: "mpc" | "proxy";
     /** direct (default) or proxy-only egress; notaryUrl is the Worker frontend for egress. Requires capable assets. */
     transport?: "direct" | "egress";
-    /** The notary proofs go to, and the one each upgrade is signed for; the tracker's `notaryUrl` when unset. */
+    /** The notary every proof goes to, and the one each upgrade is signed for; `defaultNotaryUrl()` by default. */
     notaryUrl?: string;
-    /** Proofs at once, 1 or 2 (1 by default); each holds a process of up to ~700 MB. */
-    maxConcurrency?: number;
-    /** Proofs one prover process serves before it is ended, 1 to 5 (1 by default). */
+    /** Proofs one prover process serves before it is ended, 1 to 5 (1 by default); all of one tracker's. */
     proofsPerChild?: number;
     /** The prover's MPC threads per process, 1 to 16 (2 by default). */
     threadCount?: number;
     /** Where the prover's `pkg/` and `transport/` are; this package's directory by default. */
     assetsDir?: string;
-    /** From a proof's start to its process asking for the upgrade headers; 30 000 by default. */
+    /** From a proof's start to its process asking for the upgrade headers; 30 000 by default. Starts when a slot is granted. */
     connectDeadlineMs?: number;
     /** From that ask to the proof's answer; 240 000 by default. */
     sessionDeadlineMs?: number;
+    /** Each line of a prover process's output, and each of the pool's own lines (a JSON object), redacted. */
+    onProverLine?: (stream: ProverLineStream, line: string) => void;
+    /** The clock, in epoch milliseconds; the system clock by default. */
+    nowMs?: () => number;
 }
 
-/** Where a line given to `onProverLine` comes from: a prover process's output, or the host's own line about one. */
-export type ProverLineStream = "stdout" | "stderr" | "host";
+/** Why a request is where it is: waiting for a slot, holding one, or failing and waiting to be tried again. */
+export interface ProofRequestState {
+    /** The `accountLabel` of the tracker that asked. */
+    readonly accountLabel: string;
+    readonly dealId: string;
+    readonly kind: "status" | "hold_expiry";
+    readonly state: "queued" | "proving" | "failing";
+    /** When the deal behind the request is due; `null` when it has none (ordered last, never `atRisk`). */
+    readonly deadlineMs: number | null;
+    /** 1-based place while `queued`, else `null`. */
+    readonly position: number | null;
+    /** From the requests ahead and `recentProofDurationMs`; `null` while no duration is known. */
+    readonly predictedFinishMs: number | null;
+    /** Whether the request is predicted to end too close to its deadline; `false` without a deadline. */
+    readonly atRisk: boolean;
+    /** When the request entered the queue. */
+    readonly sinceMs: number;
+}
+
+/** What a prover pool holds right now. Never carries a credential or a proxy. */
+export interface ProverPoolState {
+    readonly size: number;
+    /** Prover processes alive now, idle included; at most `size`. */
+    readonly processes: number;
+    /** Requests holding a slot. */
+    readonly running: number;
+    /** Requests waiting for one. */
+    readonly queued: number;
+    /** The process-wide notary backoff, while one is in force. */
+    readonly notaryBackoffUntilMs: number | null;
+    /** Median duration of the pool's recent proofs (the last 20); `null` before the first. */
+    readonly recentProofDurationMs: number | null;
+    /** Every request queued, running or failing, in grant order. */
+    readonly requests: readonly ProofRequestState[];
+}
+
+/** What the process's rate guard holds right now. */
+export interface RateGuardState {
+    /** 429 answers of every tracker's DMarket requests in the last 10 s. */
+    readonly answers: number;
+    /** DMarket requests of every tracker in flight now. */
+    readonly inFlight: number;
+    /** While every tracker's requests are held: when they resume. */
+    readonly holdUntilMs: number | null;
+}
 
 export interface HeadlessTrackerOptions {
     /** Where each Steam account's loop state is kept. The pushed secrets are never written there, or anywhere. */
@@ -51,14 +115,24 @@ export interface HeadlessTrackerOptions {
     steamWrites?: boolean;
     /** The notary proofs go to; `defaultNotaryUrl()` by default. */
     notaryUrl?: string;
-    /** Without it the tracker makes no proof. */
-    prover?: ProverOptions;
+    /**
+     * The process's prover pool, the same handle for every tracker: with it the tracker proves, through the pool; without
+     * it, it makes none. `prover` and `onProverLine` moved to `createProverPool`: passing either throws.
+     */
+    proverPool?: ProverPoolHandle;
+    /**
+     * The host's name for this tracker, carried on every event and in the pool's requests; never sent to DMarket.
+     * 1 to 64 of `[A-Za-z0-9._-]`; `"default"` when unset.
+     */
+    accountLabel?: string;
+    /** Delay of the first cycle after `start`, in ms; 0 by default. */
+    startDelayMs?: number;
+    /** The process's edge rate guard, the same handle for every tracker. */
+    rateGuard?: RateGuardHandle;
     /** Each of the loop's events, as a JSON string with no secret in it. */
     onEvent?: (json: string) => void;
     /** How each proof ended, before the loop's event about it. */
     onProofOutcome?: (outcome: ProofOutcome) => void;
-    /** Each line of a prover process's output, and each of the host's lines about them (a JSON object), redacted. */
-    onProverLine?: (stream: ProverLineStream, line: string) => void;
     /** The clock, in epoch milliseconds; the system clock by default. */
     nowMs?: () => number;
     /**
@@ -69,7 +143,7 @@ export interface HeadlessTrackerOptions {
      * and makes no Steam call and no proof, so nothing reaches Steam, directly or otherwise. (The Steam transport and the
      * prover refuse to go direct as well, a backstop a host does not see in practice.) The host hears `SteamProxyMissing`
      * (ended by `SteamProxyRecovered`), and the state says `steamProxy: "none"`, `steamProxyRequired: true` meanwhile.
-     * Needs `prover.mode` `mpc`.
+     * Needs a prover pool in mode `mpc`.
      *
      * `false` by default: the proxy is optional, but the tracker pins itself to one the first time it holds one
      * (`proxy: null` then rejects coded `steamProxyLockedCode()`), for as long as it runs.
@@ -146,9 +220,9 @@ export interface SteamTokenPushOptions {
 
 /**
  * Why a prover process ended before its proof did. `proxy_pinned`: cut because the account's first Steam proxy was
- * pushed mid-proof; the proof runs again through it.
+ * pushed mid-proof; the proof runs again through it. `cancelled`: its tracker was stopped, or its pool closed.
  */
-export type KillCause = "out_of_memory" | "connect_deadline" | "session_deadline" | "exited" | "proxy_pinned";
+export type KillCause = "out_of_memory" | "connect_deadline" | "session_deadline" | "exited" | "proxy_pinned" | "cancelled";
 
 /** Why a proof produced nothing. Every text in it, `summary` included, is redacted. */
 export type ProofFailure =
@@ -170,9 +244,33 @@ export interface ProofOutcome {
 }
 
 /**
+ * Builds the process's one prover pool. Spawns nothing until a proof is granted a slot. Throws on an unknown option or a
+ * value out of range (naming the option, never the value), and "prover files not found" when the child script or the
+ * prover's files are missing.
+ */
+export declare function createProverPool(options: ProverPoolOptions): ProverPoolHandle;
+
+/** Kills every prover process at once, fails every queued request as `cancelled`; later calls with the handle are refused. */
+export declare function closeProverPool(pool: ProverPoolHandle): Promise<void>;
+
+/** What the pool holds right now. Throws "unknown prover pool" for a closed pool. */
+export declare function proverPoolState(pool: ProverPoolHandle): ProverPoolState;
+
+/**
+ * The process's edge rate guard, handed to every tracker as `rateGuard`. It counts the 429 answers of every tracker's
+ * DMarket requests in a sliding 10 s window; above 20 it holds every tracker's requests until the longest `Retry-After`
+ * seen, and it never lets the window exceed 40.
+ */
+export declare function createRateGuard(): RateGuardHandle;
+
+/** What the guard holds right now. */
+export declare function rateGuardState(guard: RateGuardHandle): RateGuardState;
+
+/**
  * Builds a tracker for one process and one Steam account. Nothing runs until `start`. Throws on an unknown option
- * or a value of the wrong type, naming the option and never the value; with `prover`, throws "prover files not
- * found" when the child script or the prover's files are missing.
+ * or a value of the wrong type, naming the option and never the value; passing `prover` throws "prover moved to
+ * createProverPool"; a closed or foreign `proverPool`, an `accountLabel` outside its pattern or a negative `startDelayMs`
+ * is refused by its name.
  */
 export declare function createHeadlessTracker(options: HeadlessTrackerOptions): TrackerHandle;
 
@@ -183,10 +281,18 @@ export declare function start(handle: TrackerHandle): void;
 export declare function cycle(handle: TrackerHandle): Promise<void>;
 
 /**
- * Stops the tracker; kills every prover process and every tunnel through its Steam proxy at once. Every later call with
- * the handle is refused.
+ * Stops the tracker. Its proofs in the pool are cancelled in the same call: the running one's prover process is killed
+ * and its slot freed for the next deal due, its queued requests are dropped (`ProofCancelled` each, and a running proof
+ * reports `prover_killed` with cause `cancelled`); then every cycle, wake and Steam tunnel is cancelled. The journal on
+ * disk stays. Resolves when the slot is free. Every later call with the handle is refused.
  */
 export declare function stop(handle: TrackerHandle): Promise<void>;
+
+/**
+ * Switches Steam writes (create and cancel offers) of a running tracker on or off; the next directive uses the new
+ * value, with no restart. Heartbeat, reads and proofs are unchanged. A stopped tracker is left as it is.
+ */
+export declare function setSteamWrites(handle: TrackerHandle, enabled: boolean): void;
 
 /** Pushes the DMarket Trading API key pair (hex). */
 export declare function pushTradingApiKey(

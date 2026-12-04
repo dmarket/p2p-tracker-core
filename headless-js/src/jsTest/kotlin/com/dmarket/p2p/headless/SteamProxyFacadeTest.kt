@@ -279,8 +279,10 @@ class SteamProxyFacadeTest {
 
         val proxyIssuance = TestHost().options(tempDir())
         proxyIssuance.requireSteamProxy = true
-        proxyIssuance.prover = js("({mode: 'proxy'})")
+        val proxyPool = createProverPoolForTest(js("({mode: 'proxy'})"), fakeProverPackage("prove"))
+        proxyIssuance.proverPool = proxyPool
         val refused = runCatching { createHeadlessTracker(proxyIssuance) }.exceptionOrNull()?.message.orEmpty()
-        assertTrue("requireSteamProxy needs prover.mode mpc" in refused, refused)
+        closeProverPool(proxyPool).await()
+        assertTrue("requireSteamProxy needs a prover pool in mode mpc" in refused, refused)
     }
 }

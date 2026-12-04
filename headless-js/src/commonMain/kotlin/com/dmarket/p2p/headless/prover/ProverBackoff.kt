@@ -19,6 +19,9 @@ class ProverBackoff {
     private var proxyWait = false
     private var recoveryLifted = false
 
+    /** When the wait in force ends; `null` when none is at [now]. */
+    fun until(now: Instant): Instant? = notBefore?.takeIf { now < it }
+
     /** Why proofs wait, and until when; `null` when one may start at [now]. */
     fun blocked(now: Instant): String? {
         val until = notBefore ?: return null

@@ -23,6 +23,31 @@ import kotlin.time.TimeSource
 /** The detail of the [ProofFailure.NotStarted] a cancelled request ends with: its account was removed, its deal dropped, or the pool closed. */
 const val PROOF_CANCELLED_DETAIL: String = "the proof was cancelled"
 
+/**
+ * What the pool tells its host about a request, for the host to put in its events. Carries no credential.
+ *
+ * @property accountLabel the account the request is for.
+ */
+sealed interface PoolEvent {
+    val accountLabel: String
+    val dealId: String
+
+    /** The request entered the queue at [position] (1-based). */
+    data class Queued(
+        override val accountLabel: String,
+        override val dealId: String,
+        val kind: ProofKind,
+        val deadlineMs: Long?,
+        val position: Int?,
+    ) : PoolEvent
+
+    /** The request was granted a slot after waiting [waitedMs]. */
+    data class Started(override val accountLabel: String, override val dealId: String, val waitedMs: Long) : PoolEvent
+
+    /** The request was dropped ([running]: its proof was running and its prover process was killed). */
+    data class Cancelled(override val accountLabel: String, override val dealId: String, val running: Boolean) : PoolEvent
+}
+
 /** What a call on a closed pool is refused with. */
 internal const val UNKNOWN_PROVER_POOL: String = "unknown prover pool"
 
@@ -61,6 +86,7 @@ class ProverPoolHost(
     private val confineChildren: Boolean = true,
     private val onLine: (pid: String, stream: String, line: String) -> Unit = { _, _, _ -> },
     private val onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit = { _, _, _ -> },
+    private val onEvent: (PoolEvent) -> Unit = {},
 ) {
     init {
         require(size in 1..MAX_SIZE) { "the prover pool size must be 1..$MAX_SIZE, was $size" }
@@ -102,6 +128,18 @@ class ProverPoolHost(
     /** Prover processes that exist now, idle and ending ones included: never above [size]. */
     val liveChildren: Int get() = children.size
 
+    /** The issuance protocol the pool proves with. */
+    val mode: IssuanceMode get() = settings.mode
+
+    /** Every request queued, running or failing, in grant order, as the queue sees them now. */
+    fun requests(): List<ProofRequest> = queue.requests()
+
+    /** Median duration of the pool's recent proofs; `null` before the first. */
+    val recentProofDurationMs: Long? get() = queue.recentProofDurationMs
+
+    /** When the notary's backoff in force ends; `null` when none is. */
+    fun notaryBackoffUntilMs(): Long? = backoff.until(clock.now())?.toEpochMilliseconds()
+
     /** Hears every IPC message a child sends, with its pid: for tests only, never wired to a log. */
     internal var onChildMessage: (pid: String, text: String) -> Unit = { _, _ -> }
 
@@ -120,7 +158,11 @@ class ProverPoolHost(
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
         val key = accountLabel to proof.request.dealId
         val waiter = waiters.getOrPut(key) {
-            Waiter(accountLabel, deadlineMs, proof, upgrade).also { enqueue(it) }
+            Waiter(accountLabel, deadlineMs, proof, upgrade).also {
+                enqueue(it)
+                val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId }
+                onEvent(PoolEvent.Queued(accountLabel, it.dealId, ProofKind.Status, deadlineMs, queued?.position))
+            }
         }
         pump()
         try {
@@ -261,10 +303,13 @@ class ProverPoolHost(
     }
 
     private fun grant(waiter: Waiter, child: PoolChild) {
+        val waitedMs = queue.requests().firstOrNull { it.accountLabel == waiter.label && it.dealId == waiter.dealId }
+            ?.let { clock.now().toEpochMilliseconds() - it.sinceMs } ?: 0L
         queue.markProving(waiter.label, waiter.dealId, ProofKind.Status)
         child.label = waiter.label
         child.running = waiter
         waiter.child = child
+        onEvent(PoolEvent.Started(waiter.label, waiter.dealId, waitedMs))
         scope.launch { run(waiter, child, nextProofId++) }
     }
 
@@ -347,6 +392,7 @@ class ProverPoolHost(
 
     /** Ends the request as cancelled and takes it out of the queue; a running child is [stop]ped by the caller. */
     private fun drop(waiter: Waiter) {
+        if (!waiter.result.isCompleted) onEvent(PoolEvent.Cancelled(waiter.label, waiter.dealId, running = waiter.child != null))
         finish(waiter, HostedProofOutcome.Failed(ProofFailure.NotStarted(PROOF_CANCELLED_DETAIL)))
     }
 

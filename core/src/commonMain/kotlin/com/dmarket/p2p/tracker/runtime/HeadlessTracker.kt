@@ -71,6 +71,7 @@ import com.dmarket.p2p.tracker.port.steam.SteamOfferCanceller
 import com.dmarket.p2p.tracker.port.steam.SteamOfferCreator
 import io.ktor.client.engine.HttpClientEngine
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -204,6 +205,9 @@ data class HeadlessTrackerState(
  *   [LifecycleEvent.SteamProxyMissing]. The Steam transport and the prover refuse to go direct as well, a backstop
  *   behind that. Without it the tracker pins itself on the first proxy it holds, from when on the same holds. Needs
  *   [HeadlessPlatform.steamHttpEngine], which must honour [SteamRoute.proxyRequired].
+ * @param startDelay how long after [start] the first cycle waits, so that many trackers started together do not heartbeat
+ *   together; a push's cycle waits for it too. Nothing before [start] is delayed.
+ * @param rateGuard the process's edge rate guard, shared by every tracker: every DMarket request goes through it.
  */
 class HeadlessTracker(
     private val platform: HeadlessPlatform,
@@ -213,14 +217,23 @@ class HeadlessTracker(
     private val steamWrites: Boolean = true,
     private val random: Random = Random.Default,
     private val requireSteamProxy: Boolean = false,
+    private val startDelay: Duration = Duration.ZERO,
+    private val rateGuard: RateGuard? = null,
 ) {
     init {
+        require(!startDelay.isNegative()) { "startDelay must not be negative" }
         require(!requireSteamProxy || platform.steamHttpEngine != null) {
             "requireSteamProxy needs a platform whose Steam engine goes through the proxy"
         }
     }
 
     private val clock = platform.clock
+
+    // Read at each directive; written by [setSteamWrites]. No @Volatile: JS is single-threaded; JVM callers share one scope.
+    private var writesSteam = steamWrites
+
+    // Set by [start]: no cycle goes out before it. Written once.
+    private var firstCycleNotBefore: Instant? = null
     private val key = PushedTradingApiKey(platform.signerFor)
     internal val steam = PushedSteamSession(clock, requireProxy = requireSteamProxy) { loop.linkedSteamId }
     private val scheduler = CoroutineScheduler(scope)
@@ -278,8 +291,18 @@ class HeadlessTracker(
 
     /** Starts the driver: a cycle now, then one per wake the loop asks for. */
     fun start() {
+        if (firstCycleNotBefore == null) firstCycleNotBefore = clock.now() + startDelay
         scope.launch { scheduler.ticks.collect { cycle() } }
         scope.launch { cycle() }
+    }
+
+    /**
+     * Switches Steam writes (creating and cancelling offers) on or off on the running tracker: the next directive takes
+     * the new value, with no restart. Off, a leased create or cancel is refused as with `steamWrites` off at build;
+     * the heartbeat, reads, reports and proofs are unchanged.
+     */
+    fun setSteamWrites(enabled: Boolean) {
+        writesSteam = enabled
     }
 
     /**
@@ -288,6 +311,7 @@ class HeadlessTracker(
      * [IDLE_RECHECK] and on every push.
      */
     suspend fun cycle() {
+        awaitFirstCycleSlot()
         cycleMutex.withLock {
             try {
                 runCycle()
@@ -296,6 +320,13 @@ class HeadlessTracker(
                 reportSteamRoute()
             }
         }
+    }
+
+    /** Holds a cycle back until the delay after [start] has passed. */
+    private suspend fun awaitFirstCycleSlot() {
+        val notBefore = firstCycleNotBefore ?: return
+        val wait = notBefore - clock.now()
+        if (wait > Duration.ZERO) delay(wait)
     }
 
     private suspend fun runCycle() {
@@ -536,7 +567,7 @@ class HeadlessTracker(
 
         /** Every call, for the 429s that quiet the tracker ([rateLimited]) and the answers that end a streak. */
         private suspend fun <T> watched(call: suspend () -> T): T = try {
-            call().also { answered() }
+            (rateGuard?.guarded(call) ?: call()).also { answered() }
         } catch (e: RateLimitedException) {
             rateLimited(e.retryAfterSeconds)
             throw e
@@ -560,8 +591,8 @@ class HeadlessTracker(
         val community = tunables.steamEndpoints.communityBaseUrl
         val adapter = Cs2GameAdapter(tunables.game)
         val sessionId = steamSessionId
-        val creator = if (steamWrites) HeaderSessionSteamOfferCreator(steamHttp, sessionId, community, adapter) else RefusedOfferWrites
-        val canceller = if (steamWrites) HeaderSessionSteamOfferCanceller(steamHttp, sessionId, community) else RefusedOfferWrites
+        val creator = SwitchedOfferCreator(HeaderSessionSteamOfferCreator(steamHttp, sessionId, community, adapter)) { writesSteam }
+        val canceller = SwitchedOfferCanceller(HeaderSessionSteamOfferCanceller(steamHttp, sessionId, community)) { writesSteam }
         return TradeTrackerCore(GameRegistry.v1(tunables.game)).createLoop(
             config = LoopConfig(
                 clientVersion = TradeTrackerCore.VERSION,
@@ -573,6 +604,7 @@ class HeadlessTracker(
                 foregroundMinTokenLifetime = MIN_FOREGROUND_TOKEN_LIFETIME,
                 heartbeatWithoutCredential = true,
                 steamWrites = steamWrites,
+                steamWritesSwitch = { writesSteam },
                 reportUnsentCreates = false,
                 unansweredCreateGrace = UNANSWERED_CREATE_GRACE,
                 checkFailedCancels = true,
@@ -674,7 +706,19 @@ class HeadlessTracker(
     }
 }
 
-/** The offer writers of a tracker built without Steam writes. The loop never calls them; if it did, nothing is sent. */
+/** The creator while Steam writes are on, the refusing one while they are off: read at each call. */
+private class SwitchedOfferCreator(private val writer: SteamOfferCreator, private val on: () -> Boolean) : SteamOfferCreator {
+    override suspend fun createOffer(credential: SteamCredential, draft: TradeDraft): CreateOfferResult =
+        if (on()) writer.createOffer(credential, draft) else RefusedOfferWrites.createOffer(credential, draft)
+}
+
+/** The canceller while Steam writes are on, the refusing one while they are off: read at each call. */
+private class SwitchedOfferCanceller(private val writer: SteamOfferCanceller, private val on: () -> Boolean) : SteamOfferCanceller {
+    override suspend fun cancelOffer(credential: SteamCredential, offerId: OfferId): CancelOfferResult =
+        if (on()) writer.cancelOffer(credential, offerId) else RefusedOfferWrites.cancelOffer(credential, offerId)
+}
+
+/** The offer writers while Steam writes are off: the loop never calls them; if it did, nothing is sent. */
 private object RefusedOfferWrites : SteamOfferCreator, SteamOfferCanceller {
     private const val REFUSED = "offer writes are disabled on this client"
 

@@ -3,12 +3,18 @@
 package com.dmarket.p2p.headless
 
 import com.dmarket.p2p.headless.node.AccountDirectories
-import com.dmarket.p2p.headless.prover.ForkedProofHost
 import com.dmarket.p2p.headless.prover.NodeProofHost
 import com.dmarket.p2p.headless.prover.NodeWasmProver
+import com.dmarket.p2p.headless.prover.PoolEvent
+import com.dmarket.p2p.headless.prover.PooledProofHost
+import com.dmarket.p2p.headless.prover.ProofKind
 import com.dmarket.p2p.headless.prover.ProofOutcomeJson
+import com.dmarket.p2p.headless.prover.ProofRequest
+import com.dmarket.p2p.headless.prover.ProofState
 import com.dmarket.p2p.headless.prover.ProverLimits
+import com.dmarket.p2p.headless.prover.ProverPoolHost
 import com.dmarket.p2p.headless.prover.ProverSettings
+import com.dmarket.p2p.headless.prover.UNKNOWN_PROVER_POOL
 import com.dmarket.p2p.headless.prover.checkProverAssets
 import com.dmarket.p2p.headless.prover.heardSteamPush
 import com.dmarket.p2p.headless.prover.hearingSteamProxyRecovery
@@ -16,18 +22,23 @@ import com.dmarket.p2p.headless.prover.runProverChild
 import com.dmarket.p2p.headless.proxy.SteamHttpTransport
 import com.dmarket.p2p.tracker.adapter.host.NoOpEventObserver
 import com.dmarket.p2p.tracker.adapter.host.SystemClock
+import com.dmarket.p2p.tracker.config.NotaryConfig
 import com.dmarket.p2p.tracker.config.TrackerConfig
 import com.dmarket.p2p.tracker.credential.marketplace.KeyChange
 import com.dmarket.p2p.tracker.credential.marketplace.TradingKeyPushResult
 import com.dmarket.p2p.tracker.credential.steam.SteamProxyRefusal
 import com.dmarket.p2p.tracker.credential.steam.SteamProxyUpdate
 import com.dmarket.p2p.tracker.credential.steam.SteamPushResult
+import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.net.SteamProxy
+import com.dmarket.p2p.tracker.notary.IssuanceMode
+import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.runtime.HeadlessPlatform
 import com.dmarket.p2p.tracker.runtime.HeadlessProving
 import com.dmarket.p2p.tracker.runtime.HeadlessTracker
+import com.dmarket.p2p.tracker.runtime.RateGuard
 import com.dmarket.p2p.tracker.runtime.TradeTrackerCore
 import io.ktor.client.engine.HttpClientEngine
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +47,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.promise
 import kotlin.js.Promise
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * The entry of a prover process: proves what the tracker that forked it sends, and exits when it closes the
@@ -60,25 +72,25 @@ fun headlessVersion(): String = TradeTrackerCore.VERSION
  * - `notaryUrl`: the notary proofs go to; `defaultNotaryUrl()` by default.
  * - `onEvent(json)`: each of the loop's events, as a JSON string with no secret in it.
  * - `nowMs()`: the clock, in epoch milliseconds; the system clock by default.
- * - `prover`: with it the tracker proves, each proof in a forked prover process; without it, it makes none. A plain
- *   object of `notaryUrl` (overrides the tracker's), `maxConcurrency` (1..2, 1 by default), `proofsPerChild` (1..5,
- *   1), `threadCount` (1..16, 2), `assetsDir` (the prover's `pkg/` and `transport/`; this package's directory by
- *   default), `connectDeadlineMs` (30 000) and `sessionDeadlineMs` (240 000).
+ * - `proverPool`: the process's prover pool ([createProverPool]), the same handle for every tracker: with it the tracker
+ *   proves, each proof in a prover process of the pool's; without it, it makes none. A closed or foreign handle is
+ *   refused. `prover` and `onProverLine` moved to [createProverPool]: passing either throws.
+ * - `accountLabel`: the host's name for this tracker, 1 to 64 of `A-Za-z0-9._-`; `"default"` when unset. Carried on every
+ *   event and in the pool's requests; never sent to DMarket.
+ * - `startDelayMs`: how long after [start] the first cycle waits; 0 by default.
+ * - `rateGuard`: the process's edge rate guard ([createRateGuard]), the same handle for every tracker.
  * - `onProofOutcome({dealId, failure})`: how each proof ended, before the loop's event about it. `failure` is `null`
  *   for a proof made, else a plain object keyed by `type`, with every text in it, `summary` included, redacted.
- * - `onProverLine(stream, line)`: a prover process's output (`stdout`, `stderr`) and the host's own lines about the
- *   processes (`host`, a JSON object with `msg` and `level`), each line redacted.
  * - `requireSteamProxy`: `true` to fail closed without a Steam proxy from the start — for a host that knows this
  *   account uses one, as after a restart (the proxy is never stored; the host remembers the fact). No token is held
  *   without a proxy: a [pushSteamToken] that would leave none held (none named and none held, or `proxy: null`)
  *   rejects coded `steamProxyRequiredCode()` and changes nothing. With no token held there is no heartbeat, no Steam
  *   call and no proof, so nothing reaches Steam (the transport and the prover refuse to go direct too, as a backstop
  *   a host does not see in practice). The host hears `SteamProxyMissing` (ended by `SteamProxyRecovered`);
- *   `trackerState()` says `steamProxy: "none"`, `steamProxyRequired: true` meanwhile. Needs `prover.mode` `mpc`.
+ *   `trackerState()` says `steamProxy: "none"`, `steamProxyRequired: true` meanwhile. Needs a prover pool in mode `mpc`.
  *   `false` by default; without it the tracker pins itself to a proxy the first time it holds one.
  *
- * Throws on an unknown option or a value of the wrong type, naming the option and never the value. With `prover`,
- * throws "prover files not found" when the child script or the prover's files are missing.
+ * Throws on an unknown option or a value of the wrong type, naming the option and never the value.
  *
  * The handle is an empty frozen object with no prototype: it identifies the tracker and carries nothing. The
  * tracker it stands for stays inside the library, in a `WeakMap` keyed by the handle. A Kotlin object handed out
@@ -86,8 +98,94 @@ fun headlessVersion(): String = TradeTrackerCore.VERSION
  * `util.inspect` would walk from it to the held key and token.
  */
 @JsExport
-fun createHeadlessTracker(options: dynamic): Any =
-    create(HeadlessOptions.parse(options), httpEngine = null, background = null, proverPackageRoot = null)
+fun createHeadlessTracker(options: dynamic): Any = create(HeadlessOptions.parse(options), httpEngine = null, background = null)
+
+/**
+ * Builds the process's one prover pool and returns its handle: every tracker built with the handle proves through it,
+ * so at most `size` prover processes exist at once, idle ones included, and a free slot goes to the request whose deal
+ * is due first. Nothing is spawned until a proof is granted a slot.
+ *
+ * `options` is a plain object:
+ * - `size`: proof slots, 1 to 16; 1 by default.
+ * - `mode`: `mpc` (default) or `proxy`; `transport`: `direct` (default) or `egress` (needs `proxy`).
+ * - `notaryUrl`: the notary proofs go to; `defaultNotaryUrl()` by default.
+ * - `proofsPerChild` (1..5, 1), `threadCount` (1..16, 2), `assetsDir` (the prover's `pkg/` and `transport/`; this
+ *   package's directory by default), `connectDeadlineMs` (30 000) and `sessionDeadlineMs` (240 000): from when a slot
+ *   is granted, never from when the request was made.
+ * - `onProverLine(stream, line)`: a prover process's output (`stdout`, `stderr`) and the pool's own lines (`host`, a
+ *   JSON object with `msg` and `level`), each line redacted.
+ * - `nowMs()`: the clock, in epoch milliseconds; the system clock by default.
+ *
+ * Throws on an unknown option or a value out of range, naming the option and never the value, and "prover files not
+ * found" when the child script or the prover's files are missing. The handle is an empty frozen object, like a
+ * tracker's.
+ */
+@JsExport
+fun createProverPool(options: dynamic): Any = createPool(ProverOptions.parse(options), packageRoot = null)
+
+/**
+ * Kills every prover process at once, fails every queued request as cancelled (`ProofCancelled`), and refuses later
+ * calls with the handle ("unknown prover pool").
+ */
+@Suppress("NON_EXPORTABLE_TYPE")
+@JsExport
+fun closeProverPool(pool: Any): Promise<Unit> {
+    val entry = openPool(pool) ?: return refused(IllegalArgumentException(UNKNOWN_PROVER_POOL))
+    entry.closed = true
+    entry.host.close()
+    return Promise.resolve(Unit)
+}
+
+/** What the pool holds right now, as a plain object: never a credential or a proxy. */
+@JsExport
+fun proverPoolState(pool: Any): dynamic {
+    val entry = openPool(pool) ?: throw IllegalArgumentException(UNKNOWN_PROVER_POOL)
+    val requests = entry.host.requests()
+    val o = plainObject()
+    o.size = entry.host.size
+    o.processes = entry.host.liveChildren
+    o.running = requests.count { it.state == ProofState.Proving }
+    o.queued = requests.count { it.state == ProofState.Queued }
+    o.notaryBackoffUntilMs = entry.host.notaryBackoffUntilMs()?.toDouble()
+    o.recentProofDurationMs = entry.host.recentProofDurationMs?.toDouble()
+    o.requests = requests.map { it.toJs() }.toTypedArray()
+    return o
+}
+
+/**
+ * The process's edge rate guard: pass the same handle to every tracker as `rateGuard`. It counts the 429 answers of every
+ * tracker's DMarket requests in a sliding 10 s window; above 20 it holds every tracker's requests until the longest
+ * `Retry-After` seen, and it never lets the window exceed 40.
+ */
+@JsExport
+fun createRateGuard(): Any {
+    val handle: Any = js("Object.freeze(Object.create(null))")
+    rateGuards.set(handle, RateGuard(SystemClock()))
+    return handle
+}
+
+/** What the guard holds right now, as a plain object. */
+@JsExport
+fun rateGuardState(guard: Any): dynamic {
+    val state = (if (jsTypeOf(guard) == "object" && guard != null) rateGuards.get(guard) else null)
+        ?.state() ?: throw IllegalArgumentException("unknown rate guard")
+    val o = plainObject()
+    o.answers = state.answers
+    o.inFlight = state.inFlight
+    o.holdUntilMs = state.holdUntil?.toEpochMilliseconds()?.toDouble()
+    return o
+}
+
+/**
+ * Switches Steam writes (creating and cancelling offers) of a running tracker on or off: the next directive takes the
+ * new value, with no restart. Heartbeat, reads and proofs are unchanged. A stopped tracker is left as it is.
+ */
+@JsExport
+fun setSteamWrites(handle: Any, enabled: Boolean) {
+    val entry = lookup(handle) ?: throw IllegalArgumentException(UNKNOWN_HANDLE)
+    require(jsTypeOf(enabled) == "boolean") { "enabled must be a boolean" }
+    if (!entry.stopped) entry.tracker.setSteamWrites(enabled)
+}
 
 /** Starts the driver: a cycle now, then one per wake the loop asks for. A second call does nothing. */
 @JsExport
@@ -104,20 +202,22 @@ fun start(handle: Any) {
 fun cycle(handle: Any): Promise<Unit> = call(handle) { tracker.cycle() }
 
 /**
- * Stops the tracker: every cycle and wake it has in flight is cancelled, every prover process, idle or proving, is
- * killed at once, and so is every tunnel through its Steam proxy. Every later call with the handle is refused.
+ * Stops the tracker: its proofs in the pool are cancelled first (a running one's prover process is killed and its slot
+ * freed for the next deal due, its queued requests are dropped, `ProofCancelled` each), then every cycle and wake it has
+ * in flight is cancelled, and so is every tunnel through its Steam proxy. The journal on disk stays. Resolves when the
+ * killed prover processes are gone, so the slot is free. Every later call with the handle is refused.
  */
 @Suppress("NON_EXPORTABLE_TYPE")
 @JsExport
 fun stop(handle: Any): Promise<Unit> {
     val entry = lookup(handle) ?: return refused(IllegalArgumentException(UNKNOWN_HANDLE))
-    if (!entry.stopped) {
-        entry.stopped = true
-        entry.proofHost?.close()
-        entry.steamTransport?.close()
-        entry.scope.cancel()
-    }
-    return Promise.resolve(Unit)
+    if (entry.stopped) return Promise.resolve(Unit)
+    val killed = entry.pool?.let { pool -> pool.host.cancelAccountNow(entry.accountLabel).also { pool.release(entry) } }.orEmpty()
+    entry.stopped = true
+    entry.steamTransport?.close()
+    entry.scope.cancel()
+    if (killed.isEmpty()) return Promise.resolve(Unit)
+    return CoroutineScope(Dispatchers.Default).promise { killed.forEach { it.exited.await() } }
 }
 
 /**
@@ -211,44 +311,100 @@ fun trackerState(handle: Any): dynamic = entryOf(handle).tracker.state().toJs()
  * A tracker on [httpEngine], for tests that answer DMarket and Steam from a mock. Not exported: a host gets only
  * the platform's engine. [background] runs the tracker's own work (the driver, the cycle a push triggers) in place
  * of the handle's scope, so a test can keep it from running at all and drive every cycle itself.
- * [proverPackageRoot] stands in for this package's directory: the child script `prover-child.mjs` is taken from
- * there, and the prover's files too unless `prover.assetsDir` says otherwise.
  */
 internal fun createHeadlessTrackerForTest(
     options: dynamic,
     httpEngine: HttpClientEngine,
     background: CoroutineScope? = null,
-    proverPackageRoot: String? = null,
     realSteam: Boolean = false,
-): Any = create(HeadlessOptions.parse(options), httpEngine, background, proverPackageRoot, realSteam)
+): Any = create(HeadlessOptions.parse(options), httpEngine, background, realSteam)
+
+/**
+ * A prover pool for tests: [proverPackageRoot] stands in for this package's directory: the child script
+ * `prover-child.mjs` is taken from there, and the prover's files too unless `assetsDir` says otherwise.
+ */
+internal fun createProverPoolForTest(options: dynamic, proverPackageRoot: String?): Any =
+    createPool(ProverOptions.parse(options), proverPackageRoot)
+
+private fun createPool(options: ProverOptions, packageRoot: String?): Any {
+    val clock = options.nowMs?.let { now ->
+        object : Clock {
+            override fun now() = kotlin.time.Instant.fromEpochMilliseconds(now().toLong())
+        }
+    } ?: SystemClock()
+    // Checked before anything else is built: a broken install fails here, not on the first proof.
+    val files = ProverFiles.locate(packageRoot, options.assetsDir)
+    checkProverAssets(files.assetsDir, options.mode, options.transport)
+    val onLine = options.onProverLine
+    val entry = PoolEntry()
+    entry.host = ProverPoolHost(
+        script = files.script,
+        args = emptyList(),
+        settings = ProverSettings(
+            notaryUrl = options.notaryUrl ?: NotaryConfig.PRODUCTION_NOTARY_URL,
+            threadCount = options.threadCount,
+            assetsDir = files.assetsDir,
+            mode = options.mode,
+            transport = options.transport,
+        ),
+        clock = clock,
+        size = options.size,
+        limits = ProverLimits(options.connectDeadline, options.sessionDeadline, options.proofsPerChild),
+        // The package's child loads its sibling bundle and the prover's modules from beyond one file, which a confined
+        // child could not read: confined once the child is one file, as the SDK's.
+        confineChildren = false,
+        onLine = { _, stream, line -> onLine?.let { runCatching { it(stream, line) } } },
+        onNotice = { message, warning, fields ->
+            onLine?.let { runCatching { it("host", ProofOutcomeJson.notice(message, warning, fields)) } }
+        },
+        onEvent = entry::route,
+    )
+    val handle: Any = js("Object.freeze(Object.create(null))")
+    pools.set(handle, entry)
+    return handle
+}
 
 /**
  * [realSteam]: the Steam calls go out on the production Steam transport ([SteamHttpTransport]) rather than [httpEngine], so a
  * test can watch them reach a proxy while DMarket stays on its mock. Always so without an [httpEngine].
  */
-private fun create(
-    options: HeadlessOptions,
-    httpEngine: HttpClientEngine?,
-    background: CoroutineScope?,
-    proverPackageRoot: String?,
-    realSteam: Boolean = false,
-): Any {
+private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, background: CoroutineScope?, realSteam: Boolean = false): Any {
     val clock = options.clock() ?: SystemClock()
-    // Checked before anything else is built: a broken install fails here, not on the first proof.
-    val proofHost = options.prover?.let { proofHost(options, it, ProverFiles.locate(proverPackageRoot, it.assetsDir), clock) }
+    val pool = options.proverPool?.let { openPool(it) ?: throw IllegalArgumentException("proverPool must be an open prover pool's handle") }
+    // In proxy issuance the notary dials Steam itself, never through the account's proxy: no proof could run.
+    require(!options.requireSteamProxy || pool == null || pool.host.mode != IssuanceMode.PROXY) {
+        "requireSteamProxy needs a prover pool in mode mpc: in proxy mode Steam is not reached through the Steam proxy"
+    }
+    val rateGuard = options.rateGuard?.let {
+        rateGuards.get(it) ?: throw IllegalArgumentException("rateGuard must be a rate guard's handle")
+    }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val accounts = AccountDirectories(options.dataDir)
     // Built by the tracker below, once, for its Steam calls alone; kept to be closed with the tracker.
     var steamTransport: SteamHttpTransport? = null
+    var built: HeadlessTracker? = null
+    val onOutcome = options.onProofOutcome
+    val entry = TrackerEntry(options.accountLabel, scope, pool, options.onEvent) { dealId, failure ->
+        onOutcome?.let { runCatching { it(proofOutcome(dealId, failure)) } }
+    }
+    val proofHost = pool?.let {
+        PooledProofHost(
+            it.host,
+            options.accountLabel,
+            deadlineMs = { dealId -> built?.state()?.dealDeadlines?.get(DealId(dealId))?.toEpochMilliseconds() },
+            onOutcome = { dealId, failure -> if (!entry.stopped) entry.outcome(dealId, failure) },
+        )
+    }
+    val label = options.accountLabel
     // Request signing and the HTTP engine stay the platform's own: a host supplies neither.
     val platform = HeadlessPlatform(
         storageFor = { accounts.storeFor(it.value) },
         clock = clock,
-        eventObserver = (options.eventObserver() ?: NoOpEventObserver).let { observer ->
+        eventObserver = (options.eventObserver(label) ?: NoOpEventObserver).let { observer ->
             proofHost?.hearingSteamProxyRecovery(observer) ?: observer
         },
         httpEngine = httpEngine,
-        proving = proofHost?.let { HeadlessProving(it, options.prover.maxConcurrency) },
+        proving = proofHost?.let { HeadlessProving(it, maxConcurrency = 1) },
         // Steam's calls alone: DMarket's stay on the platform's engine, and never go through the account's proxy.
         steamHttpEngine = if (httpEngine == null || realSteam) {
             { route -> SteamHttpTransport(route).also { steamTransport = it }.engine }
@@ -263,39 +419,17 @@ private fun create(
         tunables = TrackerConfig.defaults().let { it.copy(notary = it.notary.copy(notaryUrl = options.notaryUrl)) },
         steamWrites = options.steamWrites,
         requireSteamProxy = options.requireSteamProxy,
+        startDelay = options.startDelayMs.milliseconds,
+        rateGuard = rateGuard,
     )
+    built = tracker
+    entry.tracker = tracker
+    entry.proofHost = proofHost
+    entry.steamTransport = steamTransport
+    pool?.register(entry)
     val handle: Any = js("Object.freeze(Object.create(null))")
-    trackers.set(handle, TrackerEntry(tracker, scope, proofHost, steamTransport))
+    trackers.set(handle, entry)
     return handle
-}
-
-/**
- * The host that runs each proof in a forked `prover-child.mjs`, with no argument of the library's, reporting to the
- * host's callbacks. A callback that throws is ignored: it is called from the processes' own event handlers.
- */
-private fun proofHost(options: HeadlessOptions, prover: ProverOptions, files: ProverFiles, clock: Clock): NodeProofHost {
-    checkProverAssets(files.assetsDir, prover.mode, prover.transport)
-    val onLine = options.onProverLine
-    val onOutcome = options.onProofOutcome
-    return ForkedProofHost(
-        script = files.script,
-        args = emptyList(),
-        settings = ProverSettings(
-            notaryUrl = options.notaryUrl,
-            threadCount = prover.threadCount,
-            assetsDir = files.assetsDir,
-            mode = prover.mode,
-            transport = prover.transport,
-            requireSteamProxy = options.requireSteamProxy,
-        ),
-        clock = clock,
-        limits = ProverLimits(prover.connectDeadline, prover.sessionDeadline, prover.proofsPerChild),
-        onLine = { _, stream, line -> onLine?.let { runCatching { it(stream, line) } } },
-        onNotice = { message, warning, fields ->
-            onLine?.let { runCatching { it("host", ProofOutcomeJson.notice(message, warning, fields)) } }
-        },
-        onOutcome = { dealId, failure -> onOutcome?.let { runCatching { it(proofOutcome(dealId, failure)) } } },
-    )
 }
 
 /** `{dealId, failure}`: `null` for a proof made, else the failure as a plain object, its texts redacted. */
@@ -306,15 +440,100 @@ private fun proofOutcome(dealId: String, failure: ProofFailure?): dynamic {
     return o
 }
 
-/** What a handle stands for. Reachable only through [trackers], never from the handle. */
+/**
+ * What a tracker's handle stands for. Reachable only through [trackers], never from the handle.
+ *
+ * @property onEvent the host's event callback, if any: pool events (`ProofQueued`, `ProofStarted`, `ProofCancelled`) reach it
+ *   with the tracker's `accountLabel`, as the loop's do.
+ * @property outcome how a proof ended, to the host's `onProofOutcome`.
+ */
 private class TrackerEntry(
-    val tracker: HeadlessTracker,
+    val accountLabel: String,
     val scope: CoroutineScope,
-    val proofHost: NodeProofHost?,
-    val steamTransport: SteamHttpTransport?,
+    val pool: PoolEntry?,
+    val onEvent: ((String) -> Unit)?,
+    val outcome: (dealId: String, failure: ProofFailure?) -> Unit,
 ) {
+    lateinit var tracker: HeadlessTracker
+    var proofHost: NodeProofHost? = null
+    var steamTransport: SteamHttpTransport? = null
     var started = false
     var stopped = false
+}
+
+/** What a pool's handle stands for: the host, and the trackers on it by their `accountLabel`. */
+private class PoolEntry {
+    lateinit var host: ProverPoolHost
+    var closed = false
+    private val trackersByLabel = mutableMapOf<String, TrackerEntry>()
+
+    fun register(entry: TrackerEntry) {
+        trackersByLabel[entry.accountLabel] = entry
+    }
+
+    fun release(entry: TrackerEntry) {
+        if (trackersByLabel[entry.accountLabel] === entry) trackersByLabel.remove(entry.accountLabel)
+    }
+
+    /** A request's event to the host of the tracker it is for: a callback that throws is ignored. */
+    fun route(event: PoolEvent) {
+        val tracker = trackersByLabel[event.accountLabel] ?: return
+        if (event is PoolEvent.Cancelled && event.running) {
+            // The running proof's prover process was killed on purpose: its tracker's host is told how it ended.
+            runCatching { tracker.outcome(event.dealId, ProofFailure.ProverKilled(KillCause.CANCELLED)) }
+        }
+        val emit = tracker.onEvent ?: return
+        runCatching { emit(event.toJson()) }
+    }
+}
+
+/** The event as the wire JSON the host reads, `accountLabel` included. */
+internal fun PoolEvent.toJson(): String {
+    val o = plainObject()
+    when (this) {
+        is PoolEvent.Queued -> {
+            o.event = "ProofQueued"
+            o.dealId = dealId
+            o.kind = kind.wire()
+            o.deadlineMs = deadlineMs?.toDouble()
+            o.position = position
+        }
+        is PoolEvent.Started -> {
+            o.event = "ProofStarted"
+            o.dealId = dealId
+            o.waitedMs = waitedMs.toDouble()
+        }
+        is PoolEvent.Cancelled -> {
+            o.event = "ProofCancelled"
+            o.dealId = dealId
+        }
+    }
+    o.accountLabel = accountLabel
+    return js("JSON.stringify")(o).unsafeCast<String>()
+}
+
+private fun ProofKind.wire(): String = when (this) {
+    ProofKind.Status -> "status"
+    ProofKind.HoldExpiry -> "hold_expiry"
+}
+
+/** A request of the pool as a plain object, as `ProofRequestState` declares it. */
+private fun ProofRequest.toJs(): dynamic {
+    val o = plainObject()
+    o.accountLabel = accountLabel
+    o.dealId = dealId
+    o.kind = kind.wire()
+    o.state = when (state) {
+        ProofState.Queued -> "queued"
+        ProofState.Proving -> "proving"
+        ProofState.Failing -> "failing"
+    }
+    o.deadlineMs = deadlineMs?.toDouble()
+    o.position = position
+    o.predictedFinishMs = predictedFinishMs?.toDouble()
+    o.atRisk = atRisk
+    o.sinceMs = sinceMs.toDouble()
+    return o
 }
 
 /** The JS `WeakMap`: a frozen handle can key it, unlike a Kotlin map, which hashes by writing into the key. */
@@ -325,6 +544,12 @@ private external class WeakMap<K : Any, V : Any> {
 }
 
 private val trackers = WeakMap<Any, TrackerEntry>()
+private val pools = WeakMap<Any, PoolEntry>()
+private val rateGuards = WeakMap<Any, RateGuard>()
+
+/** The pool a handle stands for while it is open; `null` for a closed pool and for anything that is not a pool handle. */
+private fun openPool(handle: Any?): PoolEntry? =
+    if (jsTypeOf(handle) == "object" && handle != null) pools.get(handle)?.takeIf { !it.closed } else null
 
 private const val UNKNOWN_HANDLE = "unknown tracker handle"
 private const val STOPPED = "tracker stopped"

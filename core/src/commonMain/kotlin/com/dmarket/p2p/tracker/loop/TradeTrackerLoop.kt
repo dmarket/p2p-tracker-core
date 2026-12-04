@@ -2067,7 +2067,7 @@ class TradeTrackerLoop(
         if (directivesEnabled) {
             val plan = DirectivePlanner.plan(heartbeat, progress.loadHandledDirectives())
             resendHandledOutcomes(plan.alreadyHandled)
-            val reason = if (config.steamWrites) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
+            val reason = if (config.writesSteam) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
             (plan.creates + plan.cancels).forEach { emitDropped(it, reason) }
         }
         return TickOutcome(watching = heartbeat.activeTracking.size)
@@ -2490,7 +2490,7 @@ class TradeTrackerLoop(
         if (plan.isEmpty) return 0
 
         var done = 0
-        if (!config.steamWrites) {
+        if (!config.writesSteam) {
             (plan.creates + plan.cancels).forEach { emitDropped(it, OFFER_WRITES_DISABLED) }
             plan.creates.forEach { resolveCreateWaiter(it, CreateOfferResult.Failed(OFFER_WRITES_DISABLED)) }
             plan.inventoryScans.forEach { if (runInventory(it, credential)) done++ }

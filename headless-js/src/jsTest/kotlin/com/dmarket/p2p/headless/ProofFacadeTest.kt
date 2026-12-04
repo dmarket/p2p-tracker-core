@@ -23,7 +23,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
- * Proofs through the facade: a tracker built with `prover` forks the package's `prover-child.mjs` (here a fake one
+ * Proofs through the facade: a tracker built on a prover pool proves in the package's `prover-child.mjs` (here a fake one
  * that speaks the IPC) for a deal that needs a proof, and tells the host how each ended, what the processes printed
  * and what the host did with them. DMarket and Steam are a mock; the prover processes are real.
  */
@@ -31,6 +31,7 @@ class ProofFacadeTest {
     private val host = TestHost()
     private val backend = host.backend
     private val handles = mutableListOf<Any>()
+    private val pools = mutableListOf<Any>()
 
     /** Everything the host was handed, in order: outcomes as `outcome <json>`, lines as `line <stream> <text>`. */
     private val seen = mutableListOf<String>()
@@ -38,6 +39,7 @@ class ProofFacadeTest {
     @AfterTest
     fun stopAll() {
         handles.forEach { runCatching { stop(it) } }
+        pools.forEach { runCatching { closeProverPool(it) } }
     }
 
     private fun proverOptions(vararg fields: Pair<String, Any>): dynamic {
@@ -46,17 +48,22 @@ class ProofFacadeTest {
         return o
     }
 
+    /** The process's pool, on the fake package in [root], reporting the processes' lines to [seen]. */
+    private fun pool(root: String, prover: dynamic = proverOptions()): Any {
+        prover.onProverLine = { stream: String, line: String -> seen += "line $stream $line" }
+        return createProverPoolForTest(prover, root).also { pools += it }
+    }
+
     private suspend fun tracker(root: String, prover: dynamic = proverOptions()): Any {
         val options = host.options(tempDir())
-        options.prover = prover
+        options.proverPool = pool(root, prover)
         options.onProofOutcome = { outcome: dynamic -> seen += "outcome ${js("JSON.stringify")(outcome)}" }
-        options.onProverLine = { stream: String, line: String -> seen += "line $stream $line" }
         val onEvent = options.onEvent
         options.onEvent = { json: String ->
             onEvent(json)
             seen += "event $json"
         }
-        return createHeadlessTrackerForTest(options, backend.engine, idleScope(), proverPackageRoot = root).also { handles += it }
+        return createHeadlessTrackerForTest(options, backend.engine, idleScope()).also { handles += it }
     }
 
     /** A seller deal the backend wants proven, whose offer Steam says was accepted: a decisive transition. */
@@ -215,22 +222,18 @@ class ProofFacadeTest {
     }
 
     @Test
-    fun a_rotated_key_after_a_refused_upgrade_lets_the_next_proof_start() = runTest {
+    fun a_proof_the_notary_refused_stays_queued_and_a_rotated_key_lets_it_start_again() = runTest {
         dealToProve()
         val handle = tracker(fakeProverPackage("refuse-401-once"))
         ready(handle)
-        cycle(handle).await()
-        assertEquals("upgrade_refused", outcomes().last().failure.type)
-
-        host.advance(5.seconds)
-        cycle(handle).await()
-        val held = outcomes().last().failure
-        assertEquals("not_started", held.type, "the 401 holds the next proof back")
+        val running = cycle(handle)
+        waitFor { hostLines().any { it.msg == "proof failed" } }
+        assertTrue(outcomes().isEmpty(), "the refusal backs the pool off: the request stays queued, it is not answered")
+        assertEquals(1, hostLines().count { it.msg == "proof started" })
 
         assertEquals("ROTATED", pushTradingApiKey(handle, OTHER_PUBLIC_KEY, OTHER_SECRET_SEED).await().change)
-        host.advance(5.seconds)
-        cycle(handle).await()
-        assertNull(outcomes().last().failure, "the rotated key lifted the wait: ${outcomes().map { js("JSON.stringify")(it) }}")
+        running.await()
+        assertNull(outcomes().single().failure, "the rotated key lifted the wait: ${outcomes().map { js("JSON.stringify")(it) }}")
         assertEquals(2, hostLines().count { it.msg == "proof started" })
     }
 
@@ -255,18 +258,18 @@ class ProofFacadeTest {
     fun invalid_prover_options_are_refused_by_name_and_never_by_value() = runTest {
         val root = fakeProverPackage("prove")
         val cases = listOf(
-            "prover.maxConcurrency" to proverOptions("maxConcurrency" to 3),
-            "prover.maxConcurrency" to proverOptions("maxConcurrency" to 1.5),
-            "prover.proofsPerChild" to proverOptions("proofsPerChild" to 0),
-            "prover.proofsPerChild" to proverOptions("proofsPerChild" to 6),
-            "prover.threadCount" to proverOptions("threadCount" to 17),
-            "prover.notaryUrl" to proverOptions("notaryUrl" to "https://$MARKER"),
-            "prover.connectDeadlineMs" to proverOptions("connectDeadlineMs" to 0),
-            "prover.sessionDeadlineMs" to proverOptions("sessionDeadlineMs" to -1),
-            "prover.connectDeadlineMs" to proverOptions("connectDeadlineMs" to MARKER),
-            "prover.assetsDir" to proverOptions("assetsDir" to 7),
-            "prover.unknownField" to proverOptions("unknownField" to MARKER),
-            "prover" to MARKER,
+            "size" to proverOptions("size" to 0),
+            "size" to proverOptions("size" to 17),
+            "size" to proverOptions("size" to 1.5),
+            "proofsPerChild" to proverOptions("proofsPerChild" to 0),
+            "proofsPerChild" to proverOptions("proofsPerChild" to 6),
+            "threadCount" to proverOptions("threadCount" to 17),
+            "notaryUrl" to proverOptions("notaryUrl" to "https://$MARKER"),
+            "connectDeadlineMs" to proverOptions("connectDeadlineMs" to 0),
+            "sessionDeadlineMs" to proverOptions("sessionDeadlineMs" to -1),
+            "connectDeadlineMs" to proverOptions("connectDeadlineMs" to MARKER),
+            "assetsDir" to proverOptions("assetsDir" to 7),
+            "unknownField" to proverOptions("unknownField" to MARKER),
         )
         for ((field, prover) in cases) {
             val error = assertFailsWith<Throwable>(field) { tracker(root, prover) }
@@ -287,9 +290,7 @@ class ProofFacadeTest {
         assertEquals("prover files not found: ${join(noScript, "prover-child.mjs")} is missing", script.message)
 
         // Outside the package, from the public entry point, the package itself cannot be found.
-        val options = host.options(tempDir())
-        options.prover = proverOptions()
-        val installed = assertFailsWith<Throwable> { createHeadlessTracker(options) }
+        val installed = assertFailsWith<Throwable> { createProverPool(proverOptions()) }
         assertEquals("prover files not found: @dmarket/p2p-tracker-headless/package.json cannot be resolved", installed.message)
     }
 

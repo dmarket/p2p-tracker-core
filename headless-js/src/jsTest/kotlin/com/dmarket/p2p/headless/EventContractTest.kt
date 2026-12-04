@@ -1,5 +1,7 @@
 package com.dmarket.p2p.headless
 
+import com.dmarket.p2p.headless.prover.PoolEvent
+import com.dmarket.p2p.headless.prover.ProofKind
 import com.dmarket.p2p.tracker.engine.FailedCancelKind
 import com.dmarket.p2p.tracker.engine.ProofSkipReason
 import com.dmarket.p2p.tracker.loop.STEAM_SESSION_MISSING_DROP_REASON
@@ -60,5 +62,24 @@ class EventContractTest {
     fun each_golden_line_names_its_event() = runTest {
         val names = golden("lifecycle-events.golden.jsonl").trimEnd('\n').lines().map { js("JSON.parse")(it).event as String }
         assertEquals(events.map { it::class.simpleName }, names)
+    }
+
+    /** The prover pool's events reach the host through the same `onEvent`, each with the tracker's `accountLabel`. */
+    @Test
+    fun every_pool_event_keeps_its_wire_json() = runTest {
+        assertEquals(
+            listOf(
+                """{"event":"ProofQueued","dealId":"deal-1","kind":"status","deadlineMs":1700000000000,"position":2,"accountLabel":"acct-1"}""",
+                """{"event":"ProofQueued","dealId":"deal-2","kind":"hold_expiry","deadlineMs":null,"position":null,"accountLabel":"acct-1"}""",
+                """{"event":"ProofStarted","dealId":"deal-1","waitedMs":1500,"accountLabel":"acct-1"}""",
+                """{"event":"ProofCancelled","dealId":"deal-1","accountLabel":"acct-1"}""",
+            ),
+            listOf(
+                PoolEvent.Queued("acct-1", "deal-1", ProofKind.Status, deadlineMs = 1_700_000_000_000, position = 2),
+                PoolEvent.Queued("acct-1", "deal-2", ProofKind.HoldExpiry, deadlineMs = null, position = null),
+                PoolEvent.Started("acct-1", "deal-1", waitedMs = 1_500),
+                PoolEvent.Cancelled("acct-1", "deal-1", running = true),
+            ).map { it.toJson() },
+        )
     }
 }

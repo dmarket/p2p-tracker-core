@@ -7,7 +7,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const FACADE = [
+  'closeProverPool',
   'createHeadlessTracker',
+  'createProverPool',
+  'createRateGuard',
   'cycle',
   'defaultBaseUrl',
   'defaultNotaryUrl',
@@ -16,10 +19,13 @@ const FACADE = [
   'headlessVersion',
   'maxClockSkewMs',
   'minWriteTokenLifetimeMs',
+  'proverPoolState',
   'pushSteamToken',
   'pushTradingApiKey',
+  'rateGuardState',
   'reasons',
   'runProverChild',
+  'setSteamWrites',
   'start',
   'steamNotLinkedCode',
   'steamProxyInvalidCode',

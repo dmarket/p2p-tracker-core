@@ -39,6 +39,8 @@ import kotlin.time.Duration.Companion.seconds
  *   `cancel_offer` is dropped unreported (its lease lapses to a device that writes), and
  *   [TradeTrackerLoop.awaitDirectiveOutcome] answers with that refusal. For a client whose account only buys. `true`
  *   by default.
+ * @param steamWritesSwitch When set, read at every directive instead of [steamWrites]: a host that switches Steam writes on
+ *   a running loop. `null` (the default) keeps [steamWrites] for the loop's life.
  * @param reportUnsentCreates When `false`, a `create_offer` that never reached Steam is not reported `FAILED`: one
  *   refused by the account or the buyer-role guard, or deferred (the token, a cooldown, a stopped chain — even with
  *   `SteamWriteConfig.reportThrottledWrites` on). The backend reads `FAILED` as the seller failing to deliver, and
@@ -114,4 +116,8 @@ data class LoopConfig(
     val hostLinkedSteamId: SteamId? = null,
     val leaseTtl: Duration = 2.minutes,
     val leaseRenewBefore: Duration = 30.seconds,
-)
+    val steamWritesSwitch: (() -> Boolean)? = null,
+) {
+    /** Whether Steam writes are on right now: [steamWritesSwitch] when the host can flip it on a running loop, else [steamWrites]. */
+    val writesSteam: Boolean get() = steamWritesSwitch?.invoke() ?: steamWrites
+}

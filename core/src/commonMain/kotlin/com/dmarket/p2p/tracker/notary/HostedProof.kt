@@ -191,6 +191,10 @@ enum class KillCause(val wireName: String) {
      */
     @SerialName("proxy_pinned")
     PROXY_PINNED("cut when a Steam proxy was first pushed"),
+
+    /** Its tracker was stopped (or its account removed) while it was proving: the host killed it on purpose. */
+    @SerialName("cancelled")
+    CANCELLED("cancelled"),
 }
 
 /** A hosted proof failed; [failure] says how. The message is [ProofFailure.summary], which carries no credential. */

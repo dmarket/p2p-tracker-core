@@ -22,7 +22,10 @@ import kotlin.test.assertTrue
  */
 class SurfaceContractTest {
     private val facade = listOf(
+        "closeProverPool",
         "createHeadlessTracker",
+        "createProverPool",
+        "createRateGuard",
         "cycle",
         "defaultBaseUrl",
         "defaultNotaryUrl",
@@ -31,10 +34,13 @@ class SurfaceContractTest {
         "headlessVersion",
         "maxClockSkewMs",
         "minWriteTokenLifetimeMs",
+        "proverPoolState",
         "pushSteamToken",
         "pushTradingApiKey",
+        "rateGuardState",
         "reasons",
         "runProverChild",
+        "setSteamWrites",
         "start",
         "steamNotLinkedCode",
         "steamProxyInvalidCode",
