@@ -1,0 +1,334 @@
+package com.dmarket.p2p.headless.prover
+
+import com.dmarket.p2p.headless.STEAM_ID
+import com.dmarket.p2p.headless.TestClock
+import com.dmarket.p2p.headless.node.join
+import com.dmarket.p2p.headless.node.nodeFs
+import com.dmarket.p2p.headless.node.nodeProcess
+import com.dmarket.p2p.headless.node.tempDir
+import com.dmarket.p2p.headless.steamToken
+import com.dmarket.p2p.tracker.notary.HostedProofOutcome
+import com.dmarket.p2p.tracker.notary.HostedProofRequest
+import com.dmarket.p2p.tracker.notary.NotaryProofRequest
+import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
+import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.js.Promise
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+
+/**
+ * The process-wide prover pool against a fake child script: never more than `size` prover processes (idle included),
+ * slots in deadline order, no failure from waiting, one backoff per pool, per-account cancel, dropped deals, a child
+ * bound to one account, a scrubbed environment and a permission-model spawn.
+ *
+ * The fake child's behaviour comes from the deal id: `slow-*` never answers, `mid-*` answers after 400 ms, any other
+ * after 50 ms. Each child reports over IPC ([ProverPoolHost.onChildMessage]) that it started, the deals and accounts
+ * (Steam session ids) it served, and what it saw: it runs under the permission model, which lets it write no file.
+ */
+class ProverPoolHostTest {
+    private val clock = TestClock()
+    private val upgrade =
+        NotaryUpgradeSigner { NotaryUpgradeHeaders(mapOf("X-Api-Key" to "k", "X-Sign-Date" to "1", "X-Request-Sign" to "s")) }
+    private val pools = mutableListOf<ProverPoolHost>()
+    private val sampled = mutableListOf<Int>()
+
+    /** What the fake children reported, in the order it arrived. */
+    private val reports = mutableListOf<Report>()
+
+    private class Report(val pid: String, val kind: String, val value: String)
+
+    @AfterTest
+    fun closePools() {
+        pools.forEach { it.close() }
+    }
+
+    private suspend fun pool(
+        mode: String = "normal",
+        size: Int = 4,
+        proofsPerChild: Int = 1,
+        connectMs: Long = 5_000,
+        sessionMs: Long = 5_000,
+        assetsDir: String = "/nowhere",
+        dir: String? = null,
+    ): ProverPoolHost {
+        val dir = dir ?: tempDir()
+        val script = join(dir, "fake-prover.js")
+        nodeFs.promises.writeFile(script, FAKE_CHILD).unsafeCast<Promise<Any?>>().await()
+        return ProverPoolHost(
+            script = script,
+            args = listOf(mode, dir),
+            settings = ProverSettings(notaryUrl = "wss://notary.test/provenance/v1/", threadCount = 2, assetsDir = assetsDir),
+            clock = clock,
+            size = size,
+            limits = ProverLimits(
+                connectDeadline = connectMs.milliseconds,
+                sessionDeadline = sessionMs.milliseconds,
+                proofsPerChild = proofsPerChild,
+                exitGrace = 300.milliseconds,
+            ),
+        ).also {
+            it.onChildMessage = ::collect
+            pools += it
+        }
+    }
+
+    private fun collect(pid: String, text: String) {
+        val message: dynamic = runCatching { JSON.parse<dynamic>(text) }.getOrNull() ?: return
+        if (message.type != "observe") return
+        reports += Report(pid, message.kind as String, message.value as String)
+    }
+
+    private fun reported(kind: String): List<Report> = reports.filter { it.kind == kind }
+
+    /** The pids of the children that started. */
+    private fun pids(): List<String> = reported("started").map { it.pid }.distinct()
+
+    /** The deals proofs were started for, in order. */
+    private fun order(): List<String> = reported("served").map { it.value.substringBefore(' ') }
+
+    /** The accounts (Steam session ids) the child [pid] served. */
+    private fun served(pid: String): Set<String> = reported("served").filter { it.pid == pid }.map { it.value.substringAfter(' ') }.toSet()
+
+    /** What the children reported of [kind], as one text. */
+    private fun seen(kind: String): String = reported(kind).joinToString("\n") { it.value }
+
+    private fun proof(deal: String, account: String = "acct-a") = HostedProofRequest(
+        NotaryProofRequest(dealId = deal, subjectSteamId = STEAM_ID, steamOfferId = "555", kind = "TRADE_OFFER"),
+        steamAccessToken = steamToken(),
+        steamSessionId = account,
+    )
+
+    private fun alive(pid: String): Boolean = try {
+        nodeProcess.kill(pid.toInt(), 0)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private suspend fun until(what: String, check: () -> Boolean) = withContext(Dispatchers.Default) {
+        try {
+            withTimeout(8_000) { while (!check()) delay(20) }
+        } catch (e: Throwable) {
+            throw AssertionError("timed out waiting for $what", e)
+        }
+    }
+
+    private fun assertCancelled(outcome: HostedProofOutcome) {
+        assertEquals(ProofFailure.NotStarted(PROOF_CANCELLED_DETAIL), assertIs<HostedProofOutcome.Failed>(outcome).failure)
+    }
+
+    @Test
+    fun size_4_with_20_requests_never_has_more_than_4_prover_processes_idle_included_and_all_prove() = runTest {
+        val pool = pool(size = 4, proofsPerChild = 3)
+        withContext(Dispatchers.Default) {
+            val all = (1..20).map { n -> async { pool.prove("acct-${n % 5}", 1_000L + n, proof("deal-$n", "acct-${n % 5}"), upgrade) } }
+            val sampler = async {
+                while (all.any { !it.isCompleted }) {
+                    sampled += pids().count { alive(it) }
+                    delay(5)
+                }
+            }
+            all.forEach { assertIs<HostedProofOutcome.Proved>(withTimeout(20_000) { it.await() }) }
+            sampler.await()
+        }
+        assertTrue(sampled.isNotEmpty())
+        assertTrue(sampled.max() <= 4, "prover processes alive at once: ${sampled.max()}")
+        assertTrue(pool.liveChildren <= 4)
+    }
+
+    @Test
+    fun slots_go_out_in_the_order_of_the_deals_deadlines() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val first = async { pool.prove("acct-a", 10_000, proof("mid-0"), upgrade) }
+            until("the first proof to hold the slot") { "mid-0" in order() }
+            val late = async { pool.prove("acct-a", 3_000, proof("deal-3000"), upgrade) }
+            val early = async { pool.prove("acct-a", 1_000, proof("deal-1000"), upgrade) }
+            val middle = async { pool.prove("acct-a", 2_000, proof("deal-2000"), upgrade) }
+            listOf(first, late, early, middle).forEach { assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { it.await() }) }
+        }
+        assertEquals(listOf("mid-0", "deal-1000", "deal-2000", "deal-3000"), order())
+    }
+
+    @Test
+    fun time_waiting_for_a_slot_never_fails_a_request_even_past_both_deadlines() = runTest {
+        // connect 500 + session 500 = 1 s; the fourth request waits about 1.2 s for its slot.
+        val pool = pool(size = 1, connectMs = 500, sessionMs = 500)
+        val outcomes = withContext(Dispatchers.Default) {
+            (1..4).map { n -> async { pool.prove("acct-a", 1_000L + n, proof("mid-$n"), upgrade) } }
+                .map { withTimeout(15_000) { it.await() } }
+        }
+        outcomes.forEach { assertIs<HostedProofOutcome.Proved>(it, "a wait for a slot failed a proof: $it") }
+    }
+
+    @Test
+    fun cancelling_an_account_kills_its_running_child_frees_the_slot_and_cancels_its_queued_requests() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val running = async { pool.prove("acct-a", 1_000, proof("slow-1", "acct-a"), upgrade) }
+            until("the slow proof to start") { pids().isNotEmpty() && "slow-1" in order() }
+            val victim = pids().single()
+            val queuedSame = async { pool.prove("acct-a", 2_000, proof("deal-a2", "acct-a"), upgrade) }
+            val other = async { pool.prove("acct-b", 5_000, proof("deal-b1", "acct-b"), upgrade) }
+            delay(100)
+
+            withTimeout(5_000) { pool.cancelAccount("acct-a") }
+
+            assertCancelled(withTimeout(5_000) { running.await() })
+            assertCancelled(withTimeout(5_000) { queuedSame.await() })
+            assertFalse(alive(victim), "the cancelled account's prover process is still running")
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { other.await() }, "the freed slot goes to the next account")
+        }
+    }
+
+    @Test
+    fun cancelling_an_account_with_nothing_queued_resolves_at_once() = runTest {
+        pool().cancelAccount("nobody")
+    }
+
+    @Test
+    fun a_notary_refusal_backs_the_pool_off_once_and_the_requests_stay_queued() = runTest {
+        val pool = pool(mode = "refuse-503", size = 1)
+        val results = withContext(Dispatchers.Default) {
+            val three = (1..3).map { n -> async { pool.prove("acct-$n", 1_000L + n, proof("deal-$n", "acct-$n"), upgrade) } }
+            delay(1_000)
+            assertEquals(1, pool.forks, "three trackers' requests meet one backoff window, not three refusals")
+            assertTrue(three.none { it.isCompleted }, "a refused request stays queued and is retried, not dropped")
+            pool.close()
+            three.map { withTimeout(5_000) { it.await() } }
+        }
+        results.forEach { assertCancelled(it) }
+    }
+
+    @Test
+    fun a_deal_that_leaves_active_tracking_leaves_the_queue() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val running = async { pool.prove("acct-a", 1_000, proof("slow-1"), upgrade) }
+            delay(300)
+            val queued = async { pool.prove("acct-a", 2_000, proof("deal-gone"), upgrade) }
+            delay(100)
+
+            pool.dropDeal("acct-a", "deal-gone")
+
+            assertCancelled(withTimeout(5_000) { queued.await() })
+            assertTrue(running.isActive)
+        }
+    }
+
+    @Test
+    fun an_idle_child_killed_externally_is_gone_from_the_live_table_before_the_next_grant() = runTest {
+        val pool = pool(size = 1, proofsPerChild = 3)
+        withContext(Dispatchers.Default) {
+            assertIs<HostedProofOutcome.Proved>(pool.prove("acct-a", 1_000, proof("deal-1"), upgrade))
+            assertEquals(1, pool.liveChildren)
+            nodeProcess.kill(pids().single().toInt(), "SIGKILL")
+            until("the dead idle child to leave the live table") { pool.liveChildren == 0 }
+
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { pool.prove("acct-a", 1_000, proof("deal-2"), upgrade) })
+            assertEquals(2, pool.forks)
+        }
+    }
+
+    @Test
+    fun a_child_serves_one_account_only_and_the_process_count_stays_within_size() = runTest {
+        val pool = pool(size = 2, proofsPerChild = 3)
+        withContext(Dispatchers.Default) {
+            for ((n, account) in listOf("acct-a", "acct-b", "acct-a", "acct-b", "acct-a").withIndex()) {
+                assertIs<HostedProofOutcome.Proved>(pool.prove(account, 1_000L + n, proof("deal-$n", account), upgrade))
+                assertTrue(pool.liveChildren <= 2)
+            }
+        }
+        val served = pids().map(::served)
+        assertTrue(served.isNotEmpty())
+        assertTrue(served.all { it.size == 1 }, "a prover child served two accounts: $served")
+    }
+
+    @Test
+    fun the_child_env_carries_no_proxy_variable_while_the_parent_has_all_of_them() = runTest {
+        val names = listOf("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_USE_ENV_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        names.forEach { nodeProcess.env[it] = "http://203.0.113.9:3128" }
+        try {
+            val pool = pool()
+            withContext(Dispatchers.Default) { assertIs<HostedProofOutcome.Proved>(pool.prove("acct-a", 1_000, proof("deal-1"), upgrade)) }
+        } finally {
+            names.forEach { js("delete process.env[it]") }
+        }
+        val seen = seen("env")
+        assertTrue(seen.isNotEmpty(), "the child reported no environment")
+        names.forEach { assertFalse(it in seen, "the child env carries $it: $seen") }
+    }
+
+    @Test
+    fun a_child_is_spawned_under_the_permission_model_reading_only_the_assets_and_writing_nothing() = runTest {
+        val dir = tempDir()
+        val assets = tempDir()
+        nodeFs.writeFileSync(join(dir, "secret"), "the SDK's config")
+        nodeFs.writeFileSync(join(assets, "glue.js"), "// the prover's glue")
+        val pool = pool(dir = dir, assetsDir = assets)
+        withContext(Dispatchers.Default) { assertIs<HostedProofOutcome.Proved>(pool.prove("acct-a", 1_000, proof("deal-1"), upgrade)) }
+        val flags = JSON.parse<Array<String>>(seen("execArgv")).toList()
+        assertTrue("--permission" in flags || "--experimental-permission" in flags, "no permission model: $flags")
+        assertTrue(flags.any { it.startsWith("--allow-fs-read=") && assets in it }, "assets not readable: $flags")
+        assertTrue(flags.none { it.startsWith("--allow-fs-write") }, "a child may write: $flags")
+        assertTrue(flags.none { it.startsWith("--allow-child-process") }, "a child may spawn processes: $flags")
+        assertFalse(nodeFs.existsSync(join(dir, "forbidden-write")) == true, "the child wrote a file")
+        assertTrue(seen("write").startsWith("refused:ERR_ACCESS_DENIED"), "the write was not refused: ${seen("write")}")
+        assertTrue(seen("read").startsWith("refused:ERR_ACCESS_DENIED"), "a file outside the assets was read: ${seen("read")}")
+        assertEquals("read", seen("assets"), "the assets were not readable")
+    }
+
+    @Test
+    fun a_call_after_close_is_refused_as_an_unknown_pool() = runTest {
+        val pool = pool()
+        pool.close()
+        val refused = runCatching { pool.prove("acct-a", 1_000, proof("deal-1"), upgrade) }
+        assertTrue(refused.exceptionOrNull()?.message == "unknown prover pool", "got $refused")
+    }
+
+    private companion object {
+        const val FAKE_CHILD = """
+            const fs = require('fs');
+            const path = require('path');
+            const [mode, dir] = process.argv.slice(2);
+            const observe = (kind, value) => process.send(JSON.stringify({ type: 'observe', kind, value }));
+            const attempt = (what) => { try { what(); return 'done'; } catch (e) { return 'refused:' + e.code; } };
+            observe('started', String(process.pid));
+            observe('env', JSON.stringify(Object.keys(process.env)));
+            observe('execArgv', JSON.stringify(process.execArgv));
+            observe('write', attempt(() => fs.writeFileSync(path.join(dir, 'forbidden-write'), 'x')));
+            observe('read', attempt(() => fs.readFileSync(path.join(dir, 'secret'))));
+            process.on('message', (raw) => {
+              const msg = JSON.parse(raw);
+              if (msg.type === 'prove') {
+                const deal = msg.request.dealId;
+                observe('assets', attempt(() => fs.readFileSync(path.join(msg.settings.assetsDir, 'glue.js'))) === 'done' ? 'read' : 'refused');
+                observe('served', deal + ' ' + msg.steamSessionId);
+                if (mode === 'refuse-503') {
+                  process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 503 } }));
+                  return;
+                }
+                if (deal.startsWith('slow-')) return;
+                const delay = deal.startsWith('mid-') ? 400 : 50;
+                setTimeout(() => process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id })), delay);
+              } else if (msg.type === 'headers') {
+                process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=:' + process.pid }));
+              }
+            });
+            process.on('disconnect', () => process.exit(0));
+        """
+    }
+}

@@ -12,6 +12,7 @@ import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.port.host.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -108,10 +109,14 @@ class ForkedProofHost(
             onOutcome(dealId, refused)
             return HostedProofOutcome.Failed(refused)
         }
+        proof.refuseAtGrant?.invoke()?.let { refused ->
+            onOutcome(dealId, refused)
+            return HostedProofOutcome.Failed(refused)
+        }
         val (child, id) = lock.withLock { (takeIdle() ?: fork()) to nextProofId++ }
         onNotice("proof started", false, listOf("dealId" to dealId, "pid" to child.pid))
         val outcome = try {
-            run(child, id, proof, upgrade, proxyRequired).scrubbed(proof.steamProxy)
+            runProofOnChild(child, id, proof, upgrade, proxyRequired, settings, limits).scrubbed(proof.steamProxy)
         } catch (e: CancellationException) {
             child.kill()
             throw e
@@ -163,68 +168,6 @@ class ForkedProofHost(
         idle.clear()
     }
 
-    private suspend fun run(
-        child: ForkedChild,
-        id: Int,
-        proof: HostedProofRequest,
-        upgrade: NotaryUpgradeSigner,
-        proxyRequired: Boolean,
-    ): HostedProofOutcome {
-        val started = TimeSource.Monotonic.markNow()
-        var connected: TimeMark? = null
-        // The child's lines are scrubbed of this proof's proxy too, whatever printed it.
-        proof.steamProxy?.let { child.proxies += it }
-        // No suspension between the proxy read (in the caller) and here, so a first proxy pushed meanwhile cannot slip
-        // past steamProxyChanged(). Should fork() or this path ever suspend, guard it with a proxy-change generation.
-        child.provingDirect = proof.steamProxy == null
-        // Past the checks above a required proxy is held and the mode is MPC: the child refuses to dial Steam without it.
-        val proofSettings = if (proxyRequired && !settings.requireSteamProxy) settings.copy(requireSteamProxy = true) else settings
-        val prove = ToChild.Prove(id, proof.request, proof.steamAccessToken, proof.steamSessionId, proofSettings, proof.steamProxy?.url())
-        if (!child.send(ProverIpc.encode(prove))) {
-            return killed(KillCause.EXITED, "the prover's channel was closed")
-        }
-        child.served++
-        while (true) {
-            val left = connected?.let { limits.sessionDeadline - it.elapsedNow() } ?: (limits.connectDeadline - started.elapsedNow())
-            val event = withTimeoutOrNull(left.coerceAtLeast(Duration.ZERO)) { child.events.receive() }
-            if (event == null) {
-                child.kill()
-                return killed(if (connected == null) KillCause.CONNECT_DEADLINE else KillCause.SESSION_DEADLINE, null)
-            }
-            when (event) {
-                is ChildEvent.Exited ->
-                    return if (child.cutForProxy) {
-                        killed(
-                            KillCause.PROXY_PINNED,
-                            PROOF_CUT_FOR_PROXY,
-                        )
-                    } else {
-                        killed(event.cause(), event.detail())
-                    }
-                is ChildEvent.Message -> {
-                    val message = runCatching { ProverIpc.fromChild(event.text) }.getOrNull()?.takeIf { it.id == id } ?: continue
-                    when (message) {
-                        is FromChild.HeadersWanted -> {
-                            if (connected == null) connected = TimeSource.Monotonic.markNow()
-                            val reply = try {
-                                ToChild.Headers(id, headers = upgrade.sign().values)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Throwable) {
-                                ToChild.Headers(id, error = "the upgrade could not be signed: ${e.message ?: "no detail"}")
-                            }
-                            if (!child.send(ProverIpc.encode(reply))) return killed(KillCause.EXITED, "the prover's channel was closed")
-                        }
-                        is FromChild.Proved -> return HostedProofOutcome.Proved(message.presentation)
-                        is FromChild.Failed -> return HostedProofOutcome.Failed(message.failure)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun killed(cause: KillCause, detail: String?) = HostedProofOutcome.Failed(ProofFailure.ProverKilled(cause, detail))
-
     private fun takeIdle(): ForkedChild? {
         while (true) {
             val child = idle.removeFirstOrNull() ?: return null
@@ -243,23 +186,121 @@ class ForkedProofHost(
         }
     }
 
-    private fun fork(): ForkedChild {
-        val options: dynamic = js("({})")
-        options.env = env.toJsObject()
-        options.execArgv = emptyArray<String>()
-        options.stdio = arrayOf("ignore", "pipe", "pipe", "ipc")
-        options.serialization = "json"
-        val process = nodeChildProcess.fork(script, args.toTypedArray(), options)
-        forks++
-        return ForkedChild(process, onLine, onNotice).also { live += it }
+    private fun fork(): ForkedChild = forkProverChild(script, args, env, onLine = onLine, onNotice = onNotice, onExit = ::gone)
+        .also {
+            forks++
+            live += it
+        }
+
+    /** A child that ended leaves the table at once, idle or not: it is never kept or counted. */
+    private fun gone(child: ForkedChild) {
+        live.remove(child)
+        idle.remove(child)
     }
 }
+
+/**
+ * Forks one prover process: [script] with [args] and [env] only (no secret, no config path), no inherited
+ * `execArgv` but [execArgv], stdout and stderr piped to [onLine], IPC as JSON. [onExit] hears when it is gone;
+ * [onMessage] hears every IPC message it sends (tests only: never wired to a log).
+ */
+internal fun forkProverChild(
+    script: String,
+    args: List<String>,
+    env: Map<String, String>,
+    execArgv: List<String> = emptyList(),
+    onLine: (pid: String, stream: String, line: String) -> Unit,
+    onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit,
+    onExit: (ForkedChild) -> Unit = {},
+    onMessage: (pid: String, text: String) -> Unit = { _, _ -> },
+): ForkedChild {
+    val options: dynamic = js("({})")
+    options.env = env.toJsObject()
+    options.execArgv = execArgv.toTypedArray()
+    options.stdio = arrayOf("ignore", "pipe", "pipe", "ipc")
+    options.serialization = "json"
+    val process = nodeChildProcess.fork(script, args.toTypedArray(), options)
+    return ForkedChild(process, onLine, onNotice, onExit, onMessage)
+}
+
+/**
+ * Runs one proof on [child] to its end: sends the request, signs the upgrade when the child asks, and answers what the
+ * child answered, or how it was killed. [ProverLimits.connectDeadline] starts here, at the call (plus [startAllowance]
+ * for a child that has served no proof), so a caller that waited for a slot before calling spends none of it. The per-child primitive [ForkedProofHost] and
+ * [ProverPoolHost] share.
+ */
+internal suspend fun runProofOnChild(
+    child: ForkedChild,
+    id: Int,
+    proof: HostedProofRequest,
+    upgrade: NotaryUpgradeSigner,
+    proxyRequired: Boolean,
+    settings: ProverSettings,
+    limits: ProverLimits,
+    startAllowance: Duration = Duration.ZERO,
+): HostedProofOutcome {
+    val started = TimeSource.Monotonic.markNow()
+    // A fresh child is still starting when the proof reaches it: that time is the allowance, not the notary's.
+    val connectDeadline = if (child.served == 0) limits.connectDeadline + startAllowance else limits.connectDeadline
+    var connected: TimeMark? = null
+    // The child's lines are scrubbed of this proof's proxy too, whatever printed it.
+    proof.steamProxy?.let { child.proxies += it }
+    // No suspension between the proxy read (in the caller) and here, so a first proxy pushed meanwhile cannot slip
+    // past steamProxyChanged(). Should fork() or this path ever suspend, guard it with a proxy-change generation.
+    child.provingDirect = proof.steamProxy == null
+    // Past the checks above a required proxy is held and the mode is MPC: the child refuses to dial Steam without it.
+    val proofSettings = if (proxyRequired && !settings.requireSteamProxy) settings.copy(requireSteamProxy = true) else settings
+    val prove = ToChild.Prove(id, proof.request, proof.steamAccessToken, proof.steamSessionId, proofSettings, proof.steamProxy?.url())
+    if (!child.send(ProverIpc.encode(prove))) {
+        return killed(KillCause.EXITED, "the prover's channel was closed")
+    }
+    child.served++
+    while (true) {
+        val left = connected?.let { limits.sessionDeadline - it.elapsedNow() } ?: (connectDeadline - started.elapsedNow())
+        val event = withTimeoutOrNull(left.coerceAtLeast(Duration.ZERO)) { child.events.receive() }
+        if (event == null) {
+            child.kill()
+            return killed(if (connected == null) KillCause.CONNECT_DEADLINE else KillCause.SESSION_DEADLINE, null)
+        }
+        when (event) {
+            is ChildEvent.Exited ->
+                return if (child.cutForProxy) {
+                    killed(
+                        KillCause.PROXY_PINNED,
+                        PROOF_CUT_FOR_PROXY,
+                    )
+                } else {
+                    killed(event.cause(), event.detail())
+                }
+            is ChildEvent.Message -> {
+                val message = runCatching { ProverIpc.fromChild(event.text) }.getOrNull()?.takeIf { it.id == id } ?: continue
+                when (message) {
+                    is FromChild.HeadersWanted -> {
+                        if (connected == null) connected = TimeSource.Monotonic.markNow()
+                        val reply = try {
+                            ToChild.Headers(id, headers = upgrade.sign().values)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            ToChild.Headers(id, error = "the upgrade could not be signed: ${e.message ?: "no detail"}")
+                        }
+                        if (!child.send(ProverIpc.encode(reply))) return killed(KillCause.EXITED, "the prover's channel was closed")
+                    }
+                    is FromChild.Proved -> return HostedProofOutcome.Proved(message.presentation)
+                    is FromChild.Failed -> return HostedProofOutcome.Failed(message.failure)
+                }
+            }
+        }
+    }
+}
+
+private fun killed(cause: KillCause, detail: String?) = HostedProofOutcome.Failed(ProofFailure.ProverKilled(cause, detail))
 
 /**
  * [this] with [proxy] taken out of every text of its failure: the child words a proxy failure without the proxy, and a
  * text it did not write itself (the prover's, Node's) is scrubbed here before the host sees it.
  */
-private fun HostedProofOutcome.scrubbed(proxy: SteamProxy?): HostedProofOutcome =
+internal fun HostedProofOutcome.scrubbed(proxy: SteamProxy?): HostedProofOutcome =
     if (this is HostedProofOutcome.Failed && proxy != null) HostedProofOutcome.Failed(failure.mapTexts(proxy::redact)) else this
 
 /** Why a proof with a Steam proxy does not start in proxy issuance mode. */
@@ -281,7 +322,7 @@ private fun Map<String, String>.toJsObject(): dynamic {
     return target
 }
 
-private sealed interface ChildEvent {
+internal sealed interface ChildEvent {
     data class Message(val text: String) : ChildEvent
 
     data class Exited(val code: Int?, val signal: String?, val error: String? = null) : ChildEvent {
@@ -297,12 +338,17 @@ internal const val PROOF_CUT_FOR_PROXY: String =
     "a Steam proxy was pushed while this proof could still reach Steam directly; it runs again through the proxy"
 
 /** One forked prover process: its IPC messages and its end as [events], its output to [onLine]. */
-private class ForkedChild(
+internal class ForkedChild(
     private val process: dynamic,
     private val onLine: (pid: String, stream: String, line: String) -> Unit,
     private val onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit,
+    private val onExit: (ForkedChild) -> Unit = {},
+    private val onMessage: (pid: String, text: String) -> Unit = { _, _ -> },
 ) {
     val events = Channel<ChildEvent>(Channel.UNLIMITED)
+
+    /** Completes when the process is gone: the memory it held is free. */
+    val exited = CompletableDeferred<Unit>()
     val pid: String = (process.pid as? Number)?.toString() ?: "?"
     var served = 0
     var gone = false
@@ -320,7 +366,11 @@ private class ForkedChild(
 
     init {
         process.on("message") { message: dynamic ->
-            if (jsTypeOf(message) == "string") events.trySend(ChildEvent.Message(message.unsafeCast<String>()))
+            if (jsTypeOf(message) == "string") {
+                val text = message.unsafeCast<String>()
+                onMessage(pid, text)
+                events.trySend(ChildEvent.Message(text))
+            }
         }
         process.on("exit") { code: dynamic, signal: dynamic ->
             gone = true
@@ -336,10 +386,14 @@ private class ForkedChild(
                 ),
             )
             events.trySend(exit)
+            exited.complete(Unit)
+            onExit(this)
         }
         process.on("error") { error: dynamic ->
             gone = true
             events.trySend(ChildEvent.Exited(null, null, "the prover process failed: ${error?.message ?: "no detail"}"))
+            exited.complete(Unit)
+            onExit(this)
         }
         pipe(process.stdout, "stdout")
         pipe(process.stderr, "stderr")

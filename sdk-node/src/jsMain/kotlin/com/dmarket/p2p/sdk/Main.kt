@@ -1,11 +1,12 @@
 package com.dmarket.p2p.sdk
 
 import com.dmarket.p2p.headless.node.AccountDirectories
-import com.dmarket.p2p.headless.prover.ForkedProofHost
 import com.dmarket.p2p.headless.prover.NodeProofHostFactory
 import com.dmarket.p2p.headless.prover.NodeWasmProver
 import com.dmarket.p2p.headless.prover.PROVER_CHILD_ARG
+import com.dmarket.p2p.headless.prover.PooledProofHost
 import com.dmarket.p2p.headless.prover.ProverLimits
+import com.dmarket.p2p.headless.prover.ProverPoolHost
 import com.dmarket.p2p.headless.prover.ProverSettings
 import com.dmarket.p2p.headless.prover.checkProverAssets
 import com.dmarket.p2p.headless.prover.proverAssetsDir
@@ -107,19 +108,27 @@ internal fun proofHostFactory(config: SdkConfig, log: SdkLog, clock: Clock): Nod
         )
     val script = NodeModules.process.argv[1] as String
     val limits = ProverLimits(proofsPerChild = config.prover.proofsPerChild)
+    // One pool for the process: its size bounds the prover processes, and the one tracker here is its only account.
+    val pool = ProverPoolHost(
+        script,
+        listOf(PROVER_CHILD_ARG),
+        settings,
+        clock,
+        size = config.prover.maxConcurrency,
+        limits = limits,
+        // The SDK's child is this script, which loads its sibling modules and node_modules: confined to one file it
+        // could not start. Confined once the single-executable packaging makes it one file.
+        confineChildren = false,
+        onLine = log::proverLine,
+        onNotice = log::proverNotice,
+    )
     return NodeProofHostFactory { onOutcome ->
-        ForkedProofHost(
-            script,
-            listOf(PROVER_CHILD_ARG),
-            settings,
-            clock,
-            limits,
-            onLine = log::proverLine,
-            onNotice = log::proverNotice,
-            onOutcome = onOutcome,
-        )
+        PooledProofHost(pool, SDK_ACCOUNT_LABEL, ownsPool = true, onOutcome = onOutcome)
     }
 }
+
+/** The pool's name for the SDK's one tracker. */
+private const val SDK_ACCOUNT_LABEL = "sdk"
 
 /** Reports `PROVER_MEMORY_LOW` when this container's memory limit leaves less than one proof's peak. */
 private suspend fun checkProverMemory(runtime: SdkRuntime, config: SdkConfig) {

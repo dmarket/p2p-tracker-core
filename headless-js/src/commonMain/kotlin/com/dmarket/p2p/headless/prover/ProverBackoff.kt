@@ -41,6 +41,18 @@ class ProverBackoff {
         notBefore = if (wait == Duration.INFINITE) Instant.DISTANT_FUTURE else now + wait
     }
 
+    /**
+     * A prover process was killed (out of memory, no connect or session in time, gone without an answer): one wait for
+     * the whole pool, like a busy notary's, so the retries do not each fork a process into the same trouble.
+     */
+    fun proverKilled(failure: ProofFailure.ProverKilled, now: Instant) {
+        val wait = backoff(consecutive)
+        consecutive++
+        reason = failure.summary
+        proxyWait = false
+        notBefore = now + wait
+    }
+
     fun succeeded() {
         notBefore = null
         consecutive = 0

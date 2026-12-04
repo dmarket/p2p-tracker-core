@@ -1,6 +1,7 @@
 package com.dmarket.p2p.headless.prover
 
 import com.dmarket.p2p.headless.node.nodeChildProcess
+import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeProcess
 import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.ProverCapabilities
@@ -41,3 +42,27 @@ try {
     process.exitCode = 1;
 }
 """
+
+/**
+ * The flags that confine a prover child under Node's permission model: it reads only [script] (its entry point) and
+ * [assetsDir] (the prover's glue and WASM), writes nothing, and spawns no process; credentials and the Steam session
+ * reach it over IPC, never through the files it may read. Workers stay allowed: the prover's threads need them.
+ *
+ * Node 22 before the flag was stabilised names it `--experimental-permission`.
+ */
+internal fun proverPermissionArgs(script: String, assetsDir: String): List<String> {
+    val stable = nodeProcess.allowedNodeEnvironmentFlags?.has("--permission") == true
+    return listOf(
+        if (stable) "--permission" else "--experimental-permission",
+        "--allow-fs-read=${realPath(script)}",
+        "--allow-fs-read=${realPath(assetsDir)}",
+        "--allow-worker",
+    )
+}
+
+/**
+ * [path] with its symlinks resolved. Node checks permissions against resolved paths, so a grant through a symlink
+ * (macOS `/var` temp dirs) would be denied, and a confined child is started by its resolved script path: resolving a
+ * symlinked one would read the link's parent, which it may not.
+ */
+internal fun realPath(path: String): String = runCatching { nodeFs.realpathSync(path) as String }.getOrDefault(path)
