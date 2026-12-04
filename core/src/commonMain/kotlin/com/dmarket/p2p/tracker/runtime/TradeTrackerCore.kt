@@ -28,6 +28,7 @@ import com.dmarket.p2p.tracker.loop.PersistedOfferGuardStore
 import com.dmarket.p2p.tracker.loop.PersistedSteamWriteThrottleStore
 import com.dmarket.p2p.tracker.loop.PersistedUnprovenClaimStore
 import com.dmarket.p2p.tracker.loop.ProofArchiveStore
+import com.dmarket.p2p.tracker.loop.ProofScheduler
 import com.dmarket.p2p.tracker.loop.SteamWriteThrottleStore
 import com.dmarket.p2p.tracker.loop.TrackerProgressStore
 import com.dmarket.p2p.tracker.loop.TradeTrackerLoop
@@ -50,6 +51,7 @@ import com.dmarket.p2p.tracker.port.steam.SteamOfferCreator
 import com.dmarket.p2p.tracker.port.steam.SteamReadClient
 import com.dmarket.p2p.tracker.port.steam.SteamSessionRefresher
 import com.dmarket.p2p.tracker.port.steam.SteamSessionScraper
+import kotlinx.coroutines.CoroutineScope
 import kotlin.random.Random
 
 /**
@@ -136,6 +138,8 @@ class TradeTrackerCore(private val games: GameRegistry = GameRegistry.v1()) {
         offerVerifier: DmarketOfferVerifier? = null,
         leaseClock: ElapsedClock? = null,
         proofArchive: ProofArchiveStore = NoProofArchive,
+        proofScheduler: ProofScheduler? = null,
+        reportScope: CoroutineScope? = null,
     ): TradeTrackerLoop {
         val provider = SteamCredentialProvider(
             vault = vault,
@@ -174,6 +178,8 @@ class TradeTrackerCore(private val games: GameRegistry = GameRegistry.v1()) {
             offerVerifier = offerVerifier,
             leaseClock = leaseClock,
             proofArchive = proofArchive,
+            proofScheduler = proofScheduler,
+            reportScope = reportScope,
         )
     }
 

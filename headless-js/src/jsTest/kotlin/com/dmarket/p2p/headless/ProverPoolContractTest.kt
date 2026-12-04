@@ -153,6 +153,8 @@ class ProverPoolContractTest {
         val handle = tracker(pool, label = "acct-7.eu_1")
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
 
         val all = seen.filter { it.startsWith("event ") }.map { js("JSON.parse")(it.removePrefix("event ")) }
         assertTrue(all.isNotEmpty() && all.all { it.accountLabel == "acct-7.eu_1" }, "$seen")

@@ -29,6 +29,10 @@ import com.dmarket.p2p.tracker.credential.marketplace.TradingKeyPushResult
 import com.dmarket.p2p.tracker.credential.steam.SteamProxyRefusal
 import com.dmarket.p2p.tracker.credential.steam.SteamProxyUpdate
 import com.dmarket.p2p.tracker.credential.steam.SteamPushResult
+import com.dmarket.p2p.tracker.loop.ProofOutcome
+import com.dmarket.p2p.tracker.loop.ProofRequestKind
+import com.dmarket.p2p.tracker.loop.ProofScheduler
+import com.dmarket.p2p.tracker.loop.ProofSession
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.net.SteamProxy
 import com.dmarket.p2p.tracker.notary.IssuanceMode
@@ -45,7 +49,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.promise
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.js.Promise
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -395,6 +401,10 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
             onOutcome = { dealId, failure -> if (!entry.stopped) entry.outcome(dealId, failure) },
         )
     }
+    // Off the tracker's cycle, in the entry's own scope: a proof's wait for a slot is not the driver's to run.
+    val poolScheduler = pool?.let {
+        PoolProofScheduler(scope, nowMs = { clock.now().toEpochMilliseconds() }, queued = { queuedIn(it) })
+    }
     val label = options.accountLabel
     // Request signing and the HTTP engine stay the platform's own: a host supplies neither.
     val platform = HeadlessPlatform(
@@ -421,6 +431,8 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
         requireSteamProxy = options.requireSteamProxy,
         startDelay = options.startDelayMs.milliseconds,
         rateGuard = rateGuard,
+        proofScheduler = poolScheduler,
+        proofScope = scope,
     )
     built = tracker
     entry.tracker = tracker
@@ -431,6 +443,38 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
     trackers.set(handle, entry)
     return handle
 }
+
+/**
+ * The loop's proof port over the process's prover pool: a request returns at once, and its proof is made in a coroutine
+ * of [scope] by the session, which queues it in the pool (earliest deadline first) and waits there for a slot, off the
+ * tracker's cycle.
+ *
+ * @param nowMs the clock, in epoch milliseconds.
+ * @param queued how many requests wait for a slot in the pool now.
+ */
+internal class PoolProofScheduler(private val scope: CoroutineScope, private val nowMs: () -> Long, private val queued: () -> Int) :
+    ProofScheduler {
+    /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
+    override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
+        val position = queued() + 1
+        scope.launch {
+            val outcome = try {
+                ProofOutcome.Proved(session.prove())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // The pool retries what retrying can mend, so a failure that comes back after the deal's deadline went by
+                // is one that kept failing until then: held, said once, and not asked again while the deal is tracked.
+                if (deadlineMs != null && nowMs() >= deadlineMs) ProofOutcome.Failing else ProofOutcome.Failed
+            }
+            session.onOutcome(outcome)
+        }
+        return position
+    }
+}
+
+/** How many requests of [pool] wait for a slot now. */
+private fun queuedIn(pool: PoolEntry): Int = pool.host.requests().count { it.state == ProofState.Queued }
 
 /** `{dealId, failure}`: `null` for a proof made, else the failure as a plain object, its texts redacted. */
 private fun proofOutcome(dealId: String, failure: ProofFailure?): dynamic {

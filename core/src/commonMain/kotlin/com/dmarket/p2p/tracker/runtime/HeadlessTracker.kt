@@ -36,6 +36,7 @@ import com.dmarket.p2p.tracker.loop.PersistedOfferGuardStore
 import com.dmarket.p2p.tracker.loop.PersistedSteamWriteThrottleStore
 import com.dmarket.p2p.tracker.loop.PersistedTrackerProgressStore
 import com.dmarket.p2p.tracker.loop.PersistedUnprovenClaimStore
+import com.dmarket.p2p.tracker.loop.ProofScheduler
 import com.dmarket.p2p.tracker.loop.TradeTrackerLoop
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
@@ -208,6 +209,10 @@ data class HeadlessTrackerState(
  * @param startDelay how long after [start] the first cycle waits, so that many trackers started together do not heartbeat
  *   together; a push's cycle waits for it too. Nothing before [start] is delayed.
  * @param rateGuard the process's edge rate guard, shared by every tracker: every DMarket request goes through it.
+ * @param proofScheduler where the loop's proofs are made: each is handed over and the cycle goes on, and a proof made is
+ *   delivered by a coroutine of [proofScope]. `null` makes each proof inside the cycle.
+ * @param proofScope runs the delivery of a finished proof; [scope] by default. A host whose proofs run in a scope of
+ *   their own passes it, so a delivery never waits on the driver's.
  */
 class HeadlessTracker(
     private val platform: HeadlessPlatform,
@@ -219,6 +224,8 @@ class HeadlessTracker(
     private val requireSteamProxy: Boolean = false,
     private val startDelay: Duration = Duration.ZERO,
     private val rateGuard: RateGuard? = null,
+    private val proofScheduler: ProofScheduler? = null,
+    private val proofScope: CoroutineScope = scope,
 ) {
     init {
         require(!startDelay.isNegative()) { "startDelay must not be negative" }
@@ -649,6 +656,8 @@ class HeadlessTracker(
             eventObserver = observer,
             notifications = KtorSteamNotificationReader(steamHttp, tunables.steamEndpoints),
             random = random,
+            proofScheduler = proofScheduler,
+            reportScope = proofScope,
         )
     }
 

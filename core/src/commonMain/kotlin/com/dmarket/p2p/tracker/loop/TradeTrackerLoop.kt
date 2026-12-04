@@ -127,6 +127,7 @@ import com.dmarket.p2p.tracker.port.steam.SteamReadClient
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -528,8 +529,17 @@ class TradeTrackerLoop(
      * proof.
      */
     private val proofArchive: ProofArchiveStore = NoProofArchive,
+    /**
+     * Where proofs are made (ADR-0004): the cycle hands each needed proof to it and returns, and the finished proof is
+     * delivered by a coroutine in [reportScope]. `null` (web, mobile: no pool) makes the proof inline in the cycle, as
+     * before.
+     */
+    private val proofScheduler: ProofScheduler? = null,
+    /** The tracker's supervised scope, which runs the delivery of a finished proof; required with [proofScheduler]. */
+    private val reportScope: CoroutineScope? = null,
 ) {
     init {
+        require(proofScheduler == null || reportScope != null) { "a proofScheduler needs the reportScope that delivers its proofs" }
         // A proven write is a write the PROVER performs — TLSN requires the prover to be the TLS client, so
         // there is no way to witness the POST `SteamOfferCreator` already made. Enabling one therefore has to
         // *replace* this loop's own write, and that routing is not built: leaving it unguarded would mean two
@@ -3406,6 +3416,8 @@ class TradeTrackerLoop(
         // Bytes for a deal no longer tracked are never sent again: they would keep its manual update past the permit.
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
+        // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
+        pendingProofs.values.removeAll { it !in trackedIds }
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -3447,6 +3459,8 @@ class TradeTrackerLoop(
             emit(LifecycleEvent.ProofSuppressed(dealId.value, FreshProofDemand.AXIS.wireName, ProofFreshness.UNBINDABLE))
         }
         for (demand in freshness.demands) {
+            // Its proof is with the scheduler: nothing to ask again, and nothing new to say.
+            if (demand in pendingProofs) continue
             emit(LifecycleEvent.FreshProofDemanded(demand.dealId.value, demand.tradeId.value, demand.proveAfter.toString()))
             val now = clock.now()
             val standing = freshProgress[demand.dealId]
@@ -3468,7 +3482,8 @@ class TradeTrackerLoop(
                     emitProofSkip(demand.dealId, FreshProofDemand.AXIS.wireName, verdict)
                     continue
                 }
-                mintedThisCycle = true
+                // Off the cycle nothing here waits for a proof, so none spends the cycle's proving budget.
+                if (proofScheduler == null) mintedThisCycle = true
             }
             // The wire's trade id and nothing else: no `steamOfferId` (the history read's template fills only
             // `{tradeId}` and the token) and no fallback to a local correlation, which can match a *different*
@@ -3478,30 +3493,24 @@ class TradeTrackerLoop(
                 tradeId = demand.tradeId,
                 minOnlineBudget = onlineBudgets[demand.dealId],
             )
+            if (proofScheduler != null) {
+                requestProof(
+                    slot = demand,
+                    kind = ProofRequestKind.HoldExpiry,
+                    deadline = tracking.firstOrNull { it.dealId == demand.dealId }?.deadline,
+                    binding = binding,
+                    source = FreshProofDemand.AXIS,
+                    credential = credential,
+                    onlineBudgets = onlineBudgets,
+                    resend = resend,
+                    demanded = true,
+                ) { result -> settleDemand(demand, standing, result) }
+                continue
+            }
             val result =
                 mintAndSubmit(binding, FreshProofDemand.AXIS, credential, now, onlineBudgets, demand, resend, demanded = true) ?: continue
-            if (result.verified) {
-                proofsSubmitted++
-                recordFreshProofProgress(demand.dealId, ProofFreshness.satisfied(standing, demand))
-            } else {
-                // Never `proofRejected` and never `clearAcceptedProofs` — neither is expressible for a demand,
-                // which is the point of it not being a ProofIntent. The ladder is the whole bound, and it is
-                // armed for EVERY refusal reason rather than a parsed one: see [ProofFreshness.refused].
-                val breaker = config.tunables.notary.breaker
-                val laddered =
-                    ProofFreshness.refused(standing, demand, clock.now(), breaker.cooldownBaseMs, breaker.cooldownMaxMs, random)
-                recordFreshProofProgress(demand.dealId, laddered)
-            }
-            emit(
-                LifecycleEvent.ProofSubmitted(
-                    demand.dealId.value,
-                    FreshProofDemand.AXIS.wireName,
-                    verified = result.verified,
-                    reason = result.reason?.redactedRemoteText(),
-                    prover = notary.id,
-                    demanded = true,
-                ),
-            )
+            if (result.verified) proofsSubmitted++
+            settleDemand(demand, standing, result)
         }
         // The dedup baseline is loaded ONCE for the whole pass and threaded into [observeTracked], which needs
         // the same snapshot to decide whether a rollback still lacks attribution. It used to be read twice
@@ -3599,6 +3608,8 @@ class TradeTrackerLoop(
                 proofUnprovable += intent
                 continue
             }
+            // Its proof is with the scheduler: the report waits for the verdict, and nothing is asked twice (P4).
+            if (intent in pendingProofs) continue
             // Whether this proof is spent at all is [ProofMintPolicy]'s call, not this loop's: four reasons it
             // might not be, in one ordered decision. The ordering is the part that has to be somewhere it can
             // be tested — a spending gate evaluated before a settled backend answer withholds a report for an
@@ -3657,7 +3668,22 @@ class TradeTrackerLoop(
             )
             // Marked before the outcome is known: a FAILED attempt spends the same wall clock and the same MPC
             // session as a successful one, and the budget is about what the cycle can still afford.
-            if (resend == null) mintedThisCycle = true
+            if (resend == null && proofScheduler == null) mintedThisCycle = true
+            if (proofScheduler != null) {
+                requestProof(
+                    slot = intent,
+                    kind = ProofRequestKind.Status,
+                    deadline = deal?.deadline,
+                    binding = binding,
+                    source = intent.source,
+                    credential = credential,
+                    onlineBudgets = onlineBudgets,
+                    resend = resend,
+                    demanded = false,
+                    archive = intent,
+                ) { result -> settleIntent(intent, result) }
+                continue
+            }
             // Null means the backend never saw the proof — generation or delivery failed, and the attempt has
             // already had its say (ProofFailed, the breaker fold, any budget lesson). Retry next tick: undelivered
             // bytes are sent again, a failed prove runs again.
@@ -3676,29 +3702,11 @@ class TradeTrackerLoop(
             if (result.verified) {
                 proofsSubmitted++
                 proofVerified += intent
-                // Remember the verdict so a report the backend refuses anyway does not buy another MPC
-                // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
-                recordAcceptedProof(intent)
             } else {
                 // A late proof of the buyer's return from Steam: latched like any refusal, but its report is not held.
                 if (buyerProofWithoutPermit && role == DealRole.BUYER && intent.dealId == buyerProofsFor) proofUnprovable += intent
-                proofRejected += intent
-                // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
-                // longer the backend's position — drop it rather than let a respawn (which clears the
-                // in-memory latch above) reuse a verdict that has since been overturned.
-                clearAcceptedProofs(setOf(intent))
             }
-            emit(
-                LifecycleEvent.ProofSubmitted(
-                    intent.dealId.value,
-                    intent.source.wireName,
-                    verified = result.verified,
-                    // The backend's own string, so it is scrubbed and capped here exactly as the report
-                    // rejection above is — it is unbounded and not ours to vouch for.
-                    reason = result.reason?.redactedRemoteText(),
-                    prover = notary.id,
-                ),
-            )
+            settleIntent(intent, result)
         }
 
         // PROOFS FIRST, then the reports they corroborate.
@@ -3925,6 +3933,25 @@ class TradeTrackerLoop(
     ): ProofResult? {
         val attemptStartedAt = clock.now()
         val proof = resend?.proof ?: prove(binding, source, credential, now, onlineBudgets, demanded, attemptStartedAt) ?: return null
+        return deliver(proof, binding.dealId, source, now, slot, resend, attemptStartedAt, demanded, archive)
+    }
+
+    /**
+     * Sends [proof] and returns the backend's [ProofResult], or `null` when it never reached it (the bytes are kept under
+     * [slot] for a resend). The second half of [mintAndSubmit], and what a finished off-cycle proof is delivered with.
+     * [attemptStartedAt] is when the proof's making began, [resend] the kept bytes when this is a resend.
+     */
+    private suspend fun deliver(
+        proof: ProofSubmission,
+        dealId: DealId,
+        source: TradeStatusSource,
+        now: Instant,
+        slot: Any,
+        resend: UndeliveredProof?,
+        attemptStartedAt: Instant,
+        demanded: Boolean,
+        archive: ProofIntent?,
+    ): ProofResult? {
         // The whole ProofResult, not just its Boolean: the backend's `reason` is the only text that says WHY a
         // proof was refused, and projecting it away here is what made `"empty proof_payload"` — the backend
         // naming the exact defect — invisible to every consumer of the event stream.
@@ -3942,7 +3969,7 @@ class TradeTrackerLoop(
             } else if (failure !is CancellationException) {
                 emit(
                     LifecycleEvent.ProofFailed(
-                        binding.dealId.value,
+                        dealId.value,
                         source.wireName,
                         failure.redactedSummary(),
                         demanded,
@@ -3963,9 +3990,173 @@ class TradeTrackerLoop(
         // proofs must not park the client's ability to make them. A resend ran no prover and says nothing of it.
         if (resend == null) notaryThrottle.onResult(generated = true, now = now)
         // Bytes p2p already accepted are refused when they come again, with no code: the deal says which it was.
-        if (resend != null && !result.verified && resentProofLanded(binding.dealId, result.reason)) return result.copy(verified = true)
+        if (resend != null && !result.verified && resentProofLanded(dealId, result.reason)) return result.copy(verified = true)
         return result
     }
+
+    /** The verdict bookkeeping of a transition's proof once the backend has ruled on it, then the event that says so. */
+    private suspend fun settleIntent(intent: ProofIntent, result: ProofResult) {
+        if (result.verified) {
+            // Remember the verdict so a report the backend refuses anyway does not buy another MPC
+            // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
+            recordAcceptedProof(intent)
+        } else {
+            proofRejected += intent
+            // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
+            // longer the backend's position — drop it rather than let a respawn (which clears the
+            // in-memory latch above) reuse a verdict that has since been overturned.
+            clearAcceptedProofs(setOf(intent))
+        }
+        emit(
+            LifecycleEvent.ProofSubmitted(
+                intent.dealId.value,
+                intent.source.wireName,
+                verified = result.verified,
+                // The backend's own string, so it is scrubbed and capped here exactly as the report
+                // rejection above is — it is unbounded and not ours to vouch for.
+                reason = result.reason?.redactedRemoteText(),
+                prover = notary.id,
+            ),
+        )
+    }
+
+    /** [settleIntent] for a freshness demand, whose standing is [standing] when the backend rules on its proof. */
+    private suspend fun settleDemand(demand: FreshProofDemand, standing: FreshProofProgress?, result: ProofResult) {
+        if (result.verified) {
+            recordFreshProofProgress(demand.dealId, ProofFreshness.satisfied(standing, demand))
+        } else {
+            // Never `proofRejected` and never `clearAcceptedProofs` — neither is expressible for a demand,
+            // which is the point of it not being a ProofIntent. The ladder is the whole bound, and it is
+            // armed for EVERY refusal reason rather than a parsed one: see [ProofFreshness.refused].
+            val breaker = config.tunables.notary.breaker
+            val laddered =
+                ProofFreshness.refused(standing, demand, clock.now(), breaker.cooldownBaseMs, breaker.cooldownMaxMs, random)
+            recordFreshProofProgress(demand.dealId, laddered)
+        }
+        emit(
+            LifecycleEvent.ProofSubmitted(
+                demand.dealId.value,
+                FreshProofDemand.AXIS.wireName,
+                verified = result.verified,
+                reason = result.reason?.redactedRemoteText(),
+                prover = notary.id,
+                demanded = true,
+            ),
+        )
+    }
+
+    /**
+     * The proofs handed to the [proofScheduler] and not yet over (queued, proving or failing), by the slot they were asked
+     * for and the deal. A cycle that finds its slot here does not ask again (P4); the queue is not persisted, so after a
+     * restart it is empty and the next cycle asks for what the journal still owes.
+     */
+    private val pendingProofs = mutableMapOf<Any, DealId>()
+
+    /**
+     * Hands the proof for [slot] to the scheduler and returns: nothing here waits for it. Its bytes, when made, are
+     * delivered by [reportScope]'s own coroutine, which then runs [settle] with the backend's verdict. Bytes kept from an
+     * earlier undelivered attempt ([resend]) go again the same way, with no scheduler and no notary session.
+     * [deadline] is `TrackedDeal.deadline`, handed on as is.
+     */
+    private suspend fun requestProof(
+        slot: Any,
+        kind: ProofRequestKind,
+        deadline: Instant?,
+        binding: ProvenReadBinding,
+        source: TradeStatusSource,
+        credential: SteamCredential,
+        onlineBudgets: MutableMap<DealId, Int>,
+        resend: UndeliveredProof?,
+        demanded: Boolean,
+        archive: ProofIntent? = null,
+        settle: suspend (ProofResult) -> Unit,
+    ) {
+        val scheduler = checkNotNull(proofScheduler)
+        val dealId = binding.dealId
+        val deadlineMs = deadline?.toEpochMilliseconds()
+        val session = OffCycleProof(slot, dealId, deadlineMs, binding, source, credential, onlineBudgets, resend, demanded, archive, settle)
+        pendingProofs[slot] = dealId
+        if (resend != null) {
+            session.deliverKept(resend)
+            return
+        }
+        try {
+            scheduler.request(dealId, kind, deadlineMs, session)
+        } catch (e: Throwable) {
+            pendingProofs.remove(slot)
+            throw e
+        }
+    }
+
+    /** What the scheduler runs and tells: one proof of the loop, made when it is granted a slot, delivered by [reportScope]. */
+    private inner class OffCycleProof(
+        private val slot: Any,
+        private val dealId: DealId,
+        private val deadlineMs: Long?,
+        private val binding: ProvenReadBinding,
+        private val source: TradeStatusSource,
+        private val credential: SteamCredential,
+        private val onlineBudgets: MutableMap<DealId, Int>,
+        private val resend: UndeliveredProof?,
+        private val demanded: Boolean,
+        private val archive: ProofIntent?,
+        private val settle: suspend (ProofResult) -> Unit,
+    ) : ProofSession {
+        private var startedAt: Instant = clock.now()
+
+        override suspend fun prove(): ProofSubmission {
+            startedAt = clock.now()
+            // The session the cycle held may be gone after a long wait for a slot: the account's own, as of now.
+            val live = credentials.current() ?: credential
+            return prove(binding, source, live, startedAt, onlineBudgets, demanded, startedAt)
+                ?: throw ProofNotMadeException(dealId)
+        }
+
+        override fun onOutcome(outcome: ProofOutcome) {
+            when (outcome) {
+                is ProofOutcome.Proved -> launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
+                // Held, still failing: stays pending until the deal leaves tracking, so no request storm.
+                ProofOutcome.Failing -> launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
+                ProofOutcome.Failed -> pendingProofs.remove(slot)
+            }
+        }
+
+        /** Sends the bytes kept from an attempt that never reached the backend; no proof is made. */
+        fun deliverKept(kept: UndeliveredProof) = launchDelivery { deliverAndSettle(kept.proof, kept, kept.provedFrom) }
+
+        private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
+            val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
+            settle(result)
+        }
+
+        /** [launchReport] that ends the request, whatever came of the delivery. */
+        private fun launchDelivery(block: suspend () -> Unit) = launchReport {
+            try {
+                block()
+            } finally {
+                pendingProofs.remove(slot)
+            }
+        }
+
+        /**
+         * A coroutine of the tracker's scope: its failure is said and stays here, the cycle runs on. It starts where the
+         * scheduler told the outcome and runs to its first suspension, so a proof made is on its way at once.
+         */
+        private fun launchReport(block: suspend () -> Unit) {
+            checkNotNull(reportScope).launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    emit(LifecycleEvent.ProofFailed(dealId.value, source.wireName, e.redactedSummary(), demanded))
+                }
+            }
+        }
+    }
+
+    /** The attempt to make [dealId]'s proof ended with none; it has already had its say (`ProofFailed`, the breaker fold). */
+    private class ProofNotMadeException(dealId: DealId) : RuntimeException("no proof was made for ${dealId.value}")
 
     /** Whether a prove that ended with [failure] (`null`: a proof) had a notary session; see [onNotarySession]. */
     private fun spentNotarySession(failure: Throwable?): Boolean = when (failure) {

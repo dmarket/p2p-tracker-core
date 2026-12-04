@@ -437,6 +437,7 @@ class LifecycleEventJsonTest {
             LifecycleEvent.WakeReceived("wake_all", null, null, acknowledged = false),
             LifecycleEvent.WakeFinished("w-1", "failed", "os_killed", acknowledged = true),
             LifecycleEvent.ProofDeferred("d-1", "offer"),
+            LifecycleEvent.ProofFailing("d-1", 1_700_000_000_000L),
             LifecycleEvent.RateLimited("steam", null),
             LifecycleEvent.SteamProxyUnreachable(listOf("deal1"), "the Steam proxy refused the tunnel (407)"),
             LifecycleEvent.SteamProxyMissing(listOf("deal1"), "a token push named no Steam proxy"),

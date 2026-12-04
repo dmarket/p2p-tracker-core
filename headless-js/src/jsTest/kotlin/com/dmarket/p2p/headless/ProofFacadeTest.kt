@@ -133,6 +133,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("require-egress"), proverOptions("mode" to "proxy", "transport" to "egress"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
         assertNull(outcomes().single().failure)
         assertNothingSecret()
     }
@@ -143,6 +145,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("require-proxy"), proverOptions("mode" to "proxy"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
         assertNull(outcomes().single().failure)
         assertNothingSecret()
     }
@@ -153,6 +157,10 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("prove"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
+        // The outcome is the pool's word; the tracker's own coroutine delivers the proof after it.
+        waitFor { backend.requested.contains("POST /exchange/v1/p2p/ext/notary") }
 
         val outcome = outcomes().single()
         assertEquals("deal-1", outcome.dealId)
@@ -170,6 +178,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("hang-before-connect"), proverOptions("connectDeadlineMs" to 1_500))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
 
         val failure = outcomes().single().failure
         assertEquals(listOf("prover_killed", "connect_deadline", null), listOf(failure.type, failure.cause, failure.detail))
@@ -188,6 +198,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("fail-with-token"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
 
         val failure = outcomes().single().failure
         assertEquals("other", failure.type)
@@ -207,6 +219,8 @@ class ProofFacadeTest {
         nodeProcess.env.SDK_MANAGEMENT_SECRET = "management-secret-value"
         try {
             cycle(handle).await()
+            // The proof is made off the cycle, and the child is forked when it runs: the host's env stays as it is until then.
+            waitFor { outcomes().isNotEmpty() }
         } finally {
             js("delete process.env.DMARKET_SDK_CONFIG")
             js("delete process.env.SDK_MANAGEMENT_SECRET")
@@ -233,6 +247,7 @@ class ProofFacadeTest {
 
         assertEquals("ROTATED", pushTradingApiKey(handle, OTHER_PUBLIC_KEY, OTHER_SECRET_SEED).await().change)
         running.await()
+        waitFor { outcomes().isNotEmpty() }
         assertNull(outcomes().single().failure, "the rotated key lifted the wait: ${outcomes().map { js("JSON.stringify")(it) }}")
         assertEquals(2, hostLines().count { it.msg == "proof started" })
     }
