@@ -282,6 +282,35 @@ fun pushSteamToken(handle: Any, accessToken: String, options: dynamic = undefine
 }
 
 /**
+ * Replaces the Steam proxy of a tracker that holds a token, keeping the held token. [proxy] is a URL (replaces) or
+ * `null` (drop); the rules and rejection codes are those of [pushSteamToken]'s `options.proxy`. With no token held it
+ * resolves `invalid` and changes nothing.
+ */
+@Suppress("NON_EXPORTABLE_TYPE")
+@JsExport
+fun pushSteamProxy(handle: Any, proxy: dynamic): Promise<dynamic> {
+    val update = try {
+        when {
+            proxy === null -> SteamProxyUpdate.Clear
+            jsTypeOf(proxy) == "string" -> try {
+                SteamProxyUpdate.Use(SteamProxy.parse(proxy.unsafeCast<String>()))
+            } catch (e: IllegalArgumentException) {
+                throw e.proxyInvalid()
+            }
+            else -> throw IllegalArgumentException("proxy must be a string or null").proxyInvalid()
+        }
+    } catch (e: IllegalArgumentException) {
+        return refused(e)
+    }
+    return call(handle) {
+        val push = tracker.pushSteamProxy(update)
+        if (push is SteamPushResult.ProxyRefused) throw push.refusal.rejection()
+        proofHost?.heardSteamPush(push)
+        push.toJs()
+    }
+}
+
+/**
  * What [pushSteamToken]'s options do with the held proxy: keep it (no `proxy`, or `undefined`), drop it (`null`), or
  * replace it (a URL, parsed). Refusals name the rule, never the value; those of the proxy's value are coded
  * [STEAM_PROXY_INVALID_CODE], the options' own shape is the caller's to get right and is not.

@@ -331,6 +331,14 @@ export declare function pushSteamToken(
     options?: SteamTokenPushOptions,
 ): Promise<SteamTokenPushResult>;
 
+/**
+ * Replaces the Steam proxy of a tracker that holds a token, keeping the held token: the same rules as
+ * `pushSteamToken`'s `options.proxy` (a URL replaces; `null` drops). Rejects coded `steamProxyInvalidCode()`,
+ * `steamProxyLockedCode()` or `steamProxyRequiredCode()`; resolves `invalid` where the host cannot route Steam through
+ * a proxy, and `{type: "invalid", reason: "no Steam token held"}` (changing nothing) with no token held.
+ */
+export declare function pushSteamProxy(handle: TrackerHandle, proxy: string | null): Promise<SteamTokenPushResult>;
+
 /** What the tracker holds right now. */
 export declare function trackerState(handle: TrackerHandle): TrackerState;
 

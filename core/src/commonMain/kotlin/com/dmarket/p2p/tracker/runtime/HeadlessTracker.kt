@@ -513,9 +513,18 @@ class HeadlessTracker(
      * once as [LifecycleEvent.SteamProxyMissing], and the push that holds one ends it
      * ([LifecycleEvent.SteamProxyRecovered]).
      */
-    suspend fun pushSteamToken(accessToken: String, proxy: SteamProxyUpdate = SteamProxyUpdate.Keep): SteamPushResult {
+    suspend fun pushSteamToken(accessToken: String, proxy: SteamProxyUpdate = SteamProxyUpdate.Keep): SteamPushResult =
+        steamPushed(proxy) { steam.push(accessToken, proxy) }
+
+    /**
+     * Replaces the proxy of the held Steam token, keeping the token; the proxy rules of [pushSteamToken]. With no token
+     * held it answers [SteamPushResult.Invalid] and changes nothing.
+     */
+    suspend fun pushSteamProxy(proxy: SteamProxyUpdate): SteamPushResult = steamPushed(proxy) { steam.pushProxy(proxy) }
+
+    private suspend fun steamPushed(proxy: SteamProxyUpdate, push: suspend () -> SteamPushResult): SteamPushResult {
         if (proxy is SteamProxyUpdate.Use && platform.steamHttpEngine == null) return SteamPushResult.Invalid(PROXY_UNSUPPORTED)
-        val push = steam.push(accessToken, proxy)
+        val push = push()
         // What went out on the old route stops now: a direct call in flight must not follow a redirect past a first proxy.
         if (push is SteamPushResult.Held && push.proxyChanged) steamRoute.proxyMoved()
         reportProxyMissing()

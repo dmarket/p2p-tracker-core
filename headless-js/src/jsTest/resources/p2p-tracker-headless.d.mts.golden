@@ -11,6 +11,7 @@ export declare function headlessVersion(): string;
 export declare function maxClockSkewMs(): number;
 export declare function minWriteTokenLifetimeMs(): number;
 export declare function proverPoolState(pool: any): any;
+export declare function pushSteamProxy(handle: any, proxy: any): Promise<any>;
 export declare function pushSteamToken(handle: any, accessToken: string, options?: any): Promise<any>;
 export declare function pushTradingApiKey(handle: any, publicKey: string, secretKey: string): Promise<any>;
 export declare function rateGuardState(guard: any): any;

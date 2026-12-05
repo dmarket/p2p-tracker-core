@@ -20,6 +20,7 @@ const FACADE = [
   'maxClockSkewMs',
   'minWriteTokenLifetimeMs',
   'proverPoolState',
+  'pushSteamProxy',
   'pushSteamToken',
   'pushTradingApiKey',
   'rateGuardState',
