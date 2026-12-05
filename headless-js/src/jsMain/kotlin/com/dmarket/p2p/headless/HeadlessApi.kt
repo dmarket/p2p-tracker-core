@@ -48,6 +48,7 @@ import com.dmarket.p2p.tracker.runtime.TradeTrackerCore
 import io.ktor.client.engine.HttpClientEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -448,7 +449,7 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
     }
     // Off the tracker's cycle, in the entry's own scope: a proof's wait for a slot is not the driver's to run.
     val poolScheduler = pool?.let {
-        PoolProofScheduler(scope, nowMs = { clock.now().toEpochMilliseconds() }, queued = { queuedIn(it) })
+        PoolProofScheduler(scope, queued = { queuedIn(it) }, drop = { dealId -> it.host.dropDeal(options.accountLabel, dealId) })
     }
     val label = options.accountLabel
     // Request signing and the HTTP engine stay the platform's own: a host supplies neither.
@@ -494,27 +495,51 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
  * of [scope] by the session, which queues it in the pool (earliest deadline first) and waits there for a slot, off the
  * tracker's cycle.
  *
- * @param nowMs the clock, in epoch milliseconds.
  * @param queued how many requests wait for a slot in the pool now.
+ * @param drop drops the deal's requests still waiting in the pool ([ProverPoolHost.dropDeal]).
  */
-internal class PoolProofScheduler(private val scope: CoroutineScope, private val nowMs: () -> Long, private val queued: () -> Int) :
-    ProofScheduler {
+internal class PoolProofScheduler(
+    private val scope: CoroutineScope,
+    private val queued: () -> Int,
+    private val drop: (dealId: String) -> Unit = {},
+) : ProofScheduler {
+    private val jobs = mutableMapOf<DealId, MutableList<Job>>()
+
     /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
     override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
         val position = queued() + 1
-        scope.launch(ProofRequestContext(kind, deadlineMs)) {
+        val context = ProofRequestContext(
+            kind,
+            deadlineMs,
+            onStarted = session::onStarted,
+            onFailing = { session.onOutcome(ProofOutcome.Failing) },
+        )
+        val job = scope.launch(context) {
             val outcome = try {
                 ProofOutcome.Proved(session.prove())
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // The pool retries what retrying can mend, so a failure that comes back after the deal's deadline went by
-                // is one that kept failing until then: held, said once, and not asked again while the deal is tracked.
-                if (deadlineMs != null && nowMs() >= deadlineMs) ProofOutcome.Failing else ProofOutcome.Failed
+                // A retryable failure never comes back (the pool holds the request and says `Failing` through the
+                // context): this one ended the request, so the deal's next cycle asks again.
+                ProofOutcome.Failed
             }
             session.onOutcome(outcome)
         }
+        jobs.getOrPut(dealId) { mutableListOf() } += job
+        job.invokeOnCompletion {
+            jobs[dealId]?.let { list ->
+                list.remove(job)
+                if (list.isEmpty()) jobs.remove(dealId)
+            }
+        }
         return position
+    }
+
+    /** The deal left tracking: its running proofs are stopped (their sessions never hear of them) and its queued requests dropped. */
+    override fun cancel(dealId: DealId) {
+        jobs[dealId]?.toList()?.forEach { it.cancel() }
+        drop(dealId.value)
     }
 }
 

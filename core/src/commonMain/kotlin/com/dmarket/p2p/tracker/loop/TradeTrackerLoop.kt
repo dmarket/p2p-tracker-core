@@ -3489,7 +3489,10 @@ class TradeTrackerLoop(
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
         // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
+        val left = pendingProofs.values.filterTo(LinkedHashSet()) { it !in trackedIds }
         pendingProofs.values.removeAll { it !in trackedIds }
+        // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
+        left.forEach { dealId -> proofScheduler?.cancel(dealId) }
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -4007,7 +4010,7 @@ class TradeTrackerLoop(
         archive: ProofIntent? = null,
     ): ProofResult? {
         val attemptStartedAt = clock.now()
-        val proof = resend?.proof ?: prove(binding, source, credential, now, onlineBudgets, demanded, attemptStartedAt) ?: return null
+        val proof = resend?.proof ?: prove(binding, source, credential, now, onlineBudgets, demanded) { attemptStartedAt } ?: return null
         return deliver(proof, binding.dealId, source, now, slot, resend, attemptStartedAt, demanded, archive)
     }
 
@@ -4179,17 +4182,29 @@ class TradeTrackerLoop(
     ) : ProofSession {
         private var startedAt: Instant = clock.now()
 
+        /** The slot was granted: the breaker measures the prover's own run from here, not the wait for it (P13). */
+        override fun onStarted() {
+            startedAt = clock.now()
+        }
+
         override suspend fun prove(): ProofSubmission {
             startedAt = clock.now()
             // The session the cycle held may be gone after a long wait for a slot: the account's own, as of now.
             val live = credentials.current() ?: credential
-            return prove(binding, source, live, startedAt, onlineBudgets, demanded, startedAt)
+            return prove(binding, source, live, startedAt, onlineBudgets, demanded) { startedAt }
                 ?: throw ProofNotMadeException(dealId)
         }
 
         override fun onOutcome(outcome: ProofOutcome) {
             when (outcome) {
-                is ProofOutcome.Proved -> launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
+                // Its deal left tracking while it ran: bytes for nobody are dropped.
+                is ProofOutcome.Proved -> if (slot !in
+                    pendingProofs
+                ) {
+                    Unit
+                } else {
+                    launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
+                }
                 // Held, still failing: stays pending until the deal leaves tracking, so no request storm.
                 ProofOutcome.Failing -> launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
                 ProofOutcome.Failed -> pendingProofs.remove(slot)
@@ -4260,7 +4275,7 @@ class TradeTrackerLoop(
         now: Instant,
         onlineBudgets: MutableMap<DealId, Int>,
         demanded: Boolean,
-        attemptStartedAt: Instant,
+        attemptStartedAt: () -> Instant,
     ): ProofSubmission? {
         val outcome = runCatching { notary.proveTransition(binding, source, credential) }
         if (spentNotarySession(outcome.exceptionOrNull())) onNotarySession?.invoke(binding.dealId)
@@ -4284,7 +4299,7 @@ class TradeTrackerLoop(
             // A Steam proxy that could not be reached is excluded too: the proof never got past the proxy, so it
             // says nothing about the prover, and a park it armed would outlast the proxy's recovery. So is a proof the
             // host cut because the account's first proxy was pushed mid-proof (headless): it must run again at once.
-            val spentEnough = clock.now() - attemptStartedAt >= config.tunables.notary.breaker.countedFailureMinMs.milliseconds
+            val spentEnough = clock.now() - attemptStartedAt() >= config.tunables.notary.breaker.countedFailureMinMs.milliseconds
             val hosted = (failure as? HostedProofException)?.failure
             val proxyDown = hosted is ProofFailure.ProxyUnreachable
             val proxyCut = hosted is ProofFailure.ProverKilled && hosted.cause == KillCause.PROXY_PINNED

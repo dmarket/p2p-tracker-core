@@ -46,6 +46,11 @@ class ProofOffCycleTest {
         class Request(val dealId: DealId, val kind: ProofRequestKind, val deadlineMs: Long?, val session: ProofSession)
 
         val requests = mutableListOf<Request>()
+        val cancelled = mutableListOf<DealId>()
+
+        override fun cancel(dealId: DealId) {
+            cancelled += dealId
+        }
 
         override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
             requests += Request(dealId, kind, deadlineMs, session)
@@ -191,6 +196,25 @@ class ProofOffCycleTest {
         val failing = events.events.filterIsInstance<LifecycleEvent.ProofFailing>().single()
         assertEquals("d1", failing.dealId)
         assertEquals(deadline.toEpochMilliseconds(), failing.deadlineMs)
+    }
+
+    @Test
+    fun a_deal_that_leaves_tracking_is_cancelled_in_the_scheduler_and_a_late_proof_is_not_reported() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val loop = loop(mp, held, backgroundScope, clock)
+        loop.runOnce()
+        val request = held.requests.single()
+
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = emptyList(), ttlSeconds = 60)
+        loop.cycle(clock)
+        assertEquals(listOf(DealId("d1")), held.cancelled, "the scheduler is told in the same pass")
+
+        val proof: ProofSubmission = request.session.prove()
+        request.session.onOutcome(ProofOutcome.Proved(proof))
+        advanceUntilIdle()
+        assertTrue(mp.proofsSubmitted.isEmpty(), "bytes for an untracked deal are dropped")
     }
 
     @Test

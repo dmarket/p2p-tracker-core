@@ -69,8 +69,8 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
         return snapshot(entry)
     }
 
-    /** The queued request a free slot goes to next, without removing it. */
-    fun nextToGrant(): ProofRequest? = queuedInGrantOrder().firstOrNull()?.let(::snapshot)
+    /** The request a free slot goes to next, without removing it: a failing one is retried like a queued one. */
+    fun nextToGrant(): ProofRequest? = grantable().firstOrNull()?.let(::snapshot)
 
     private fun snapshot(entry: Entry) = requests().first {
         it.accountLabel == entry.accountLabel &&
@@ -127,8 +127,12 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
 
     private fun find(accountLabel: String, dealId: String, kind: ProofKind) = entries.firstOrNull { it.matches(accountLabel, dealId, kind) }
 
-    private fun queuedInGrantOrder() = entries.filter { it.state == ProofState.Queued }
-        .sortedWith(compareBy<Entry> { it.deadlineMs == null }.thenBy { it.deadlineMs ?: 0L }.thenBy { it.arrival })
+    private fun queuedInGrantOrder() = inGrantOrder(entries.filter { it.state == ProofState.Queued })
+
+    private fun grantable() = inGrantOrder(entries.filter { it.state != ProofState.Proving })
+
+    private fun inGrantOrder(list: List<Entry>) =
+        list.sortedWith(compareBy<Entry> { it.deadlineMs == null }.thenBy { it.deadlineMs ?: 0L }.thenBy { it.arrival })
 
     private fun atRisk(entry: Entry, predictedFinishMs: Long?): Boolean {
         val deadline = entry.deadlineMs ?: return false

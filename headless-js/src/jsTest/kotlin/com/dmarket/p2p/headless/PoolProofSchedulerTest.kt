@@ -30,7 +30,7 @@ class PoolProofSchedulerTest {
     fun a_request_returns_before_its_proof_is_made_and_the_proof_is_told_when_it_is() = runTest {
         val slot = CompletableDeferred<ProofSubmission>()
         val session = Session { slot.await() }
-        val scheduler = PoolProofScheduler(backgroundScope, nowMs = { 0L }, queued = { 3 })
+        val scheduler = PoolProofScheduler(backgroundScope, queued = { 3 })
 
         val position = scheduler.request(DealId("d1"), ProofRequestKind.Status, deadlineMs = null, session = session)
         advanceUntilIdle()
@@ -43,16 +43,16 @@ class PoolProofSchedulerTest {
     }
 
     @Test
-    fun a_proof_that_failed_is_over_before_its_deadline_and_failing_after_it() = runTest {
+    fun a_proof_that_failed_ends_the_request_whatever_its_deadline() = runTest {
         val before = Session { error("notary refused") }
-        PoolProofScheduler(backgroundScope, nowMs = { 99L }, queued = { 0 })
+        PoolProofScheduler(backgroundScope, queued = { 0 })
             .request(DealId("d1"), ProofRequestKind.Status, deadlineMs = 100L, session = before)
         val after = Session { error("notary refused") }
-        PoolProofScheduler(backgroundScope, nowMs = { 100L }, queued = { 0 })
+        PoolProofScheduler(backgroundScope, queued = { 0 })
             .request(DealId("d1"), ProofRequestKind.HoldExpiry, deadlineMs = 100L, session = after)
         testScheduler.runCurrent()
 
         assertEquals(listOf<ProofOutcome>(ProofOutcome.Failed), before.outcomes)
-        assertEquals(listOf<ProofOutcome>(ProofOutcome.Failing), after.outcomes)
+        assertEquals(listOf<ProofOutcome>(ProofOutcome.Failed), after.outcomes)
     }
 }

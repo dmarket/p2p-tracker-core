@@ -101,7 +101,11 @@ class ProverPoolHost(
         val deadlineMs: Long?,
         val proof: HostedProofRequest,
         val upgrade: NotaryUpgradeSigner,
+        val onStarted: () -> Unit,
+        val onFailing: (ProofFailure) -> Unit,
     ) {
+        /** Retries kept failing past the deadline: said once, the request stays held. */
+        var failing = false
         val dealId: String get() = proof.request.dealId
         val key: Triple<String, String, ProofKind> get() = Triple(label, dealId, kind)
         val result = CompletableDeferred<HostedProofOutcome>()
@@ -157,7 +161,9 @@ class ProverPoolHost(
      * Proves [proof] for [accountLabel]: waits for a slot in the order of [deadlineMs] (`null`: last), then runs it.
      * One request stands per ([accountLabel], deal, [kind]): a repeated one is answered with the existing request's outcome.
      * A cancelled request ends as [ProofFailure.NotStarted] with [PROOF_CANCELLED_DETAIL]. Cancelling the caller
-     * stops the proof and frees the slot.
+     * stops the proof and frees the slot. [onStarted] is called each time the request is granted a slot; [onFailing],
+     * once, when a retryable failure comes back at or after [deadlineMs]: the request turns [ProofState.Failing], stays
+     * queued and keeps being retried.
      */
     suspend fun prove(
         accountLabel: String,
@@ -165,12 +171,14 @@ class ProverPoolHost(
         proof: HostedProofRequest,
         upgrade: NotaryUpgradeSigner,
         kind: ProofKind = ProofKind.Status,
+        onStarted: () -> Unit = {},
+        onFailing: (ProofFailure) -> Unit = {},
     ): HostedProofOutcome {
         check(!closed) { UNKNOWN_PROVER_POOL }
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
         val key = Triple(accountLabel, proof.request.dealId, kind)
         val waiter = waiters.getOrPut(key) {
-            Waiter(accountLabel, kind, deadlineMs, proof, upgrade).also {
+            Waiter(accountLabel, kind, deadlineMs, proof, upgrade, onStarted, onFailing).also {
                 enqueue(it)
                 val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId && r.kind == kind }
                 onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position))
@@ -323,6 +331,7 @@ class ProverPoolHost(
         child.running = waiter
         waiter.child = child
         onEvent(PoolEvent.Started(waiter.label, waiter.dealId, waitedMs))
+        waiter.onStarted()
         scope.launch { run(waiter, child, nextProofId++) }
     }
 
@@ -370,9 +379,20 @@ class ProverPoolHost(
                 listOf("dealId" to waiter.dealId, "pid" to pid, "reason" to ProverOutput.redact(failure.summary)),
             )
             backOff(waiter.label, failure)
-            if (retryable(failure)) enqueue(waiter) else finish(waiter, outcome)
+            if (retryable(failure)) retry(waiter, failure) else finish(waiter, outcome)
         }
         pump()
+    }
+
+    /** Back in the queue; a failure at or after the deadline turns the request failing, once, and it is retried all the same. */
+    private fun retry(waiter: Waiter, failure: ProofFailure) {
+        enqueue(waiter)
+        val deadline = waiter.deadlineMs
+        if (!waiter.failing && deadline != null && clock.now().toEpochMilliseconds() >= deadline) {
+            waiter.failing = true
+            waiter.onFailing(failure)
+        }
+        if (waiter.failing) queue.markFailing(waiter.label, waiter.dealId, waiter.kind)
     }
 
     /** One window for the whole pool: the failures of requests that ran together are one. A proxy's is its account's. */
@@ -467,7 +487,19 @@ class PooledProofHost(
         // The scheduler that asked for the proof names its kind and its deal's deadline; without one: a status proof, no deadline.
         val request = coroutineContext[ProofRequestContext]
         val kind = if (request?.kind == ProofRequestKind.HoldExpiry) ProofKind.HoldExpiry else ProofKind.Status
-        val outcome = pool.prove(accountLabel, request?.deadlineMs, proof, upgrade, kind)
+        val outcome = pool.prove(
+            accountLabel,
+            request?.deadlineMs,
+            proof,
+            upgrade,
+            kind,
+            onStarted = { request?.onStarted?.invoke() },
+            // Still held: the tracker says so and the host hears the failure, while the request goes on.
+            onFailing = { failure ->
+                request?.onFailing?.invoke()
+                onOutcome(dealId, failure)
+            },
+        )
         onOutcome(dealId, (outcome as? HostedProofOutcome.Failed)?.failure)
         return outcome
     }

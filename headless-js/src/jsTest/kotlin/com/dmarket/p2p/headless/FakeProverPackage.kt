@@ -13,7 +13,8 @@ import kotlin.js.Promise
  *
  * The child also prints what it was sent, as a careless prover's trace would, so the redaction is tested on the
  * real output path. Modes: `prove`; `hang-before-connect` (never asks for headers); `hang-after-connect` (asks,
- * never answers); `refuse-401-once` (the first process answers a refused upgrade, later ones prove);
+ * never answers); `refuse-503` (the notary is down: every upgrade is refused with 503); `fail-other-late` (answers
+ * a failure retrying cannot mend, 1.5 s after it asked); `refuse-401-once` (the first process answers a refused upgrade, later ones prove);
  * `fail-with-token` (answers a failure whose text quotes the token).
  */
 suspend fun fakeProverPackage(mode: String, report: String = "", assets: Boolean = true): String {
@@ -86,6 +87,14 @@ process.on('message', (raw) => {
     console.error('X-Request-Sign: ' + msg.headers['X-Request-Sign'] + ' X-Api-Key=' + msg.headers['X-Api-Key']);
     console.log('bare ' + token);
     if (mode === 'hang-after-connect') return;
+    if (mode === 'refuse-503') {
+      process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 503 } }));
+      return;
+    }
+    if (mode === 'fail-other-late') {
+      setTimeout(() => process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'other', detail: 'boom' } })), 1500);
+      return;
+    }
     process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=' }));
   }
 });

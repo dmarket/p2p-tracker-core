@@ -220,6 +220,96 @@ class ProverPoolContractTest {
         assertEquals(journal, filesUnder(secondDir), "stop leaves the journal on disk as it was")
     }
 
+    private val noDeals = """{"activeTracking":[],"directives":[],"ttlSeconds":100,"linkedSteamId":"$STEAM_ID"}"""
+
+    private fun dealWithDeadline(deadline: String) {
+        dealToProve()
+        backend.heartbeatBody = backend.heartbeatBody.replace(""""role":"seller"""", """"role":"seller","deadlineTime":"$deadline"""")
+    }
+
+    private fun requestsOf(pool: Any): List<dynamic> = (proverPoolState(pool).requests as Array<dynamic>).toList()
+
+    @Test
+    fun a_deal_that_leaves_tracking_while_its_proof_runs_kills_the_prover_frees_the_slot_and_reports_it_cancelled() = runTest {
+        dealToProve()
+        val pool = pool(fakeProverPackage("hang-after-connect"), "size" to 1, "sessionDeadlineMs" to 60_000)
+        val handle = tracker(pool, label = "first")
+        ready(handle)
+        cycle(handle).catch { }
+        waitFor { proverPoolState(pool).running == 1 }
+
+        backend.heartbeatBody = noDeals
+        host.advance(2.minutes)
+        cycle(handle).await()
+
+        waitFor { events("ProofCancelled").isNotEmpty() }
+        assertEquals(listOf("first"), events("ProofCancelled").map { it.accountLabel as String })
+        waitFor { proverPoolState(pool).running == 0 }
+        assertEquals(emptyList(), requestsOf(pool).map { it.dealId as String }, "no request is left in the pool")
+        assertTrue(outcomes().none { it.failure == null }, "no proof is reported for an untracked deal: $seen")
+    }
+
+    @Test
+    fun a_deal_that_leaves_tracking_while_its_request_is_queued_drops_it_and_never_spends_a_slot() = runTest {
+        dealToProve()
+        val pool = pool(fakeProverPackage("hang-after-connect"), "size" to 1, "sessionDeadlineMs" to 60_000)
+        val first = tracker(pool, label = "first")
+        val second = tracker(pool, label = "second")
+        ready(first)
+        ready(second)
+        cycle(first).catch { }
+        waitFor { proverPoolState(pool).running == 1 }
+        cycle(second).catch { }
+        waitFor { events("ProofQueued").any { it.accountLabel == "second" } }
+
+        backend.heartbeatBody = noDeals
+        host.advance(2.minutes)
+        cycle(second).await()
+
+        waitFor { events("ProofCancelled").any { it.accountLabel == "second" } }
+        assertEquals(listOf("first"), requestsOf(pool).map { it.accountLabel as String }, "only the running request is left")
+        assertTrue(events("ProofStarted").none { it.accountLabel == "second" }, "its slot was never spent")
+    }
+
+    @Test
+    fun a_notary_that_stays_down_past_the_deadline_turns_the_request_failing_and_keeps_it_queued() = runTest {
+        dealWithDeadline("2026-06-16T12:05:00Z")
+        val pool = pool(fakeProverPackage("refuse-503"), "size" to 1, "nowMs" to { host.now.toEpochMilliseconds().toDouble() })
+        val handle = tracker(pool, label = "first")
+        ready(handle)
+        cycle(handle).catch { }
+        waitFor { proverPoolState(pool).notaryBackoffUntilMs != null }
+        assertEquals(listOf("queued"), requestsOf(pool).map { it.state as String }, "before the deadline it is only retried")
+        assertTrue(events("ProofFailing").isEmpty())
+
+        host.advance(10.minutes)
+        waitFor { events("ProofFailing").isNotEmpty() }
+
+        assertEquals("deal-1", events("ProofFailing").first().dealId)
+        assertEquals(listOf("failing"), requestsOf(pool).map { it.state as String }, "failing, and still in the pool")
+        waitFor { outcomes().isNotEmpty() }
+        assertEquals("upgrade_refused", outcomes().first().failure.type, "onProofOutcome heard the failure")
+    }
+
+    @Test
+    fun a_failure_retrying_cannot_mend_after_the_deadline_ends_the_request_and_the_next_cycle_asks_again() = runTest {
+        dealWithDeadline("2026-06-16T12:05:00Z")
+        val pool = pool(fakeProverPackage("fail-other-late"), "size" to 1, "nowMs" to { host.now.toEpochMilliseconds().toDouble() })
+        val handle = tracker(pool, label = "first")
+        ready(handle)
+        cycle(handle).catch { }
+        waitFor { proverPoolState(pool).running == 1 }
+        host.advance(10.minutes)
+        waitFor { outcomes().isNotEmpty() }
+
+        host.advance(2.minutes)
+        cycle(handle).await()
+
+        waitFor { events("ProofQueued").size == 2 }
+        assertEquals(listOf("deal-1", "deal-1"), events("ProofQueued").map { it.dealId as String })
+        assertTrue(events("ProofFailing").isEmpty(), "a failure that cannot be mended is not held as failing")
+    }
+
     /** Every file under [dir], by its path relative to it, with its content. */
     private fun filesUnder(dir: String, prefix: String = ""): Map<String, String> {
         val found = mutableMapOf<String, String>()
