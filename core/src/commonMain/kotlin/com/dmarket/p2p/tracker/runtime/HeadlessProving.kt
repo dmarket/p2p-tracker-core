@@ -10,8 +10,10 @@ import com.dmarket.p2p.tracker.notary.ProofHost
  * left. See [HostedNotaryProver].
  *
  * @property maxConcurrency proofs in flight at once: 1 by default, 2 at most. One proof peaks at up to ~700 MB.
+ * @property gated whether [maxConcurrency] is enforced here. `false` when the [host] bounds and orders proofs itself (a
+ *   process-wide pool): a gate in front of it would hold a tracker's second request outside the pool's queue.
  */
-class HeadlessProving(val host: ProofHost, val maxConcurrency: Int = 1) {
+class HeadlessProving(val host: ProofHost, val maxConcurrency: Int = 1, val gated: Boolean = true) {
     init {
         require(maxConcurrency in 1..HostedNotaryProver.MAX_CONCURRENCY) {
             "maxConcurrency must be 1..${HostedNotaryProver.MAX_CONCURRENCY}, was $maxConcurrency"

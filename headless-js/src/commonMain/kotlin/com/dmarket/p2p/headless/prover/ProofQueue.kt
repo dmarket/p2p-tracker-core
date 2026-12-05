@@ -101,6 +101,11 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
         return dropped
     }
 
+    /** Drops the one request of [kind] for the deal. */
+    fun remove(accountLabel: String, dealId: String, kind: ProofKind) {
+        entries.removeAll { it.matches(accountLabel, dealId, kind) }
+    }
+
     /** Drops the deal's requests, whatever their kind or state (the deal left active tracking). */
     fun remove(accountLabel: String, dealId: String) {
         entries.removeAll { it.accountLabel == accountLabel && it.dealId == dealId }

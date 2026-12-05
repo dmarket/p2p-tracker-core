@@ -1,5 +1,7 @@
 package com.dmarket.p2p.headless.prover
 
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
+import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.net.STEAM_PROXY_MISSING_DETAIL
 import com.dmarket.p2p.tracker.notary.HostedProofOutcome
 import com.dmarket.p2p.tracker.notary.HostedProofRequest
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -92,8 +95,15 @@ class ProverPoolHost(
         require(size in 1..MAX_SIZE) { "the prover pool size must be 1..$MAX_SIZE, was $size" }
     }
 
-    private class Waiter(val label: String, val deadlineMs: Long?, val proof: HostedProofRequest, val upgrade: NotaryUpgradeSigner) {
+    private class Waiter(
+        val label: String,
+        val kind: ProofKind,
+        val deadlineMs: Long?,
+        val proof: HostedProofRequest,
+        val upgrade: NotaryUpgradeSigner,
+    ) {
         val dealId: String get() = proof.request.dealId
+        val key: Triple<String, String, ProofKind> get() = Triple(label, dealId, kind)
         val result = CompletableDeferred<HostedProofOutcome>()
         var child: PoolChild? = null
     }
@@ -110,7 +120,7 @@ class ProverPoolHost(
     private val childSettings = if (confineChildren) settings.copy(assetsDir = realPath(settings.assetsDir)) else settings
 
     private val queue = ProofQueue(size) { clock.now().toEpochMilliseconds() }
-    private val waiters = mutableMapOf<Pair<String, String>, Waiter>()
+    private val waiters = mutableMapOf<Triple<String, String, ProofKind>, Waiter>()
     private val children = mutableListOf<PoolChild>()
     private val backoff = ProverBackoff()
 
@@ -145,6 +155,7 @@ class ProverPoolHost(
 
     /**
      * Proves [proof] for [accountLabel]: waits for a slot in the order of [deadlineMs] (`null`: last), then runs it.
+     * One request stands per ([accountLabel], deal, [kind]): a repeated one is answered with the existing request's outcome.
      * A cancelled request ends as [ProofFailure.NotStarted] with [PROOF_CANCELLED_DETAIL]. Cancelling the caller
      * stops the proof and frees the slot.
      */
@@ -153,15 +164,16 @@ class ProverPoolHost(
         deadlineMs: Long?,
         proof: HostedProofRequest,
         upgrade: NotaryUpgradeSigner,
+        kind: ProofKind = ProofKind.Status,
     ): HostedProofOutcome {
         check(!closed) { UNKNOWN_PROVER_POOL }
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
-        val key = accountLabel to proof.request.dealId
+        val key = Triple(accountLabel, proof.request.dealId, kind)
         val waiter = waiters.getOrPut(key) {
-            Waiter(accountLabel, deadlineMs, proof, upgrade).also {
+            Waiter(accountLabel, kind, deadlineMs, proof, upgrade).also {
                 enqueue(it)
-                val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId }
-                onEvent(PoolEvent.Queued(accountLabel, it.dealId, ProofKind.Status, deadlineMs, queued?.position))
+                val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId && r.kind == kind }
+                onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position))
             }
         }
         pump()
@@ -212,7 +224,7 @@ class ProverPoolHost(
      * already running is left to end.
      */
     fun dropDeal(accountLabel: String, dealId: String) {
-        waiters[accountLabel to dealId]?.takeIf { it.child == null }?.let(::drop)
+        waiters.values.filter { it.label == accountLabel && it.dealId == dealId && it.child == null }.forEach(::drop)
         queue.remove(accountLabel, dealId)
     }
 
@@ -256,9 +268,9 @@ class ProverPoolHost(
                 scheduleRetry()
                 return
             }
-            val waiter = waiters[next.accountLabel to next.dealId]
+            val waiter = waiters[Triple(next.accountLabel, next.dealId, next.kind)]
             if (waiter == null) {
-                queue.remove(next.accountLabel, next.dealId)
+                queue.remove(next.accountLabel, next.dealId, next.kind)
                 continue
             }
             val reusable = children.firstOrNull { it.idle && it.label == waiter.label }
@@ -298,14 +310,15 @@ class ProverPoolHost(
     }
 
     private fun enqueue(waiter: Waiter) {
-        queue.remove(waiter.label, waiter.dealId)
-        queue.enqueue(waiter.label, waiter.dealId, ProofKind.Status, waiter.deadlineMs)
+        queue.remove(waiter.label, waiter.dealId, waiter.kind)
+        queue.enqueue(waiter.label, waiter.dealId, waiter.kind, waiter.deadlineMs)
     }
 
     private fun grant(waiter: Waiter, child: PoolChild) {
-        val waitedMs = queue.requests().firstOrNull { it.accountLabel == waiter.label && it.dealId == waiter.dealId }
-            ?.let { clock.now().toEpochMilliseconds() - it.sinceMs } ?: 0L
-        queue.markProving(waiter.label, waiter.dealId, ProofKind.Status)
+        val waitedMs =
+            queue.requests().firstOrNull { it.accountLabel == waiter.label && it.dealId == waiter.dealId && it.kind == waiter.kind }
+                ?.let { clock.now().toEpochMilliseconds() - it.sinceMs } ?: 0L
+        queue.markProving(waiter.label, waiter.dealId, waiter.kind)
         child.label = waiter.label
         child.running = waiter
         waiter.child = child
@@ -340,14 +353,14 @@ class ProverPoolHost(
         val failure = (outcome as? HostedProofOutcome.Failed)?.failure
         if (failure is ProofFailure.ProverKilled || child.process.gone || child.process.served >= limits.proofsPerChild) retire(child)
         // Cancelled meanwhile: its waiter is already answered and out of the tables.
-        if (closed || waiters[waiter.label to waiter.dealId] !== waiter) {
+        if (closed || waiters[waiter.key] !== waiter) {
             pump()
             return
         }
         if (failure == null) {
             backoff.succeeded()
             proxyBackoffs[waiter.label]?.succeeded()
-            queue.complete(waiter.label, waiter.dealId, ProofKind.Status, started.elapsedNow().inWholeMilliseconds)
+            queue.complete(waiter.label, waiter.dealId, waiter.kind, started.elapsedNow().inWholeMilliseconds)
             onNotice("proof made", false, listOf("dealId" to waiter.dealId, "pid" to pid))
             finish(waiter, outcome)
         } else {
@@ -385,8 +398,8 @@ class ProverPoolHost(
     }
 
     private fun finish(waiter: Waiter, outcome: HostedProofOutcome) {
-        waiters.remove(waiter.label to waiter.dealId)
-        queue.remove(waiter.label, waiter.dealId)
+        waiters.remove(waiter.key)
+        queue.remove(waiter.label, waiter.dealId, waiter.kind)
         waiter.result.complete(outcome)
     }
 
@@ -441,19 +454,20 @@ class ProverPoolHost(
  * One tracker's view of a [ProverPoolHost]: its proofs go to the pool as those of [accountLabel], and the pool's
  * answers are reported to [onOutcome] (`null`: proved), as a [ForkedProofHost] reports its own.
  *
- * @param deadlineMs when the deal behind a proof is due, for the pool's order; `null`: no deadline, last.
  * @param ownsPool [close] closes the whole pool (the only tracker of a process); otherwise it only stops this account.
  */
 class PooledProofHost(
     private val pool: ProverPoolHost,
     private val accountLabel: String,
-    private val deadlineMs: (dealId: String) -> Long? = { null },
     private val ownsPool: Boolean = false,
     private val onOutcome: (dealId: String, failure: ProofFailure?) -> Unit = { _, _ -> },
 ) : NodeProofHost {
     override suspend fun prove(proof: HostedProofRequest, upgrade: NotaryUpgradeSigner): HostedProofOutcome {
         val dealId = proof.request.dealId
-        val outcome = pool.prove(accountLabel, deadlineMs(dealId), proof, upgrade)
+        // The scheduler that asked for the proof names its kind and its deal's deadline; without one: a status proof, no deadline.
+        val request = coroutineContext[ProofRequestContext]
+        val kind = if (request?.kind == ProofRequestKind.HoldExpiry) ProofKind.HoldExpiry else ProofKind.Status
+        val outcome = pool.prove(accountLabel, request?.deadlineMs, proof, upgrade, kind)
         onOutcome(dealId, (outcome as? HostedProofOutcome.Failed)?.failure)
         return outcome
     }

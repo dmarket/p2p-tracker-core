@@ -195,6 +195,29 @@ class ProverPoolHostTest {
     }
 
     @Test
+    fun one_deal_asked_for_status_and_hold_expiry_is_two_requests_each_with_its_own_kind_and_outcome() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val running = async { pool.prove("acct-a", 1_000, proof("slow-1", "acct-a"), upgrade) }
+            until("the slow proof to start") { "slow-1" in order() }
+            val status = async { pool.prove("acct-b", 5_000, proof("deal-b1", "acct-b"), upgrade, ProofKind.Status) }
+            val hold = async { pool.prove("acct-b", 3_000, proof("deal-b1", "acct-b"), upgrade, ProofKind.HoldExpiry) }
+            val again = async { pool.prove("acct-b", 3_000, proof("deal-b1", "acct-b"), upgrade, ProofKind.HoldExpiry) }
+            delay(100)
+
+            val queued = pool.requests().filter { it.accountLabel == "acct-b" }
+            assertEquals(listOf(ProofKind.HoldExpiry, ProofKind.Status), queued.map { it.kind }, "two requests, earliest deadline first")
+            assertEquals(listOf(3_000L, 5_000L), queued.map { it.deadlineMs })
+
+            pool.cancelAccount("acct-a")
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { hold.await() })
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { again.await() }, "the repeated request shares the outcome")
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { status.await() })
+            running.await()
+        }
+    }
+
+    @Test
     fun cancelling_an_account_with_nothing_queued_resolves_at_once() = runTest {
         pool().cancelAccount("nobody")
     }

@@ -299,6 +299,7 @@ class HeadlessTracker(
             clock = clock,
             steamSessionId = steamSessionId,
             maxConcurrency = proving.maxConcurrency,
+            gated = proving.gated,
             minTokenLifetime = MIN_WRITE_TOKEN_LIFETIME,
             route = steamRoute,
         )

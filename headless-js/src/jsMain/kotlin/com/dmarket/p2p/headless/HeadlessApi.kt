@@ -30,6 +30,7 @@ import com.dmarket.p2p.tracker.credential.steam.SteamProxyRefusal
 import com.dmarket.p2p.tracker.credential.steam.SteamProxyUpdate
 import com.dmarket.p2p.tracker.credential.steam.SteamPushResult
 import com.dmarket.p2p.tracker.loop.ProofOutcome
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
 import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.loop.ProofScheduler
 import com.dmarket.p2p.tracker.loop.ProofSession
@@ -433,7 +434,6 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
         PooledProofHost(
             it.host,
             options.accountLabel,
-            deadlineMs = { dealId -> built?.state()?.dealDeadlines?.get(DealId(dealId))?.toEpochMilliseconds() },
             onOutcome = { dealId, failure -> if (!entry.stopped) entry.outcome(dealId, failure) },
         )
     }
@@ -450,7 +450,7 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
             proofHost?.hearingSteamProxyRecovery(observer) ?: observer
         },
         httpEngine = httpEngine,
-        proving = proofHost?.let { HeadlessProving(it, maxConcurrency = 1) },
+        proving = proofHost?.let { HeadlessProving(it, maxConcurrency = 1, gated = false) },
         // Steam's calls alone: DMarket's stay on the platform's engine, and never go through the account's proxy.
         steamHttpEngine = if (httpEngine == null || realSteam) {
             { route -> SteamHttpTransport(route).also { steamTransport = it }.engine }
@@ -493,7 +493,7 @@ internal class PoolProofScheduler(private val scope: CoroutineScope, private val
     /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
     override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
         val position = queued() + 1
-        scope.launch {
+        scope.launch(ProofRequestContext(kind, deadlineMs)) {
             val outcome = try {
                 ProofOutcome.Proved(session.prove())
             } catch (e: CancellationException) {

@@ -2,6 +2,8 @@ package com.dmarket.p2p.tracker.loop
 
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /** Why a proof is wanted; one request per (deal, kind). */
 enum class ProofRequestKind {
@@ -48,4 +50,16 @@ interface ProofScheduler {
      *   deal has none.
      */
     fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int
+}
+
+/**
+ * What a [ProofScheduler] tells the host that runs a [ProofSession]'s proof, through the coroutine context of
+ * [ProofSession.prove]: which request the proof is for, and when its deal is due. A host that queues proofs reads it
+ * to key and order them.
+ *
+ * @property kind why the proof is wanted.
+ * @property deadlineMs `TrackedDeal.deadline` in epoch milliseconds; `null` when the deal has none.
+ */
+class ProofRequestContext(val kind: ProofRequestKind, val deadlineMs: Long?) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ProofRequestContext>
 }

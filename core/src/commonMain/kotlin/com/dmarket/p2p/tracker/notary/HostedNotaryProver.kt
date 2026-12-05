@@ -31,8 +31,9 @@ const val PROOF_TOKEN_EXPIRING_REASON: String = "the Steam token is too close to
  *    fails with [ProofFailure.NotStarted] and [PROOF_TOKEN_EXPIRING_REASON], before any process starts. It is checked
  *    here, and again by the host when it grants the proof a slot ([HostedProofRequest.refuseAtGrant]): a pool's
  *    queue can hold a proof for minutes;
- *  - at most [maxConcurrency] of this tracker's proofs are with the host at once; a process-wide pool bounds the
- *    processes (up to ~700 MB each) across trackers.
+ *  - when [gated], at most [maxConcurrency] of this tracker's proofs are with the host at once; a process-wide pool
+ *    bounds the processes (up to ~700 MB each) across trackers, and needs no gate in front of it: every request must
+ *    reach its queue at once, to be ordered by deadline and seen by pool health.
  *
  * A failure is thrown as [HostedProofException], so the loop sees it like any prover's: a `ProofFailed` event
  * whose reason is [ProofFailure.summary], an unproven report, a retry on a later cycle. The summary keeps the
@@ -53,6 +54,7 @@ class HostedNotaryProver(
     override val maxConcurrency: Int = 1,
     private val minTokenLifetime: Duration = Duration.ZERO,
     private val route: SteamRoute? = null,
+    gated: Boolean = true,
 ) : NotaryProver {
     init {
         require(maxConcurrency in 1..MAX_CONCURRENCY) { "maxConcurrency must be 1..$MAX_CONCURRENCY, was $maxConcurrency" }
@@ -61,7 +63,7 @@ class HostedNotaryProver(
     /** Stated, not inherited: a real prover runs behind the host. */
     override val id: String = "tlsn"
 
-    private val gate = Semaphore(maxConcurrency)
+    private val gate = Semaphore(if (gated) maxConcurrency else Int.MAX_VALUE)
 
     override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission {
         val request = notaryProofRequest(binding, kind, credential.subjectSteamId)
