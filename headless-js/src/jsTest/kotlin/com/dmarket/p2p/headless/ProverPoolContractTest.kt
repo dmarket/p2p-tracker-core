@@ -314,4 +314,65 @@ class ProverPoolContractTest {
         foreign.rateGuard = js("({})")
         assertTrue("rateGuard" in runCatching { createHeadlessTracker(foreign) }.exceptionOrNull()?.message.orEmpty())
     }
+
+    private suspend fun refusal(block: suspend () -> Any): String = runCatching { block() }.exceptionOrNull()?.message.orEmpty()
+
+    @Test
+    fun a_second_open_tracker_with_the_label_of_one_on_the_same_pool_is_refused_naming_accountLabel() = runTest {
+        val pool = pool(fakeProverPackage("prove"))
+        tracker(pool, label = "acct-1")
+
+        val refused = refusal { tracker(pool, label = "acct-1") }
+
+        assertTrue("accountLabel" in refused, "refused as `$refused`")
+    }
+
+    @Test
+    fun two_trackers_that_leave_the_label_unset_on_one_pool_refuse_the_second() = runTest {
+        val pool = pool(fakeProverPackage("prove"))
+        tracker(pool)
+
+        assertTrue("accountLabel" in refusal { tracker(pool) })
+    }
+
+    @Test
+    fun a_label_is_free_again_after_stop_of_the_tracker_that_held_it() = runTest {
+        val pool = pool(fakeProverPackage("prove"))
+        val first = tracker(pool, label = "acct-1")
+        stop(first).await()
+
+        tracker(pool, label = "acct-1")
+    }
+
+    @Test
+    fun the_same_label_on_two_different_pools_is_allowed() = runTest {
+        tracker(pool(fakeProverPackage("prove")), label = "acct-1")
+        tracker(pool(fakeProverPackage("prove")), label = "acct-1")
+    }
+
+    @Test
+    fun trackers_without_a_pool_may_share_a_label() = runTest {
+        tracker(null, label = "acct-1")
+        tracker(null, label = "acct-1")
+    }
+
+    @Test
+    fun a_tracker_whose_notaryUrl_differs_from_the_pools_is_refused_naming_notaryUrl() = runTest {
+        val pool = pool(fakeProverPackage("prove"))
+        val options = host.options(tempDir())
+        options.proverPool = pool
+        options.notaryUrl = "ws://other-notary.test/v1/notarize"
+
+        val refused = refusal { createHeadlessTrackerForTest(options, backend.engine, idleScope()).also { handles += it } }
+
+        assertTrue("notaryUrl" in refused, "refused as `$refused`")
+    }
+
+    @Test
+    fun a_tracker_without_a_pool_keeps_any_notaryUrl() = runTest {
+        val options = host.options(tempDir())
+        options.notaryUrl = "ws://other-notary.test/v1/notarize"
+
+        createHeadlessTrackerForTest(options, backend.engine, idleScope()).also { handles += it }
+    }
 }

@@ -383,11 +383,12 @@ private fun createPool(options: ProverOptions, packageRoot: String?): Any {
     checkProverAssets(files.assetsDir, options.mode, options.transport)
     val onLine = options.onProverLine
     val entry = PoolEntry()
+    entry.notaryUrl = options.notaryUrl ?: NotaryConfig.PRODUCTION_NOTARY_URL
     entry.host = ProverPoolHost(
         script = files.script,
         args = emptyList(),
         settings = ProverSettings(
-            notaryUrl = options.notaryUrl ?: NotaryConfig.PRODUCTION_NOTARY_URL,
+            notaryUrl = entry.notaryUrl,
             threadCount = options.threadCount,
             assetsDir = files.assetsDir,
             mode = options.mode,
@@ -414,6 +415,14 @@ private fun createPool(options: ProverOptions, packageRoot: String?): Any {
 private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, background: CoroutineScope?, realSteam: Boolean = false): Any {
     val clock = options.clock() ?: SystemClock()
     val pool = options.proverPool?.let { openPool(it) ?: throw IllegalArgumentException("proverPool must be an open prover pool's handle") }
+    // The pool's children connect to the pool's notary, while the tracker signs its upgrade for its own: they must be one.
+    require(pool == null || options.notaryUrl == pool.notaryUrl) {
+        "notaryUrl must be the prover pool's (${pool?.notaryUrl}): the pool's notary is the one the upgrade is signed for"
+    }
+    // The label is the tracker's identity in the pool: events, waiters and children are keyed by it.
+    require(pool == null || !pool.holds(options.accountLabel)) {
+        "accountLabel \"${options.accountLabel}\" is held by an open tracker of this prover pool: give each tracker its own"
+    }
     // In proxy issuance the notary dials Steam itself, never through the account's proxy: no proof could run.
     require(!options.requireSteamProxy || pool == null || pool.host.mode != IssuanceMode.PROXY) {
         "requireSteamProxy needs a prover pool in mode mpc: in proxy mode Steam is not reached through the Steam proxy"
@@ -544,8 +553,11 @@ private class TrackerEntry(
 /** What a pool's handle stands for: the host, and the trackers on it by their `accountLabel`. */
 private class PoolEntry {
     lateinit var host: ProverPoolHost
+    lateinit var notaryUrl: String
     var closed = false
     private val trackersByLabel = mutableMapOf<String, TrackerEntry>()
+
+    fun holds(accountLabel: String): Boolean = accountLabel in trackersByLabel
 
     fun register(entry: TrackerEntry) {
         trackersByLabel[entry.accountLabel] = entry

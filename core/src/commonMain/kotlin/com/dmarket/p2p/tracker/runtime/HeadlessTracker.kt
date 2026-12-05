@@ -309,7 +309,10 @@ class HeadlessTracker(
 
     /** Starts the driver: a cycle now, then one per wake the loop asks for. */
     fun start() {
-        if (firstCycleNotBefore == null) firstCycleNotBefore = clock.now() + startDelay
+        if (firstCycleNotBefore == null) {
+            firstCycleNotBefore = clock.now() + startDelay
+            nextCycleDueAt = firstCycleNotBefore
+        }
         scope.launch { scheduler.ticks.collect { cycle() } }
         scope.launch { cycle() }
     }
@@ -604,7 +607,7 @@ class HeadlessTracker(
 
         /** Every call, for the 429s that quiet the tracker ([rateLimited]) and the answers that end a streak. */
         private suspend fun <T> watched(call: suspend () -> T): T = try {
-            (rateGuard?.guarded(call) ?: call()).also { answered() }
+            (if (rateGuard != null) rateGuard.guarded(call) else call()).also { answered() }
         } catch (e: RateLimitedException) {
             rateLimited(e.retryAfterSeconds)
             throw e

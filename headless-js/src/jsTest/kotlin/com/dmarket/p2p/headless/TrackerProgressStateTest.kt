@@ -240,4 +240,28 @@ class TrackerProgressStateTest {
             assertTrue(declaration in body, "TrackerState in index.d.ts lacks `$declaration`")
         }
     }
+
+    @Test
+    fun right_after_start_the_next_cycle_is_due_at_start_plus_the_start_delay() = runTest {
+        val options = host.options(tempDir())
+        options.startDelayMs = 60_000
+        val handle = createHeadlessTrackerForTest(options, controlled().engine, running()).also { handles += it }
+        pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
+        pushSteamToken(handle, steamToken()).await()
+        val startedAt = nowMs()
+
+        start(handle)
+
+        assertEquals(startedAt + 60_000, trackerState(handle).nextCycleDueAtMs, "the stagger is visible to the watchdog")
+    }
+
+    @Test
+    fun with_no_start_delay_the_next_cycle_is_due_at_the_start_time() = runTest {
+        val handle = tracker(controlled(), scope = running())
+        val startedAt = nowMs()
+
+        start(handle)
+
+        assertEquals(startedAt, trackerState(handle).nextCycleDueAtMs)
+    }
 }

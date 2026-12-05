@@ -113,7 +113,7 @@ export interface HeadlessTrackerOptions {
     baseUrl?: string;
     /** `false` for an account that only buys: no Steam offer is created or cancelled. `true` by default. */
     steamWrites?: boolean;
-    /** The notary proofs go to; `defaultNotaryUrl()` by default. */
+    /** The notary proofs go to; `defaultNotaryUrl()` by default. With a `proverPool`, it must be the pool's own `notaryUrl`: a different one is refused. */
     notaryUrl?: string;
     /**
      * The process's prover pool, the same handle for every tracker: with it the tracker proves, through the pool; without
