@@ -116,9 +116,6 @@ internal fun proofHostFactory(config: SdkConfig, log: SdkLog, clock: Clock): Nod
         clock,
         size = config.prover.maxConcurrency,
         limits = limits,
-        // The SDK's child is this script, which loads its sibling modules and node_modules: confined to one file it
-        // could not start. Confined once the single-executable packaging makes it one file.
-        confineChildren = false,
         onLine = log::proverLine,
         onNotice = log::proverNotice,
     )

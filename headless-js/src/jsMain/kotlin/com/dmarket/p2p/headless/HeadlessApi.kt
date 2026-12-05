@@ -395,9 +395,6 @@ private fun createPool(options: ProverOptions, packageRoot: String?): Any {
         clock = clock,
         size = options.size,
         limits = ProverLimits(options.connectDeadline, options.sessionDeadline, options.proofsPerChild),
-        // The package's child loads its sibling bundle and the prover's modules from beyond one file, which a confined
-        // child could not read: confined once the child is one file, as the SDK's.
-        confineChildren = false,
         onLine = { _, stream, line -> onLine?.let { runCatching { it(stream, line) } } },
         onNotice = { message, warning, fields ->
             onLine?.let { runCatching { it("host", ProofOutcomeJson.notice(message, warning, fields)) } }

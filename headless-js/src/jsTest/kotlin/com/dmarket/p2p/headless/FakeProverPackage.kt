@@ -18,7 +18,10 @@ import kotlin.js.Promise
  */
 suspend fun fakeProverPackage(mode: String, report: String = "", assets: Boolean = true): String {
     val root = tempDir()
-    write(join(root, "prover-child.mjs"), FAKE_CHILD.replace("__MODE__", mode).replace("__REPORT__", report))
+    write(
+        join(root, "prover-child.mjs"),
+        FAKE_CHILD.replace("__MODE__", mode).replace("__REPORT__", report).replace("__FIRST_KEY__", PUBLIC_KEY),
+    )
     if (assets) {
         mkdirs(join(root, "pkg"))
         mkdirs(join(join(root, "transport"), "dist"))
@@ -45,11 +48,14 @@ private suspend fun mkdirs(path: String) {
 
 private const val FAKE_CHILD = """
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
 const mode = '__MODE__';
 const report = '__REPORT__';
-const self = fileURLToPath(import.meta.url);
-if (report) fs.writeFileSync(report, JSON.stringify({ argv: process.argv, execArgv: process.execArgv, env: process.env }));
+if (report) {
+  const seenByChild = JSON.stringify({ argv: process.argv, execArgv: process.execArgv, env: process.env });
+  // A confined child may not write the file; it reports the same on its stdout, which the host hands on as a line.
+  try { fs.writeFileSync(report, seenByChild); } catch {}
+  console.log('child-report ' + seenByChild);
+}
 let token = '';
 process.on('message', (raw) => {
   const msg = JSON.parse(raw);
@@ -69,13 +75,13 @@ process.on('message', (raw) => {
       process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'other', detail: 'GET failed: access_token=' + token + ' ' + token } }));
       return;
     }
-    if (mode === 'refuse-401-once' && !fs.existsSync(self + '.refused')) {
-      fs.writeFileSync(self + '.refused', '1');
+    process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id }));
+  } else if (msg.type === 'headers') {
+    // A confined child keeps no marker file: the notary refuses the key the host started with, and takes a rotated one.
+    if (mode === 'refuse-401-once' && msg.headers['X-Api-Key'] === '__FIRST_KEY__') {
       process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 401 } }));
       return;
     }
-    process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id }));
-  } else if (msg.type === 'headers') {
     console.log('upgrade headers ' + JSON.stringify(msg.headers));
     console.error('X-Request-Sign: ' + msg.headers['X-Request-Sign'] + ' X-Api-Key=' + msg.headers['X-Api-Key']);
     console.log('bare ' + token);

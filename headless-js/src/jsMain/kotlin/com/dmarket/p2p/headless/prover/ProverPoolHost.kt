@@ -72,8 +72,8 @@ internal const val UNKNOWN_PROVER_POOL: String = "unknown prover pool"
  * Single-threaded like the rest of the Node runtime: nothing here suspends between reading and changing its tables.
  *
  * @param confineChildren spawn each child under Node's permission model ([proverPermissionArgs]): it reads only its
- *   script and [ProverSettings.assetsDir], writes nothing and spawns no process. Off only for a [script] that loads
- *   code from beyond itself (a multi-file bundle), which the confined child could not read.
+ *   script's directory and [ProverSettings.assetsDir], writes nothing and spawns no process. No production path turns
+ *   it off.
  */
 class ProverPoolHost(
     private val script: String,

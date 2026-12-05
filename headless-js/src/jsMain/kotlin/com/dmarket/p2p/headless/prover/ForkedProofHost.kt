@@ -390,10 +390,12 @@ internal class ForkedChild(
             onExit(this)
         }
         process.on("error") { error: dynamic ->
-            gone = true
-            events.trySend(ChildEvent.Exited(null, null, "the prover process failed: ${error?.message ?: "no detail"}"))
-            exited.complete(Unit)
-            onExit(this)
+            // `exit` may or may not follow an `error`: kill the process now, and leave the pool only on `exit`.
+            if (!gone) {
+                killedBySdk = true
+                runCatching { process.kill("SIGKILL") }
+                onNotice("prover failed", true, listOf("pid" to pid, "error" to (error?.message?.toString() ?: "no detail")))
+            }
         }
         pipe(process.stdout, "stdout")
         pipe(process.stderr, "stderr")

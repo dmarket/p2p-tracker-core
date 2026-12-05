@@ -3,7 +3,6 @@ package com.dmarket.p2p.headless
 import com.dmarket.p2p.headless.node.join
 import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeProcess
-import com.dmarket.p2p.headless.node.readFile
 import com.dmarket.p2p.headless.node.tempDir
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
@@ -209,7 +208,7 @@ class ProofFacadeTest {
     }
 
     @Test
-    fun the_child_runs_the_package_script_with_no_argument_a_minimal_env_and_no_exec_argv() = runTest {
+    fun the_child_runs_the_package_script_with_no_argument_a_minimal_env_and_only_the_permission_flags() = runTest {
         dealToProve()
         val report = join(tempDir(), "report.json")
         val root = fakeProverPackage("prove", report)
@@ -225,14 +224,49 @@ class ProofFacadeTest {
             js("delete process.env.DMARKET_SDK_CONFIG")
             js("delete process.env.SDK_MANAGEMENT_SECRET")
         }
-        val seenByChild = js("JSON.parse")(readFile(report, "utf8").await())
+        // A confined child cannot write the report file: it prints the same on its stdout.
+        val line = seen.single { it.startsWith("line stdout child-report ") }.removePrefix("line stdout child-report ")
+        val seenByChild = js("JSON.parse")(line)
         val argv = (seenByChild.argv as Array<String>).toList()
         assertEquals(2, argv.size, "node and the script, nothing else: $argv")
-        assertEquals(join(root, "prover-child.mjs"), argv[1])
-        assertEquals(0, (seenByChild.execArgv as Array<String>).size)
+        assertEquals(nodeFs.realpathSync(join(root, "prover-child.mjs")) as String, argv[1])
+        val execArgv = (seenByChild.execArgv as Array<String>).toList()
+        assertTrue(execArgv.all { it == "--permission" || it == "--experimental-permission" || it.startsWith("--allow-") }, "$execArgv")
         // macOS adds `__CF_USER_TEXT_ENCODING` to every process it starts; the host passes nothing of the kind.
         val env = (js("Object.keys")(seenByChild.env) as Array<String>).filterNot { it.startsWith("__CF_") }.toSet()
         assertTrue(env.all { it in setOf("PATH", "TZ", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT") }, "$env")
+    }
+
+    /**
+     * R06: the pool a host builds with `createProverPool` confines its children. The child here reads its own package
+     * (as a multi-file bundle must), and tries to read a `dataDir` file, write a file and spawn a process.
+     */
+    @Test
+    fun a_prover_process_of_the_production_pool_reads_its_package_and_is_refused_the_data_dir_a_write_and_a_process() = runTest {
+        dealToProve()
+        val dataDir = tempDir()
+        val secretFile = join(dataDir, "config.json")
+        nodeFs.writeFileSync(secretFile, "{\"secret\":true}")
+        val written = join(dataDir, "written-by-prover")
+        val root = fakeProverPackage("prove")
+        val sibling = join(join(nodeFs.realpathSync(root) as String, "pkg"), "client_wasm.js")
+        nodeFs.writeFileSync(
+            join(root, "prover-child.mjs"),
+            PROBE_CHILD.replace("__SIBLING__", sibling).replace("__SECRET__", secretFile).replace("__WRITTEN__", written),
+        )
+        val handle = tracker(root)
+        ready(handle)
+        cycle(handle).await()
+        waitFor { outcomes().isNotEmpty() }
+
+        val probe = seen.single { it.startsWith("line stdout probe ") }.removePrefix("line stdout probe ")
+        assertEquals("sibling=read data=refused write=refused spawn=refused", probe)
+        assertFalse(nodeFs.existsSync(written) as Boolean, "the prover wrote a file")
+        val flags = seen.single { it.startsWith("line stdout flags ") }.removePrefix("line stdout flags ")
+        assertTrue("--allow-fs-read=${nodeFs.realpathSync(root)}" in flags.split(" "), "the package directory is granted: $flags")
+        assertFalse("--allow-fs-write" in flags, flags)
+        assertFalse("--allow-child-process" in flags, flags)
+        assertEquals(1, outcomes().size)
     }
 
     @Test
@@ -320,3 +354,24 @@ class ProofFacadeTest {
         const val SESSION_COOKIE = "$STEAM_ID%7C%7C"
     }
 }
+
+private const val PROBE_CHILD = """
+import fs from 'node:fs';
+import cp from 'node:child_process';
+const attempt = (f) => { try { f(); return 'allowed'; } catch { return 'refused'; } };
+process.on('message', (raw) => {
+  const msg = JSON.parse(raw);
+  if (msg.type === 'prove') {
+    const sibling = attempt(() => fs.readFileSync('__SIBLING__')) === 'allowed' ? 'read' : 'refused';
+    const data = attempt(() => fs.readFileSync('__SECRET__'));
+    const write = attempt(() => fs.writeFileSync('__WRITTEN__', 'x'));
+    const spawn = attempt(() => cp.execFileSync(process.execPath, ['-e', '0']));
+    console.log('flags ' + process.execArgv.join(' '));
+    console.log('probe sibling=' + sibling + ' data=' + data + ' write=' + write + ' spawn=' + spawn);
+    process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id }));
+  } else if (msg.type === 'headers') {
+    process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=' }));
+  }
+});
+process.on('disconnect', () => process.exit(0));
+"""

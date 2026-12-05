@@ -127,12 +127,12 @@ class ProxyIsolationTest {
     private suspend fun proverPackage(): Pair<String, String> {
         val root = fakeProverPackage("prove")
         val report = join(root, "report.jsonl")
-        nodeFs.writeFileSync(join(root, "prover-child.mjs"), PROXY_CHILD.replace("__REPORT__", report))
+        nodeFs.writeFileSync(join(root, "prover-child.mjs"), PROXY_CHILD)
         return root to report
     }
 
     /**
-     * The one prover pool (size 1, the package's own settings, unconfined as the library's pool is) the proofs of both
+     * The one prover pool (size 1, the package's own settings, confined as the library's pool is) the proofs of both
      * accounts run on. A proof is handed to it as a tracker hands one: with the account's Steam proxy. A mock-Steam
      * tracker cannot hold a proxy, and a real-Steam one never sees a decisive offer read through a stub proxy, so the
      * proofs enter at the pool, where the proxy is passed to the child.
@@ -143,8 +143,18 @@ class ProxyIsolationTest {
         settings = ProverSettings(notaryUrl = "wss://notary.test/provenance/v1/", threadCount = 1, assetsDir = root),
         clock = SystemClock(),
         size = 1,
-        confineChildren = false,
+        // A confined child writes no file: it prints its report, and the host files it.
+        onLine = { _, _, line ->
+            if (line.startsWith("proxy-report ")) {
+                val report = js("JSON.parse")(line.removePrefix("proxy-report "))
+                val hex = report.proxyUser as String?
+                if (hex != null) report.proxyUser = js("Buffer").from(hex, "hex").toString("utf8")
+                nodeFs.appendFileSync(reportPath(root), (js("JSON.stringify")(report) as String) + "\n")
+            }
+        },
     ).also { pools += it }
+
+    private fun reportPath(root: String) = join(root, "report.jsonl")
 
     private val upgrade =
         NotaryUpgradeSigner { NotaryUpgradeHeaders(mapOf("X-Api-Key" to "k", "X-Sign-Date" to "1", "X-Request-Sign" to "s")) }
@@ -439,9 +449,7 @@ class ProxyIsolationTest {
 
         /** Tunnels the Steam leg through the proxy the host handed it; reports who it tunnelled for and its proxy variables. */
         const val PROXY_CHILD = """
-import fs from 'node:fs';
 import net from 'node:net';
-const report = '__REPORT__';
 function tunnel(url) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -458,7 +466,8 @@ process.on('message', async (raw) => {
   if (msg.type === 'prove') {
     const proxyVariables = Object.keys(process.env).filter((k) => /^(HTTP|HTTPS|ALL)_PROXY$|^NODE_USE_ENV_PROXY$/i.test(k));
     const user = msg.steamProxy ? decodeURIComponent(new URL(msg.steamProxy).username) : null;
-    fs.appendFileSync(report, JSON.stringify({ proxyUser: user, proxyVariables }) + '\n');
+    // The host redacts a proxy's credentials from every line a child prints: the user goes out hex-encoded.
+    console.log('proxy-report ' + JSON.stringify({ proxyUser: user && Buffer.from(user).toString('hex'), proxyVariables }));
     if (msg.steamProxy) {
       try { await tunnel(msg.steamProxy); } catch (e) {
         process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'other', detail: 'tunnel failed' } }));
