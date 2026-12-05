@@ -46,3 +46,16 @@ kotlin {
         }
     }
 }
+
+// A Node.js process only. The shared convention adds a browser target for :core's extension distribution, and its
+// webpack bundle of this executable cannot resolve the `node:` imports of the headless library's `undici`.
+tasks
+    .matching {
+        it.name in
+            setOf(
+                "jsBrowserProductionWebpack",
+                "jsBrowserDevelopmentWebpack",
+                "jsBrowserDistribution",
+                "jsBrowserDevelopmentExecutableDistribution",
+            )
+    }.configureEach { enabled = false }
