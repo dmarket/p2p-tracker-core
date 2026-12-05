@@ -309,9 +309,19 @@ private fun SteamProxyRefusal.rejection(): IllegalStateException = IllegalStateE
 /** This refusal, coded [STEAM_PROXY_INVALID_CODE] as a JS error's `code`. */
 private fun IllegalArgumentException.proxyInvalid(): IllegalArgumentException = also { it.asDynamic().code = STEAM_PROXY_INVALID_CODE }
 
-/** What the tracker holds right now, as a plain object without either secret. */
+/**
+ * What the tracker holds right now, as a plain object without either secret: its `accountLabel`, where its cycle stands
+ * (`cycleStartedAtMs`, `lastCycleEndedAtMs`, `nextCycleDueAtMs`) and its own requests in the pool (`proofs`).
+ */
 @JsExport
-fun trackerState(handle: Any): dynamic = entryOf(handle).tracker.state().toJs()
+fun trackerState(handle: Any): dynamic {
+    val entry = entryOf(handle)
+    val o = entry.tracker.state().toJs()
+    o.accountLabel = entry.accountLabel
+    // The pool's own view of this tracker's requests, as `proverPoolState` shows them; another tracker's are never here.
+    o.proofs = entry.pool?.host?.requests().orEmpty().filter { it.accountLabel == entry.accountLabel }.map { it.toJs() }.toTypedArray()
+    return o
+}
 
 /**
  * A tracker on [httpEngine], for tests that answer DMarket and Steam from a mock. Not exported: a host gets only

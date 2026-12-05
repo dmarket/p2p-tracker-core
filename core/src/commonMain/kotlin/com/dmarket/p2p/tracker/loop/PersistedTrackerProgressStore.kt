@@ -195,6 +195,23 @@ class PersistedTrackerProgressStore(
         storage.set(DeviceVaultKeys.TRACKER_HANDLED_DIRECTIVES, TrackerJson.encodeToString(handledSerializer, merged))
     }
 
+    override suspend fun retainReported(dealIds: Set<DealId>) = reportLock.withReportLock {
+        val keys = dealIds.mapTo(HashSet()) { it.value }
+        val stored = loadStoredReported()
+        val kept = stored.filterKeys { it in keys }
+        // Nothing to drop is nothing to write: the common cycle must not cost a `storage.local` write.
+        if (kept.size == stored.size) return@withReportLock
+        storage.set(DeviceVaultKeys.TRACKER_REPORTED, TrackerJson.encodeToString(reportedSerializer, kept))
+    }
+
+    override suspend fun retainHandledDirectives(ids: Set<DirectiveId>) = handledMutex.withLock {
+        val keys = ids.mapTo(HashSet()) { it.value }
+        val stored = loadStoredHandled()
+        val kept = stored.filterTo(HashSet()) { it in keys }
+        if (kept.size == stored.size) return@withLock
+        storage.set(DeviceVaultKeys.TRACKER_HANDLED_DIRECTIVES, TrackerJson.encodeToString(handledSerializer, kept))
+    }
+
     override suspend fun loadDirectiveOutcomes(): Map<DirectiveId, DirectiveOutcome> =
         loadStoredOutcomes().entries.mapNotNull { (id, stored) ->
             stored.toDomain(DirectiveId(id))?.let { DirectiveId(id) to it }
@@ -261,6 +278,16 @@ class PersistedTrackerProgressStore(
         val keys = dealIds.mapTo(HashSet()) { it.value }
         val remaining = loadStoredFreshProof().filterKeys { it !in keys }
         storage.set(DeviceVaultKeys.TRACKER_PROVE_AFTER, TrackerJson.encodeToString(freshProofSerializer, remaining))
+    }
+
+    private suspend fun loadStoredReported(): Map<String, StoredReportedStatus> {
+        val json = storage.get(DeviceVaultKeys.TRACKER_REPORTED) ?: return emptyMap()
+        return runCatching { TrackerJson.decodeFromString(reportedSerializer, json) }.getOrNull() ?: emptyMap()
+    }
+
+    private suspend fun loadStoredHandled(): Set<String> {
+        val json = storage.get(DeviceVaultKeys.TRACKER_HANDLED_DIRECTIVES) ?: return emptySet()
+        return runCatching { TrackerJson.decodeFromString(handledSerializer, json) }.getOrNull() ?: emptySet()
     }
 
     private suspend fun loadStoredFreshProof(): Map<String, StoredFreshProofProgress> {

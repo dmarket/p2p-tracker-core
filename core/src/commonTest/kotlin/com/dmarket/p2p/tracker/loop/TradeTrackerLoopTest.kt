@@ -6685,6 +6685,45 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_held_unanswered_create_keeps_a_cacheless_worker_on_the_poll_cadence_not_the_far_heartbeat() = runTest {
+        // `nextCycleDueAtMs` (T6) is this wake: a held create is a third heartbeat trigger (16f4bda), so a worker with
+        // no tracking list must come back for it on the poll cadence, not idle to a heartbeat an hour away.
+        suspend fun respawnedWake(creator: FakeSteamOfferCreator): Pair<Duration, Duration> {
+            val clock = FakeClock()
+            val claims = PersistedDealWriteClaimStore()
+            val loopState = InMemoryLoopStateStore()
+            val mp = createLease(createDirective()).apply { heartbeatResponse = heartbeatResponse.copy(ttlSeconds = 3600) }
+            fun worker(credential: Boolean) = loop(
+                marketplace = mp,
+                creator = creator,
+                claims = claims,
+                loopState = loopState,
+                clock = clock,
+                credential = credential,
+                directivesEnabled = true,
+                unansweredCreateGrace = 2.minutes,
+            )
+            worker(credential = true).runOnce()
+            // Past the expedited window the create armed, so the poll class is the active-offer baseline.
+            clock.advance(6.minutes)
+
+            // The next worker has no tracking list, its restored heartbeat is ~an hour away, and its cycle cannot
+            // heartbeat (no Steam session), so nothing in it gives it a list.
+            val respawned = worker(credential = false)
+            respawned.runOnce()
+            val untilHeartbeat = checkNotNull(loopState.nextHeartbeatAt()) - clock.now()
+            return respawned.nextWakeDelay() to untilHeartbeat
+        }
+
+        val (held, heldHeartbeat) = respawnedWake(FakeSteamOfferCreator(result = unanswered))
+        assertTrue(heldHeartbeat > 30.minutes, "the heartbeat is far away: $heldHeartbeat")
+        assertEquals(3.minutes, held, "a held create wakes on the active-offer poll, not the heartbeat $heldHeartbeat away")
+
+        val (settled, settledHeartbeat) = respawnedWake(FakeSteamOfferCreator())
+        assertEquals(settledHeartbeat, settled, "with nothing held a cache-less worker idles to its heartbeat")
+    }
+
+    @Test
     fun a_cycle_cut_after_steam_refused_the_create_releases_its_claim() = runTest {
         assertTrue(cutAfterSteamAnswered(CreateOfferResult.Failed("There was an error sending your trade offer.")).isEmpty())
     }

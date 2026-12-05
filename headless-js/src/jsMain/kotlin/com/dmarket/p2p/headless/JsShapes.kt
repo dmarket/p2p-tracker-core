@@ -90,5 +90,8 @@ internal fun HeadlessTrackerState.toJs(): dynamic {
     // Whether a proxy is held (`set`/`none`) and whether one must be: never which one.
     o.steamProxy = if (steamProxyHeld) "set" else "none"
     o.steamProxyRequired = steamProxyRequired
+    o.cycleStartedAtMs = cycleStartedAt.epochMs()
+    o.lastCycleEndedAtMs = lastCycleEndedAt.epochMs()
+    o.nextCycleDueAtMs = nextCycleDueAt.epochMs()
     return o
 }

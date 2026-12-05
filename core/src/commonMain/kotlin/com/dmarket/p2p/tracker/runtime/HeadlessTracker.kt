@@ -139,6 +139,10 @@ class HeadlessPlatform(
  * @property steamProxyHeld whether a Steam proxy is held with the token: never which one.
  * @property steamProxyRequired whether no Steam traffic may go direct: the host's `requireSteamProxy`, or a proxy held
  *   once (the tracker pins itself to one; another may replace it, none may not).
+ * @property cycleStartedAt when the cycle running now started; `null` between cycles. A cycle that never returns keeps
+ *   it set: that is a stall.
+ * @property lastCycleEndedAt when the last cycle ended, finished or threw; `null` before the first.
+ * @property nextCycleDueAt when the driver's next cycle is due; `null` before [HeadlessTracker.start].
  */
 data class HeadlessTrackerState(
     val hasTradingApiKey: Boolean,
@@ -156,6 +160,9 @@ data class HeadlessTrackerState(
     val steamProxyUnreachableSince: Instant? = null,
     val steamProxyHeld: Boolean = false,
     val steamProxyRequired: Boolean = false,
+    val cycleStartedAt: Instant? = null,
+    val lastCycleEndedAt: Instant? = null,
+    val nextCycleDueAt: Instant? = null,
 ) {
     /** Whether a proxy is required and none is held: nothing reaches Steam until a token is pushed with one. */
     val steamProxyMissing: Boolean get() = steamProxyRequired && !steamProxyHeld
@@ -241,6 +248,9 @@ class HeadlessTracker(
 
     // Set by [start]: no cycle goes out before it. Written once.
     private var firstCycleNotBefore: Instant? = null
+
+    // When the wake the driver armed last is due; read only once [start] has been called. No @Volatile, as below.
+    private var nextCycleDueAt: Instant? = null
     private val key = PushedTradingApiKey(platform.signerFor)
     internal val steam = PushedSteamSession(clock, requireProxy = requireSteamProxy) { loop.linkedSteamId }
     private val scheduler = CoroutineScheduler(scope)
@@ -339,17 +349,23 @@ class HeadlessTracker(
     private suspend fun runCycle() {
         if (!heartbeating()) {
             readySince = null
-            scheduler.schedule(IDLE_RECHECK)
+            arm(IDLE_RECHECK)
             return
         }
         if (readySince == null) readySince = clock.now()
         // DMarket asked for quiet: no call at all until then, a push's nudge included.
         rateLimitWait()?.let {
-            scheduler.schedule(it)
+            arm(it)
             return
         }
         loop.runOnceReporting()
-        scheduler.schedule(maxOf(loop.nextWakeDelay(), rateLimitWait() ?: Duration.ZERO))
+        arm(maxOf(loop.nextWakeDelay(), rateLimitWait() ?: Duration.ZERO))
+    }
+
+    /** Arms the next wake [delay] from now, and remembers when it is due ([HeadlessTrackerState.nextCycleDueAt]). */
+    private fun arm(delay: Duration) {
+        nextCycleDueAt = clock.now() + delay
+        scheduler.schedule(delay)
     }
 
     /**
@@ -525,6 +541,10 @@ class HeadlessTracker(
             steamProxyUnreachableSince = steamRoute.unreachableSince,
             steamProxyHeld = steamRoute.proxy != null,
             steamProxyRequired = steamRoute.proxyRequired,
+            cycleStartedAt = loop.cycleInFlightSince,
+            lastCycleEndedAt = loop.lastCycleEndedAt,
+            // Before [start] there is no driver, so no cycle is due.
+            nextCycleDueAt = nextCycleDueAt.takeIf { firstCycleNotBefore != null },
         )
     }
 

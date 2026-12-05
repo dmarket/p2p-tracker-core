@@ -1205,6 +1205,20 @@ class TradeTrackerLoop(
     /** When the last cycle started: a heartbeat that came due after it has not been tried yet. */
     private var cycleStartedAt: Instant? = null
 
+    /** When the cycle running now started; `null` between cycles. A cycle that never returns keeps it set. */
+    var cycleInFlightSince: Instant? = null
+        private set
+
+    /** When the last cycle ended, finished or threw; `null` before the first. */
+    var lastCycleEndedAt: Instant? = null
+        private set
+
+    /**
+     * Whether a create Steam did not answer was held when the last cycle ended ([holdsUnansweredCreate], which suspends):
+     * what the non-suspending [nextWakeDelay] reads, so a cache-less worker comes back for it on the poll cadence.
+     */
+    private var heldCreatePending = false
+
     /**
      * Consecutive heartbeats DMarket refused with a `401`, for [CadencePolicy.authFailureBackoff]. In memory on
      * purpose, like the due-time it pushes out: a respawned worker starts at 0 and heartbeats at once, so a blocked
@@ -1651,6 +1665,19 @@ class TradeTrackerLoop(
      */
     suspend fun runOnce(): TickOutcome = cycleMutex.withLock {
         cycleStartedAt = clock.now()
+        cycleInFlightSince = cycleStartedAt
+        try {
+            runLockedCycle()
+        } finally {
+            // A cycle that threw ends too: only one that never returns keeps its start.
+            cycleInFlightSince = null
+            lastCycleEndedAt = clock.now()
+            heldCreatePending = runCatching { holdsUnansweredCreate() }.getOrDefault(false)
+        }
+    }
+
+    /** The cycle [runOnce] runs under [cycleMutex]. */
+    private suspend fun runLockedCycle(): TickOutcome {
         // Restore BEFORE the first emit: a host mirrors [blockingState] synchronously from inside the
         // event handler, so on a fresh (respawned) instance emitting first would hand it the
         // pre-restore, all-clear state — overwriting a correct persisted prompt with "nothing is
@@ -1676,10 +1703,10 @@ class TradeTrackerLoop(
         suspend fun heldCreate() = consecutiveAuthFailures == 0 && cached == null && holdsUnansweredCreate()
         val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) || sessionNews() || heldCreate()
         val action = CyclePolicy.decide(heartbeatDue, hasTrackingList = cached != null)
-        if (action == CycleAction.IDLE) return@withLock TickOutcome.EMPTY
+        if (action == CycleAction.IDLE) return TickOutcome.EMPTY
         // Backing off a refused credential: until the retry is due the cycle does nothing, so the watch pass on a
         // cached tracking list cannot keep sending DMarket reports the same refused credential signs.
-        if (!heartbeatDue && consecutiveAuthFailures > 0) return@withLock TickOutcome.EMPTY
+        if (!heartbeatDue && consecutiveAuthFailures > 0) return TickOutcome.EMPTY
         // Proactive missing-connection guard (web), and the FIRST thing a non-idle cycle establishes: if
         // the DMarket provider already knows there is no session (no token, or one that could not be
         // refreshed), don't fire an unauthenticated `/heartbeat` that the gateway would only 401 — set the
@@ -1704,14 +1731,14 @@ class TradeTrackerLoop(
                 // prompt, the connection-error streak instead, and a retry on a later cycle.
                 if (marketplaceCredentials.lastFailureTransient) {
                     countConnectionFailure()
-                    return@withLock TickOutcome.EMPTY
+                    return TickOutcome.EMPTY
                 }
                 marketplaceConnectionMissingSticky = true
                 if (!marketplaceReLoginAnnounced) {
                     marketplaceReLoginAnnounced = true
                     emit(LifecycleEvent.ReLoginNeeded("marketplace"))
                 }
-                return@withLock TickOutcome.EMPTY
+                return TickOutcome.EMPTY
             }
             // A usable DMarket credential is in hand, so drop the reactive-401 memory NOW rather than
             // waiting for the heartbeat to clear it: the cycle can still be short-circuited below (no
@@ -1727,7 +1754,7 @@ class TradeTrackerLoop(
         // scrape or refresh that acquiring a credential could start. Only the heartbeat goes, with that session's id.
         otherAccountSession()?.let { other ->
             setMismatchTokenSteamId(other)
-            return@withLock if (action == CycleAction.HEARTBEAT) heartbeatForOtherAccount(other) else TickOutcome.EMPTY
+            return if (action == CycleAction.HEARTBEAT) heartbeatForOtherAccount(other) else TickOutcome.EMPTY
         }
         var acquired = credentials.current()
         // First cycle of an episode that finds the session gone: ask Steam to mint a new one from the
@@ -1767,7 +1794,7 @@ class TradeTrackerLoop(
             // A host that heartbeats without a Steam session does so for the account it is already bound to, and
             // only when one is due: it stays known to DMarket, not present, and touches nothing on Steam.
             val bound = if (action == CycleAction.HEARTBEAT) credentiallessHeartbeatAccount() else null
-            return@withLock bound?.let { heartbeatWithoutCredential(it) } ?: TickOutcome.EMPTY
+            return bound?.let { heartbeatWithoutCredential(it) } ?: TickOutcome.EMPTY
         }
         // A credential in hand proves the Steam session is live — clear the block before anything else can
         // emit, so a host reading blockingState inside a later event in this cycle sees the cleared value.
@@ -1783,18 +1810,19 @@ class TradeTrackerLoop(
             // (don't force one now): a wrong-account session must not touch Steam, and a missing/erroring
             // DMarket connection means the trade-status reports have nowhere to land anyway.
             if (marketplaceConnectionMissing || marketplaceServerError || linkedSteamIdMismatch) {
-                return@withLock TickOutcome.EMPTY
+                return TickOutcome.EMPTY
             }
             val tracking = checkNotNull(cached) // WATCH_ONLY is only decided on a non-null list
+            pruneReported(tracking)
             val sentRead = reconcileUnansweredCreates(credential)
             val (reportsSent, proofsSubmitted) = watchAndReport(tracking, credential)
             checkSentOffers(tracking, credential, sentRead)
             val outcome = TickOutcome(reportsSent = reportsSent, proofsSubmitted = proofsSubmitted, watching = tracking.size)
             emit(LifecycleEvent.CycleCompleted(0, reportsSent, proofsSubmitted, outcome.watching))
-            return@withLock outcome
+            return outcome
         }
         // action == HEARTBEAT: the full cycle below.
-        val heartbeat = heartbeatOrNull(credential.subjectSteamId, foregroundFor(credential)) ?: return@withLock TickOutcome.EMPTY
+        val heartbeat = heartbeatOrNull(credential.subjectSteamId, foregroundFor(credential)) ?: return TickOutcome.EMPTY
 
         // Wrong-account guard: the backend reports which Steam id it linked to this DMarket account. If it
         // disagrees with the token we hold, this session would act on the wrong Steam account — block ALL
@@ -1818,18 +1846,20 @@ class TradeTrackerLoop(
         if (mismatched) {
             // MISMATCH implies linkedSteamId != null (AccountBinding maps a null expected id to UNKNOWN).
             linkedSteamId?.let { emit(LifecycleEvent.LinkedSteamIdMismatch(it.value, credential.subjectSteamId.value)) }
-            return@withLock TickOutcome.EMPTY
+            return TickOutcome.EMPTY
         }
         // Fail-closed binding for a host that requires it: no linked id means no Steam action at all. Unlike a
         // mismatch the schedule did advance above, because nothing on this side can make the id appear sooner,
         // and the device has to stay present meanwhile.
         if (config.requireLinkedSteamId && linkedSteamId == null) {
             emit(LifecycleEvent.LinkedSteamIdUnknown(credential.subjectSteamId.value))
-            return@withLock TickOutcome.EMPTY
+            return TickOutcome.EMPTY
         }
 
+        pruneReported(heartbeat.activeTracking)
         val sentRead = reconcileUnansweredCreates(credential)
         val directivesExecuted = if (directivesEnabled) executeDirectives(heartbeat, credential) else announceDirectiveGate(heartbeat)
+        if (directivesEnabled) pruneHandledDirectives(heartbeat)
         val (reportsSent, proofsSubmitted) = watchAndReport(heartbeat.activeTracking, credential)
         checkSentOffers(heartbeat.activeTracking, credential, sentRead)
         val outcome = TickOutcome(
@@ -1839,7 +1869,7 @@ class TradeTrackerLoop(
             watching = heartbeat.activeTracking.size,
         )
         emit(LifecycleEvent.CycleCompleted(directivesExecuted, reportsSent, proofsSubmitted, outcome.watching))
-        outcome
+        return outcome
     }
 
     /**
@@ -2183,7 +2213,10 @@ class TradeTrackerLoop(
         // A fresh instance with nothing to watch can only idle until the heartbeat is due — don't burn
         // poll/expedited-cadence wakes on cycles that would do nothing (a restored expedited window
         // matters only to a worker that has a tracking list to fast-poll).
-        if (lastActiveTracking == null && untilHeartbeat != null) return untilHeartbeat
+        // Except while a create Steam did not answer is held: that makes the next cycle heartbeat (see [runOnce]), so
+        // the poll brings it in, not a heartbeat up to an hour away and past the claim's TTL.
+        val heldCreate = heldCreatePending && consecutiveAuthFailures == 0
+        if (lastActiveTracking == null && untilHeartbeat != null && !heldCreate) return untilHeartbeat
         val pollClass = if (isExpedited()) PollClass.ExpeditedOffer else PollClass.ActiveOffer
         val poll = cadence.nextPollDelay(config.surface, mode, pollClass)
         return if (untilHeartbeat == null) poll else minOf(poll, untilHeartbeat)
@@ -3409,6 +3442,42 @@ class TradeTrackerLoop(
         if (accepted && scan.complete) markHandled(directive.directiveId)
         emit(LifecycleEvent.DirectiveExecuted("report_inventory", if (report.scanComplete) "SUCCESS" else "FAILED"))
         return accepted
+    }
+
+    /**
+     * Drops the reported codes of the deals that left the [tracking] set, once per cycle, at its start and with no
+     * early return in front of it (the last deal leaving is what empties the list). The journal is union-only
+     * otherwise, re-read every cycle and kept on disk, so a restart would not shrink it. Ahead of the directives on
+     * purpose: a cancel that settles an untracked deal's offer joins the baseline in its own cycle ([reportCancelledOfferCodes])
+     * and goes on the next one. Fail-open, like the ledgers beside it: a deal merely absent from one heartbeat is
+     * re-baselined from the backend's own state, at the price of one repeated report.
+     */
+    private suspend fun pruneReported(tracking: List<TrackedDeal>) {
+        val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
+        runCatching { progress.retainReported(trackedIds) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainReported", it.redactedSummary())) }
+    }
+
+    /**
+     * The deal each directive served to this instance was for, as far as this instance has seen it. The stored handled
+     * set keeps only ids, so this is how a handled directive is tied to a deal. Bounded by [pruneHandledDirectives]
+     * and in memory: after a restart an id this instance has not been served again is not tied to any deal.
+     */
+    private val directiveDeals = mutableMapOf<DirectiveId, DealId?>()
+
+    /**
+     * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
+     * [executeDirectives]. Kept: every directive this heartbeat leases (the backend re-serves it until it is
+     * acknowledged), and the ones of a deal still tracked ([directiveDeals]). The set is union-only otherwise.
+     */
+    private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
+        val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
+        heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
+        val keep = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
+        directiveDeals.forEach { (id, deal) -> if (deal != null && deal in trackedIds) keep += id }
+        directiveDeals.keys.retainAll(keep)
+        runCatching { progress.retainHandledDirectives(keep) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainHandledDirectives", it.redactedSummary())) }
     }
 
     /** Watch the tracked deals, report changed raw codes, and submit decisive proofs. Returns (reports, proofs). */

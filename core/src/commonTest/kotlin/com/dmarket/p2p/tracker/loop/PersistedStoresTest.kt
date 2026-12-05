@@ -67,6 +67,26 @@ class PersistedStoresTest {
     }
 
     @Test
+    fun retaining_drops_the_journal_entries_outside_the_set_and_keeps_the_rest_for_a_new_instance() = runTest {
+        val storage = InMemoryDeviceKeyValueStore()
+        PersistedTrackerProgressStore(storage).apply {
+            recordReported(
+                mapOf(
+                    DealId("kept") to ReportedStatus(lastOfferCode = 3),
+                    DealId("gone") to ReportedStatus(lastOfferCode = 9),
+                ),
+            )
+            recordHandledDirectives(setOf(DirectiveId("dir-kept"), DirectiveId("dir-gone")))
+            retainReported(setOf(DealId("kept")))
+            retainHandledDirectives(setOf(DirectiveId("dir-kept")))
+        }
+
+        val reread = PersistedTrackerProgressStore(storage)
+        assertEquals(mapOf(DealId("kept") to ReportedStatus(lastOfferCode = 3)), reread.loadReported())
+        assertEquals(setOf(DirectiveId("dir-kept")), reread.loadHandledDirectives())
+    }
+
+    @Test
     fun every_directive_status_survives_a_new_instance() = runTest {
         val storage = InMemoryDeviceKeyValueStore()
         val outcomes = DirectiveStatus.entries.mapIndexed { i, status ->

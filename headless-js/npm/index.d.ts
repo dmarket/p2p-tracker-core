@@ -203,6 +203,16 @@ export interface TrackerState {
      * `steamProxy: "none"` nothing reaches Steam until a token is pushed with a proxy.
      */
     readonly steamProxyRequired: boolean;
+    /** The tracker's `accountLabel`; `"default"` when the host set none. */
+    readonly accountLabel: string;
+    /** When the current cycle started (the tracker's `nowMs`); `null` between cycles. A cycle that never returns keeps it set. */
+    readonly cycleStartedAtMs: number | null;
+    /** When the last cycle ended, finished or threw; `null` before the first. */
+    readonly lastCycleEndedAtMs: number | null;
+    /** When the driver's next cycle is due; `null` before `start`. */
+    readonly nextCycleDueAtMs: number | null;
+    /** This tracker's requests in the pool, as `proverPoolState` shows them; empty without a pool. */
+    readonly proofs: readonly ProofRequestState[];
 }
 
 /** The options of a Steam token push. */

@@ -186,7 +186,12 @@ class HeadlessFacadeTest {
         val handle = host.tracker()
         val fresh = trackerState(handle)
         val expected = mapOf(
+            "accountLabel" to "string",
             "clockOffsetMs" to "null",
+            "cycleStartedAtMs" to "null",
+            "lastCycleEndedAtMs" to "null",
+            "nextCycleDueAtMs" to "null",
+            "proofs" to "array",
             "clockSkewed" to "boolean",
             "dealDeadlines" to "object",
             "hasTradingApiKey" to "boolean",
@@ -217,6 +222,7 @@ class HeadlessFacadeTest {
         val state = trackerState(handle)
         assertEquals(
             expected + mapOf(
+                "lastCycleEndedAtMs" to "number",
                 "linkedSteamId" to "string",
                 "readySinceMs" to "number",
                 "steamTokenExpiresAtMs" to "number",
