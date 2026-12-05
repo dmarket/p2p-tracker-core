@@ -102,4 +102,21 @@ class TrackerJournalPruningTest {
 
         assertEquals(setOf(DirectiveId("dir-kept")), progress.loadHandledDirectives())
     }
+
+    @Test
+    fun after_a_restart_a_directive_of_a_still_tracked_deal_keeps_its_handled_entry_when_a_heartbeat_does_not_serve_it() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        val directive = Directive(
+            directiveId = DirectiveId("dir-1"),
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("kept"),
+            steamOfferId = OfferId("offer-9"),
+        )
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-1")))
+
+        // A new instance on the same journal: its first heartbeat tracks the deal but does not serve the directive.
+        loop(progress, listOf(deal("kept"))).runOnce()
+
+        assertEquals(setOf(directive.directiveId), progress.loadHandledDirectives(), "the entry of a tracked deal survives the restart")
+    }
 }

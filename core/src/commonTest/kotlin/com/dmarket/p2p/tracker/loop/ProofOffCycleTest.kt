@@ -1,6 +1,7 @@
 package com.dmarket.p2p.tracker.loop
 
 import com.dmarket.p2p.tracker.credential.steam.SteamCredentialProvider
+import com.dmarket.p2p.tracker.engine.ProofIntent
 import com.dmarket.p2p.tracker.engine.ReportedStatus
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
@@ -205,5 +206,36 @@ class ProofOffCycleTest {
         val request = held.requests.single()
         assertEquals(ProofRequestKind.HoldExpiry, request.kind)
         assertEquals(deadline.toEpochMilliseconds(), request.deadlineMs)
+    }
+
+    /** A real store whose accepted-proofs read hands back its snapshot and then lets the test run what the report coroutine would. */
+    private class MidPassStore(private val real: InMemoryTrackerProgressStore) : TrackerProgressStore by real {
+        var afterAcceptedLoad: (suspend () -> Unit)? = null
+
+        override suspend fun loadAcceptedProofs(): Map<ProofIntent, Instant> {
+            val snapshot = real.loadAcceptedProofs()
+            afterAcceptedLoad?.also { afterAcceptedLoad = null }?.invoke()
+            return snapshot
+        }
+    }
+
+    @Test
+    fun a_verdict_that_lands_mid_pass_does_not_get_a_second_proof_request() = runTest {
+        val clock = FakeClock()
+        val held = HeldScheduler()
+        val store = MidPassStore(InMemoryTrackerProgressStore())
+        val loop = loop(marketplace(deal()), held, backgroundScope, clock, progress = store)
+        loop.runOnce()
+        val first = held.requests.single()
+
+        // The next pass loads its snapshots; then the backend's accept for the first request settles before the pass checks.
+        store.afterAcceptedLoad = {
+            val proof = first.session.prove()
+            first.session.onOutcome(ProofOutcome.Proved(proof))
+        }
+        loop.cycle(clock)
+        advanceUntilIdle()
+
+        assertEquals(1, held.requests.size, "the transition the backend just accepted is not proven again")
     }
 }

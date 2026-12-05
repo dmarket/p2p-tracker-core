@@ -3471,6 +3471,9 @@ class TradeTrackerLoop(
      * acknowledged), and the ones of a deal still tracked ([directiveDeals]). The set is union-only otherwise.
      */
     private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
+        // After a restart no id is tied to a deal yet: until a heartbeat has served a directive, nothing says which
+        // stored ids belong to a deal still tracked, so the journal is left alone rather than re-planning them later.
+        if (heartbeat.directives.isEmpty() && !directiveDeals.any { it.value != null }) return
         val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
         heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
         val keep = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
@@ -3642,6 +3645,9 @@ class TradeTrackerLoop(
         // waiting for one. Kept apart from `proofFailed` because they answer different questions: that set
         // is about not advancing a baseline, this one is about whether the backend hears anything at all.
         val proofUnprovable = mutableSetOf<ProofIntent>()
+        // Taken BEFORE the journal loads: a verdict that lands after them clears its slot from `pendingProofs`, but the
+        // snapshots below still say "not accepted", so the check must also see the slot as it was when they were read.
+        val pendingAtLoad = pendingProofs.keys.toSet()
         val acceptedProofs = loadAcceptedProofs(tracking)
         val claimSpent = loadUnprovenClaims(tracking)
         // What earlier refusals taught about each deal's online-decryption budget.
@@ -3678,7 +3684,7 @@ class TradeTrackerLoop(
                 continue
             }
             // Its proof is with the scheduler: the report waits for the verdict, and nothing is asked twice (P4).
-            if (intent in pendingProofs) continue
+            if (intent in pendingProofs || intent in pendingAtLoad) continue
             // Whether this proof is spent at all is [ProofMintPolicy]'s call, not this loop's: four reasons it
             // might not be, in one ordered decision. The ordering is the part that has to be somewhere it can
             // be tested — a spending gate evaluated before a settled backend answer withholds a report for an

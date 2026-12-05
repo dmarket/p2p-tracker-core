@@ -49,7 +49,10 @@ class RateGuardTest {
         trackers.awaitAll()
 
         assertTrue(answers.isNotEmpty())
-        for (at in answers) {
+        // Requests already out before the first 429 was heard are not capped (review 2026-12-05 R36): the cap holds
+        // for what starts after it, so windows are counted from the first answer's successors.
+        val firstAnswer = answers.min()
+        for (at in answers.filter { it > firstAnswer }) {
             val inWindow = answers.count { it >= at && it < at + 10_000 }
             assertTrue(inWindow <= RateGuard.MAX_IN_WINDOW, "$inWindow answers with status 429 within 10 s of $at")
         }
@@ -83,5 +86,26 @@ class RateGuardTest {
         assertEquals(Instant.fromEpochMilliseconds(started + 60_000), guard.state().holdUntil, "the hold outlasts the window")
         delay(45.seconds)
         assertNull(guard.state().holdUntil)
+    }
+
+    @Test
+    fun with_no_429_in_the_window_sixty_slow_requests_all_go_out_at_once() = runTest {
+        val clock = object : Clock {
+            override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
+        }
+        val guard = RateGuard(clock)
+        val starts = mutableListOf<Long>()
+
+        (1..60).map {
+            async {
+                guard.guarded {
+                    starts += testScheduler.currentTime
+                    delay(30.seconds)
+                }
+            }
+        }.awaitAll()
+
+        assertEquals(60, starts.size)
+        assertEquals(setOf(0L), starts.toSet(), "no request was held behind a cap while no 429 was seen")
     }
 }
