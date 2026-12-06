@@ -109,16 +109,22 @@ internal fun proofHostFactory(config: SdkConfig, log: SdkLog, clock: Clock): Nod
     val script = NodeModules.process.argv[1] as String
     val limits = ProverLimits(proofsPerChild = config.prover.proofsPerChild)
     // One pool for the process: its size bounds the prover processes, and the one tracker here is its only account.
-    val pool = ProverPoolHost(
-        script,
-        listOf(PROVER_CHILD_ARG),
-        settings,
-        clock,
-        size = config.prover.maxConcurrency,
-        limits = limits,
-        onLine = log::proverLine,
-        onNotice = log::proverNotice,
-    )
+    // The grant for the confined child is worked out here, from the script: a dependency that is not installed means no proofs.
+    val pool = try {
+        ProverPoolHost(
+            script,
+            listOf(PROVER_CHILD_ARG),
+            settings,
+            clock,
+            size = config.prover.maxConcurrency,
+            limits = limits,
+            onLine = log::proverLine,
+            onNotice = log::proverNotice,
+        )
+    } catch (error: IllegalStateException) {
+        log.error("prover files not found: no proofs will be made", "reason" to error.message)
+        return null
+    }
     return NodeProofHostFactory { onOutcome ->
         PooledProofHost(pool, SDK_ACCOUNT_LABEL, ownsPool = true, onOutcome = onOutcome)
     }

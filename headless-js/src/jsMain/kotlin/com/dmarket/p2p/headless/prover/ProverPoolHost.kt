@@ -75,8 +75,9 @@ internal const val UNKNOWN_PROVER_POOL: String = "unknown prover pool"
  * Single-threaded like the rest of the Node runtime: nothing here suspends between reading and changing its tables.
  *
  * @param confineChildren spawn each child under Node's permission model ([proverPermissionArgs]): it reads only its
- *   script's directory and [ProverSettings.assetsDir], writes nothing and spawns no process. No production path turns
- *   it off.
+ *   script's directory, [ProverSettings.assetsDir] and the package root of each dependency the script imports, writes
+ *   nothing and spawns no process. The grant is worked out here, once: a dependency that is not installed throws
+ *   "prover files not found". No production path turns it off.
  */
 class ProverPoolHost(
     private val script: String,
@@ -119,6 +120,9 @@ class ProverPoolHost(
         var retiring = false
         val idle: Boolean get() = running == null && !retiring && !process.gone
     }
+
+    /** The flags every child starts with, resolved when the pool is made so a broken install fails here, not on a proof. */
+    private val execArgv = if (confineChildren) proverPermissionArgs(script, settings.assetsDir) else emptyList()
 
     /** What a child is told: a confined one reads its assets by their resolved path, the only one it was granted. */
     private val childSettings = if (confineChildren) settings.copy(assetsDir = realPath(settings.assetsDir)) else settings
@@ -298,7 +302,6 @@ class ProverPoolHost(
     }
 
     private fun spawn(waiter: Waiter): PoolChild? {
-        val execArgv = if (confineChildren) proverPermissionArgs(script, settings.assetsDir) else emptyList()
         val entry = if (confineChildren) realPath(script) else script
         val process = try {
             forkProverChild(entry, args, env, execArgv, onLine, onNotice, onExit = ::exited) { pid, text ->
