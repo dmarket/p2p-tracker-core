@@ -37,7 +37,7 @@ GitHub Release.
 
 ### Fixed
 
-- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking.
+- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once none of the deals tracked at the first heartbeat after the restart is tracked any more.
 
 ## [1.6.0-beta] - 2026-12-03
 

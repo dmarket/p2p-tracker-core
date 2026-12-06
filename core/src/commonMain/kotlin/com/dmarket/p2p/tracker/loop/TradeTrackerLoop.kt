@@ -3466,19 +3466,44 @@ class TradeTrackerLoop(
     private val directiveDeals = mutableMapOf<DirectiveId, DealId?>()
 
     /**
+     * What the first heartbeat after load found, kept until it has been used: the deals tracked then and the stored
+     * handled ids no heartbeat had served yet, which are the ones [directiveDeals] cannot tie to a deal. Null before
+     * that heartbeat and again once those ids are settled.
+     */
+    private var restartLeftovers: RestartLeftovers? = null
+    private var restartLeftoversTaken = false
+
+    private class RestartLeftovers(val trackedAtLoad: MutableSet<DealId>, val ids: MutableSet<DirectiveId>)
+
+    /**
      * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
-     * [executeDirectives]. Dropped: only an id this instance has tied to a deal ([directiveDeals]) that is no longer
-     * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged). A stored
-     * id this instance has not been served is kept: after a restart nothing says which deal it belongs to, and
-     * dropping it would plan it again when it is re-served.
+     * [executeDirectives]. Dropped: an id this instance has tied to a deal ([directiveDeals]) that is no longer
+     * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged); and
+     * the ids stored before a restart that no heartbeat has served since, once none of the deals tracked at the first
+     * heartbeat after load is tracked any more. Until then such an id is kept: nothing says which deal it belongs to,
+     * and dropping it would plan it again when it is re-served.
      */
     private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
         val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
         heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
         val leased = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
-        val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toSet()
-        if (gone.isEmpty()) return
+        val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toMutableSet()
         directiveDeals.keys.removeAll(gone)
+        val stored = runCatching { progress.loadHandledDirectives() }.getOrNull()
+        if (!restartLeftoversTaken && stored != null) {
+            restartLeftoversTaken = true
+            restartLeftovers = RestartLeftovers(trackedIds.toMutableSet(), (stored - directiveDeals.keys - gone - leased).toMutableSet())
+        }
+        restartLeftovers?.let { left ->
+            left.ids.removeAll(directiveDeals.keys)
+            left.ids.removeAll(leased)
+            left.trackedAtLoad.removeAll { it !in trackedIds }
+            if (left.trackedAtLoad.isEmpty()) {
+                gone += left.ids
+                restartLeftovers = null
+            }
+        }
+        if (gone.isEmpty() || stored == null) return
         runCatching { progress.retainHandledDirectives(progress.loadHandledDirectives() - gone) }
             .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainHandledDirectives", it.redactedSummary())) }
     }

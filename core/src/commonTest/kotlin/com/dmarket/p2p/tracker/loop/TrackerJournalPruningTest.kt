@@ -177,4 +177,47 @@ class TrackerJournalPruningTest {
             "a stored id this instance has not mapped to a deal is kept, so it is not planned again when re-served",
         )
     }
+
+    @Test
+    fun after_a_restart_a_stored_directive_never_served_again_is_pruned_once_the_deals_tracked_at_load_are_all_gone() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")))
+        val clock = FakeClock()
+        val marketplace =
+            FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("a"), deal("b")), ttlSeconds = 60))
+        val l = TradeTrackerLoop(
+            config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
+            marketplace = marketplace,
+            steamReader = FakeSteamReadClient(),
+            credentials = SteamCredentialProvider(
+                vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
+                scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
+                clock = clock,
+            ),
+            scheduler = FakeScheduler(),
+            clock = clock,
+            deviceId = FakeDeviceIdStore(),
+            progress = progress,
+            directivesEnabled = true,
+        )
+
+        // First heartbeat after the restart: deals a and b are tracked; nothing serves the stored ids.
+        l.runOnce()
+        assertEquals(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")), progress.loadHandledDirectives())
+
+        // One of them leaves, the other is still tracked: the stored ids may still belong to it, so they stay.
+        marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("b"), deal("c")), ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+        assertEquals(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")), progress.loadHandledDirectives(), "b is still tracked")
+
+        // None of the deals tracked at load is tracked any more: the ids nothing served are dropped.
+        marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("c")), ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        assertEquals(emptySet(), progress.loadHandledDirectives(), "stored ids left from before the restart are pruned")
+    }
 }
