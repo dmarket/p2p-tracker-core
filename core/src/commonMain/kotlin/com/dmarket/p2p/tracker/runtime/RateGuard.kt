@@ -24,8 +24,11 @@ data class RateGuardState(
  *
  * It counts the 429 answers of every tracker's DMarket client in a sliding [WINDOW]. Above [HOLD_ABOVE] answers in it,
  * every tracker's requests are held until the longest `Retry-After` seen in the window ([DEFAULT_RETRY_AFTER] for an
- * answer that named none). While the window holds any answer it never lets it exceed [MAX_IN_WINDOW]: a request starts only while the answers
- * in the window plus the requests in flight stay below it, so not even a crowd that all gets 429 can pass it. With no 429 heard, or since one request succeeded, in-flight requests are not capped.
+ * answer that named none). It keeps the answers in the window plus the requests in flight at no more than [MAX_IN_WINDOW]
+ * at every moment: a request starts only while that sum is below it, because any request in flight may still come back
+ * 429. With no 429 in the window, [MAX_IN_WINDOW] requests may be in flight; each 429 in the window takes one place until
+ * it leaves the window. After a hold only as many requests go out as the window leaves room for. There is no other
+ * state: nothing waits for a success.
  *
  * Single-threaded like the rest of the headless runtime; the tracker's calls are suspended, not parallel.
  */
@@ -35,9 +38,6 @@ class RateGuard(private val clock: Clock) {
     private val answers = ArrayDeque<Answer>()
     private var inFlight = 0
     private var holdUntil: Instant? = null
-
-    /** A 429 was heard and no request has succeeded since the window emptied: the cap still stands after a hold ends. */
-    private var throttled = false
 
     /** What the guard holds right now; for the host's health. */
     fun state(): RateGuardState {
@@ -49,10 +49,7 @@ class RateGuard(private val clock: Clock) {
     suspend fun <T> guarded(call: suspend () -> T): T {
         enter()
         try {
-            return call().also {
-                prune(clock.now())
-                if (answers.isEmpty()) throttled = false
-            }
+            return call()
         } catch (e: RateLimitedException) {
             heard(e.retryAfterSeconds)
             throw e
@@ -66,7 +63,7 @@ class RateGuard(private val clock: Clock) {
             val now = clock.now()
             prune(now)
             val wait = holdUntil?.let { it - now }?.takeIf { it > Duration.ZERO }
-                ?: if ((answers.isNotEmpty() || throttled) && answers.size + inFlight >= MAX_IN_WINDOW) untilWindowOpens(now) else null
+                ?: if (answers.size + inFlight >= MAX_IN_WINDOW) untilWindowOpens(now) else null
             if (wait == null) break
             delay(wait)
         }
@@ -79,7 +76,6 @@ class RateGuard(private val clock: Clock) {
 
     private fun heard(retryAfterSeconds: Long?) {
         val now = clock.now()
-        throttled = true
         answers += Answer(now, retryAfterSeconds?.seconds ?: DEFAULT_RETRY_AFTER)
         prune(now)
         if (answers.size > HOLD_ABOVE) {
