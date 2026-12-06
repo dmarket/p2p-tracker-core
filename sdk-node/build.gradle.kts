@@ -59,3 +59,25 @@ tasks
                 "jsBrowserDevelopmentExecutableDistribution",
             )
     }.configureEach { enabled = false }
+
+// The production executable laid out the way an installer lays it out: the bundle in one directory and its `ws`
+// dependency in the `node_modules` next to it. A confined prover child test runs this very file, so the grant the
+// pool works out for a CommonJS executable is exercised against the real thing.
+val proverChildLayout =
+    tasks.register<Sync>("proverChildLayout") {
+        dependsOn("jsProductionExecutableCompileSync", ":kotlinNpmInstall")
+        from(layout.buildDirectory.dir("compileSync/js/main/productionExecutable/kotlin")) { into("app") }
+        from(rootProject.layout.buildDirectory.dir("js/node_modules/ws")) { into("node_modules/ws") }
+        into(layout.buildDirectory.dir("prover-child-layout"))
+    }
+
+tasks.named<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>("jsNodeTest") {
+    dependsOn(proverChildLayout)
+    environment(
+        "SDK_NODE_EXECUTABLE",
+        layout.buildDirectory
+            .file("prover-child-layout/app/dmarket-p2p-tracker-core-sdk-node.js")
+            .get()
+            .asFile.absolutePath,
+    )
+}
