@@ -304,7 +304,11 @@ export declare function createHeadlessTracker(options: HeadlessTrackerOptions): 
  */
 export declare function start(handle: TrackerHandle, options?: { startDelayMs?: number }): void;
 
-/** Runs one cycle now, behind the cycle in flight. */
+/**
+ * Runs one cycle for the host's explicit call; the SDK never calls it. Called before `start`, it is the one way to run
+ * a cycle before start: one cycle now, behind the cycle in flight. Called after `start`, it waits for the
+ * first-cycle slot, then runs behind the cycle in flight.
+ */
 export declare function cycle(handle: TrackerHandle): Promise<void>;
 
 /**
@@ -451,7 +455,7 @@ export declare function steamProxyRequiredCode(): "STEAM_PROXY_REQUIRED";
 /** Under this much token life no create or proof starts. */
 export declare function minWriteTokenLifetimeMs(): number;
 
-/** How far this host's clock may be off DMarket's before `clockSkewed` is set. */
+/** How far this host's clock may be off DMarket's before `clockSkewed` is set: 120 000 ms, two minutes. */
 export declare function maxClockSkewMs(): number;
 
 /** The production notary: `notaryUrl`'s default. */

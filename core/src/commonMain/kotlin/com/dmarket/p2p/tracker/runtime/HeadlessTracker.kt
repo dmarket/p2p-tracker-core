@@ -758,7 +758,7 @@ class HeadlessTracker(
 
         private const val KEY_REFUSED = "DMarket refused the key"
         private const val KEY_ACCOUNT_NOT_LINKED = "the key's DMarket account has no Steam account linked"
-        private const val CLOCK_SKEWED = "DMarket refused its signature, and this host's clock is off DMarket's by more than a minute"
+        private const val CLOCK_SKEWED = "DMarket refused its signature, and this host's clock is off DMarket's by more than two minutes"
         private const val PROXY_UNSUPPORTED = "this host cannot send Steam traffic through a proxy"
         private const val HTTP_FORBIDDEN = 403
     }

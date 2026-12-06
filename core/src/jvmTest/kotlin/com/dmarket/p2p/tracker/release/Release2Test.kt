@@ -125,4 +125,44 @@ class Release2Test {
         }
         assertTrue(create.contains("open", ignoreCase = true), "a label held by an open tracker is refused")
     }
+
+    @Test
+    fun the_2_0_0_entry_lists_the_changes_a_1x_host_sees_and_every_line_has_its_ticket() {
+        val s = section("2.0.0")
+        val changed = s.substringAfter("### Changed", "")
+        assertTrue(changed.isNotEmpty(), "2.0.0 has no Changed section for the 1.x-visible moves")
+        val skew = changed.lines().firstOrNull { it.contains("maxClockSkewMs") }
+        assertTrue(skew != null, "Changed names maxClockSkewMs")
+        for (word in listOf("120", "clockSkewed", "CLOCK_SKEW")) {
+            assertTrue(skew!!.contains(word), "the skew line names $word")
+        }
+        assertTrue(
+            changed.lines().any { it.contains("before `start`") && it.contains("cycle", ignoreCase = true) },
+            "Changed says no cycle runs before start",
+        )
+        val bullets = s.lines().filter { it.startsWith("- ") }
+        val untagged = bullets.filterNot { Regex("""\(DMA-\d+(, DMA-\d+)*\)\.?$""").containsMatchIn(it) }
+        assertTrue(untagged.isEmpty(), "2.0.0 lines without a ticket id: ${untagged.map { it.take(60) }}")
+    }
+
+    @Test
+    fun the_skew_threshold_is_said_as_two_minutes_wherever_it_is_named() {
+        val root = repoFile("CHANGELOG.md").parentFile
+        val tracker = File(root, "core/src/commonMain/kotlin/com/dmarket/p2p/tracker/runtime/HeadlessTracker.kt").readText()
+        val reason = tracker.lines().first { it.contains("val CLOCK_SKEWED") }
+        assertTrue(reason.contains("two minutes") && !reason.contains("a minute"), "push refusal reason: $reason")
+        val health = File(root, "sdk-node/src/commonMain/kotlin/com/dmarket/p2p/sdk/health/Health.kt").readText()
+        val doc = health.lines().first { it.contains("clock is off DMarket's") }
+        assertTrue(doc.contains("two minutes") && !doc.contains("a minute"), "CLOCK_SKEW doc: $doc")
+        assertTrue(commentBefore("export declare function maxClockSkewMs").contains("120 000"), "maxClockSkewMs doc says 120 000")
+    }
+
+    @Test
+    fun cycle_doc_says_when_it_runs_before_and_after_start() {
+        val doc = commentBefore("export declare function cycle(")
+        assertTrue(doc.contains("before `start`"), "cycle doc covers before start")
+        assertTrue(doc.contains("after `start`"), "cycle doc covers after start")
+        assertTrue(doc.contains("first-cycle slot") || doc.contains("first cycle slot"), "after start it waits for the first-cycle slot")
+        assertTrue(doc.contains("never calls", ignoreCase = true), "the SDK never calls it")
+    }
 }

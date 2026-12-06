@@ -32,7 +32,7 @@ enum class ProblemCode(val severity: Severity) {
     /** DMarket refused the pushed key (invalid, revoked or banned). */
     DMARKET_AUTH_FAILED(Severity.DOWN),
 
-    /** The host's clock is off DMarket's by more than a minute: past the signing window every signed call is refused. */
+    /** The host's clock is off DMarket's by more than two minutes: past the signing window every signed call is refused. */
     CLOCK_SKEW(Severity.DOWN),
 
     /** No heartbeat has come back for five minutes: a network error, a timeout or a server error. */
