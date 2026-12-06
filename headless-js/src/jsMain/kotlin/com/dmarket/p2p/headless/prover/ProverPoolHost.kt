@@ -381,7 +381,7 @@ class ProverPoolHost(
                 true,
                 listOf("dealId" to waiter.dealId, "pid" to pid, "reason" to ProverOutput.redact(failure.summary)),
             )
-            backOff(waiter.label, failure)
+            backOff(waiter.label, failure, child.process.endedBySdk)
             if (retryable(failure)) retry(waiter, failure) else finish(waiter, outcome)
         }
         pump()
@@ -398,12 +398,17 @@ class ProverPoolHost(
         if (waiter.failing) queue.markFailing(waiter.label, waiter.dealId, waiter.kind)
     }
 
-    /** One window for the whole pool: the failures of requests that ran together are one. A proxy's is its account's. */
-    private fun backOff(label: String, failure: ProofFailure) {
+    /**
+     * One window for the whole pool: the failures of requests that ran together are one. A proxy's is its account's.
+     * A prover the SDK itself ended ([sdkEnded]: after its `error`, a closed channel, a fork that never started) backs
+     * nothing off: one child's trouble does not pause every account.
+     */
+    private fun backOff(label: String, failure: ProofFailure, sdkEnded: Boolean) {
         val now = clock.now()
         when {
             failure is ProofFailure.ProxyUnreachable -> proxyBackoffs.getOrPut(label) { ProverBackoff() }.failed(failure, now)
             backoff.blocked(now) != null -> Unit
+            failure is ProofFailure.ProverKilled && failure.cause == KillCause.EXITED && sdkEnded -> Unit
             failure is ProofFailure.ProverKilled -> if (failure.cause != KillCause.PROXY_PINNED) backoff.proverKilled(failure, now)
             else -> backoff.failed(failure, now)
         }

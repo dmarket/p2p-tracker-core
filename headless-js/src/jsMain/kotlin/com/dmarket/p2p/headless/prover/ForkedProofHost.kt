@@ -251,9 +251,7 @@ internal suspend fun runProofOnChild(
     // Past the checks above a required proxy is held and the mode is MPC: the child refuses to dial Steam without it.
     val proofSettings = if (proxyRequired && !settings.requireSteamProxy) settings.copy(requireSteamProxy = true) else settings
     val prove = ToChild.Prove(id, proof.request, proof.steamAccessToken, proof.steamSessionId, proofSettings, proof.steamProxy?.url())
-    if (!child.send(ProverIpc.encode(prove))) {
-        return killed(KillCause.EXITED, "the prover's channel was closed")
-    }
+    if (!child.send(ProverIpc.encode(prove))) return channelClosed(child)
     child.served++
     while (true) {
         val left = connected?.let { limits.sessionDeadline - it.elapsedNow() } ?: (connectDeadline - started.elapsedNow())
@@ -284,7 +282,7 @@ internal suspend fun runProofOnChild(
                         } catch (e: Throwable) {
                             ToChild.Headers(id, error = "the upgrade could not be signed: ${e.message ?: "no detail"}")
                         }
-                        if (!child.send(ProverIpc.encode(reply))) return killed(KillCause.EXITED, "the prover's channel was closed")
+                        if (!child.send(ProverIpc.encode(reply))) return channelClosed(child)
                     }
                     is FromChild.Proved -> return HostedProofOutcome.Proved(message.presentation)
                     is FromChild.Failed -> return HostedProofOutcome.Failed(message.failure)
@@ -292,6 +290,12 @@ internal suspend fun runProofOnChild(
             }
         }
     }
+}
+
+/** A child whose channel is gone can neither hear nor answer: the SDK ends it, so this failure backs nothing off. */
+private fun channelClosed(child: ForkedChild): HostedProofOutcome {
+    child.kill()
+    return killed(KillCause.EXITED, "the prover's channel was closed")
 }
 
 private fun killed(cause: KillCause, detail: String?) = HostedProofOutcome.Failed(ProofFailure.ProverKilled(cause, detail))
@@ -363,6 +367,14 @@ internal class ForkedChild(
     /** Killed because a first proxy was pushed while it proved directly ([ForkedProofHost.steamProxyChanged]). */
     var cutForProxy = false
     private var killedBySdk = false
+    private var failedToStart = false
+
+    /**
+     * Whether the SDK, not the child, ended it: it killed the child (after an `error`, a closed channel, a stop or a
+     * cancel) or the process never started. Such an end says nothing about the notary or the machine, so it backs no
+     * proof off.
+     */
+    val endedBySdk: Boolean get() = killedBySdk || failedToStart
 
     init {
         process.on("message") { message: dynamic ->
@@ -381,6 +393,7 @@ internal class ForkedChild(
             onNotice("prover failed", true, listOf("pid" to pid, "error" to detail))
             if (process.pid == null || process.exitCode != null || process.signalCode != null) {
                 // A fork that failed to start (or is already over) emits `error` and no `exit`: it is gone now.
+                failedToStart = process.pid == null
                 finish((process.exitCode as? Number)?.toInt(), process.signalCode as? String, error = detail)
             } else {
                 // `exit` follows an `error` on a live process only once it is killed: kill it now.

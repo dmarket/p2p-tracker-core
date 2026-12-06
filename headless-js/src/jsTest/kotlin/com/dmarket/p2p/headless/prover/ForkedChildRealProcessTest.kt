@@ -131,7 +131,8 @@ class ForkedChildRealProcessTest {
             )
 
             val failure = assertIs<ProofFailure.ProverKilled>(assertIs<HostedProofOutcome.Failed>(outcome).failure)
-            assertEquals(KillCause.EXITED, failure.cause, "an SDK kill must not start the pool-wide proverKilled backoff")
+            assertEquals(KillCause.EXITED, failure.cause, "a child the SDK killed after an error fails as exited")
+            assertTrue(child.endedBySdk, "the pool starts no backoff only for a child that is marked as ended by the SDK")
         }
     }
 
