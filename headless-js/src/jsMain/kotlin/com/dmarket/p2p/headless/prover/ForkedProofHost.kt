@@ -325,9 +325,9 @@ private fun Map<String, String>.toJsObject(): dynamic {
 internal sealed interface ChildEvent {
     data class Message(val text: String) : ChildEvent
 
-    data class Exited(val code: Int?, val signal: String?, val error: String? = null) : ChildEvent {
+    data class Exited(val code: Int?, val signal: String?, val error: String? = null, val killedBySdk: Boolean = false) : ChildEvent {
         /** A `SIGKILL` the SDK did not send is the kernel's out-of-memory kill; anything else ended it otherwise. */
-        fun cause(): KillCause = if (signal == "SIGKILL") KillCause.OUT_OF_MEMORY else KillCause.EXITED
+        fun cause(): KillCause = if (signal == "SIGKILL" && !killedBySdk) KillCause.OUT_OF_MEMORY else KillCause.EXITED
 
         fun detail(): String = error ?: signal?.let { "signal $it" } ?: "exit code $code"
     }
@@ -373,32 +373,43 @@ internal class ForkedChild(
             }
         }
         process.on("exit") { code: dynamic, signal: dynamic ->
-            gone = true
-            val exit = ChildEvent.Exited((code as? Number)?.toInt(), signal as? String)
-            onNotice(
-                "prover exited",
-                false,
-                listOf(
-                    "pid" to pid,
-                    "code" to exit.code?.toString(),
-                    "signal" to exit.signal,
-                    "killedBySdk" to killedBySdk.toString(),
-                ),
-            )
-            events.trySend(exit)
-            exited.complete(Unit)
-            onExit(this)
+            finish((code as? Number)?.toInt(), signal as? String, error = null)
         }
         process.on("error") { error: dynamic ->
-            // `exit` may or may not follow an `error`: kill the process now, and leave the pool only on `exit`.
-            if (!gone) {
+            val detail = error?.message?.toString() ?: "no detail"
+            if (gone) return@on
+            onNotice("prover failed", true, listOf("pid" to pid, "error" to detail))
+            if (process.pid == null || process.exitCode != null || process.signalCode != null) {
+                // A fork that failed to start (or is already over) emits `error` and no `exit`: it is gone now.
+                finish((process.exitCode as? Number)?.toInt(), process.signalCode as? String, error = detail)
+            } else {
+                // `exit` follows an `error` on a live process only once it is killed: kill it now.
                 killedBySdk = true
                 runCatching { process.kill("SIGKILL") }
-                onNotice("prover failed", true, listOf("pid" to pid, "error" to (error?.message?.toString() ?: "no detail")))
             }
         }
         pipe(process.stdout, "stdout")
         pipe(process.stderr, "stderr")
+    }
+
+    /** Ends the child once, whichever of `exit` and `error` says so first: frees its slot, tells its proof, calls `onExit`. */
+    private fun finish(code: Int?, signal: String?, error: String?) {
+        if (gone) return
+        gone = true
+        val exit = ChildEvent.Exited(code, signal, error, killedBySdk)
+        onNotice(
+            "prover exited",
+            false,
+            listOf(
+                "pid" to pid,
+                "code" to exit.code?.toString(),
+                "signal" to exit.signal,
+                "killedBySdk" to killedBySdk.toString(),
+            ),
+        )
+        events.trySend(exit)
+        exited.complete(Unit)
+        onExit(this)
     }
 
     /** Sends [text] over IPC; `false` when the channel is gone. */
