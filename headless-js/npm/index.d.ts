@@ -327,8 +327,8 @@ export interface TradingApiKeyPushOptions {
 
 /**
  * Checks a Trading API key pair (hex) with DMarket, signed with the key itself, and holds nothing. `refused`: DMarket
- * refused the key (its reason, never the key); `unreachable`: DMarket could not be reached or answered 5xx or 429;
- * `clockSkew`: the signature was refused while this host's clock is off. `linkedSteamId` is `null` when the key's
+ * refused the key (its reason, never the key); `unreachable`: DMarket could not be reached, answered 5xx or 429, or
+ * the edge in front of it answered a non-JSON error page; `clockSkew`: the signature was refused while this host's clock is off. `linkedSteamId` is `null` when the key's
  * account links no Steam account. Never rejects for a DMarket answer; rejects only on a malformed key, with an `Error`
  * naming the rule and never the value.
  */

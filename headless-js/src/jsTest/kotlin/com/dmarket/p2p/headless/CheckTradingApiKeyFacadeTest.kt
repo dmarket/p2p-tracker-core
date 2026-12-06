@@ -125,6 +125,27 @@ class CheckTradingApiKeyFacadeTest {
     }
 
     @Test
+    fun a_non_json_4xx_from_the_edge_is_unreachable_never_a_rejection() = runTest {
+        val edgePage = "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body><center><h1>403 Forbidden</h1></center></body></html>"
+        for (body in listOf(edgePage, "")) {
+            stub(403, body) { server ->
+                val result = check(server.base)
+                assertEquals(mapOf("type" to "string"), shapeOf(result), "body $body")
+                assertEquals("unreachable", result.type, "body $body")
+            }
+        }
+    }
+
+    @Test
+    fun a_json_4xx_from_dmarket_is_refused() = runTest {
+        stub(403, """{"code":"Forbidden","message":"Forbidden"}""") { server ->
+            val result = check(server.base)
+            assertEquals("refused", result.type)
+            assertNoSecret(json(result))
+        }
+    }
+
+    @Test
     fun a_refused_connection_is_unreachable() = runTest {
         val server = LoopbackServer.start { 200 to "{}" }
         val base = server.base
