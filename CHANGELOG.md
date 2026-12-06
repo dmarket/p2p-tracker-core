@@ -29,6 +29,13 @@ GitHub Release.
 - Headless: `createHeadlessTracker({accountLabel})` names a tracker in pool state, events and lines (1 to 64 of `[A-Za-z0-9._-]`, `"default"` when unset), and `createHeadlessTracker({startDelayMs})` delays the first cycle after `start` (0 by default) (DMA-1083).
 - Headless: `setSteamWrites(handle, enabled)` switches Steam writes (create and cancel offers) of a running tracker on or off without stopping it (DMA-1083).
 - Headless: each proof's Steam leg goes through the requesting tracker's own Steam proxy only, never another tracker's or a process-wide proxy variable, and a proxy whose host resolves to a loopback, link-local or cloud-metadata address is refused as `STEAM_PROXY_UNREACHABLE` (DMA-1083).
+- Headless: `checkTradingApiKey` checks a DMarket trading key without holding it, and `pushTradingApiKey` takes `options.checked` to hold a key that was checked that way without a second DMarket check (without it, unchanged from 1.x) (DMA-1083).
+- Headless: `pushSteamProxy(handle, proxy)` replaces the Steam proxy of a tracker that holds a token, keeping the token; with no token held it resolves `invalid` and changes nothing (DMA-1083).
+- Headless: the edge rate guard: `createRateGuard` builds the process's rate guard, `rateGuardState` reads it, and `createHeadlessTracker({rateGuard})` hands it to a tracker (`RateGuardHandle`, `RateGuardState`) (DMA-1083).
+- Headless: `accountLabel` must be unique per pool, and a tracker's `notaryUrl` must equal the pool's; a tracker that breaks either is refused (DMA-1083).
+- Headless: a proxy set for the whole process (`HTTP_PROXY`, `HTTPS_PROXY` and the like) is never used for Steam; only the tracker's own proxy is. The per-account Proxy pin of 1.1.0-beta is replaced by the process-wide `steam.proxyRequired` setting, which the SDK applies to every tracker (DMA-1083).
+- A Management secret weaker than 256 bits now refuses the start; a secret made as the 1.x README says, `openssl rand -hex 32`, passes (DMA-1083).
+- A container whose one account is offline is no longer reported unhealthy; a container with no account yet still passes the liveness check (DMA-1083).
 
 ### Fixed
 

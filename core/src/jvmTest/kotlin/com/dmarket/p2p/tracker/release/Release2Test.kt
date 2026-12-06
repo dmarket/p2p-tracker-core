@@ -63,4 +63,26 @@ class Release2Test {
         assertTrue(s.contains("off the cycle", ignoreCase = true), "proofs run off the cycle is listed")
         assertTrue(s.contains("cancel", ignoreCase = true), "stop cancels proofs is listed")
     }
+
+    @Test
+    fun the_2_0_0_entry_lists_the_review_fix_surface_and_the_ac_22_notes() {
+        val s = section("2.0.0")
+        val required = listOf(
+            "checkTradingApiKey",
+            "options.checked",
+            "pushSteamProxy",
+            "createRateGuard",
+            "rateGuardState",
+            "rateGuard", // the createHeadlessTracker option
+            "notaryUrl", // a tracker's must equal the pool's
+            "steam.proxyRequired", // replaces 1.1.0-beta's per-account Proxy pin
+            "256 bits", // weaker Management secret refuses the start
+            "openssl rand -hex 32",
+        )
+        val missing = required.filterNot { s.contains(it) }
+        assertTrue(missing.isEmpty(), "2.0.0 entry does not mention: $missing")
+        assertTrue(Regex("""accountLabel[^\n]*unique""", RegexOption.IGNORE_CASE).containsMatchIn(s), "accountLabel unique per pool")
+        assertTrue(s.contains("unhealthy", ignoreCase = true), "an offline account no longer reports the container unhealthy")
+        assertTrue(s.contains("Proxy pin", ignoreCase = true), "the 1.1.0-beta Proxy pin replacement is named")
+    }
 }
