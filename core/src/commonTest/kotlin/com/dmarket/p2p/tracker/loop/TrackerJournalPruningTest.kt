@@ -24,6 +24,7 @@ import com.dmarket.p2p.tracker.support.fakeSteamCredential
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * `tracker_reported` and `tracker_handled_directives` are journals of the deals the backend still tracks: a cycle
@@ -72,19 +73,26 @@ class TrackerJournalPruningTest {
     @Test
     fun handled_directives_of_deals_that_left_the_tracked_set_leave_the_journal_and_a_tracked_deals_stay() = runTest {
         val progress = InMemoryTrackerProgressStore()
-        val kept = Directive(
-            directiveId = DirectiveId("dir-kept"),
+        fun directive(id: String, deal: String) = Directive(
+            directiveId = DirectiveId(id),
             action = DirectiveAction.CANCEL_OFFER,
-            dealId = DealId("kept"),
+            dealId = DealId(deal),
             steamOfferId = OfferId("offer-9"),
         )
-        progress.recordHandledDirectives(setOf(DirectiveId("dir-kept"), DirectiveId("dir-gone-1"), DirectiveId("dir-gone-2")))
+        val kept = directive("dir-kept", "kept")
+        val served = listOf(kept, directive("dir-gone-1", "gone-1"), directive("dir-gone-2", "gone-2"))
+        progress.recordHandledDirectives(served.mapTo(HashSet()) { it.directiveId })
         val clock = FakeClock()
+        val marketplace = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(
+                activeTracking = listOf(deal("kept"), deal("gone-1"), deal("gone-2")),
+                directives = served,
+                ttlSeconds = 60,
+            ),
+        )
         val l = TradeTrackerLoop(
             config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
-            marketplace = FakeMarketplaceClient(
-                heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("kept")), directives = listOf(kept), ttlSeconds = 60),
-            ),
+            marketplace = marketplace,
             steamReader = FakeSteamReadClient(),
             credentials = SteamCredentialProvider(
                 vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
@@ -98,6 +106,14 @@ class TrackerJournalPruningTest {
             directivesEnabled = true,
         )
 
+        // This instance is served all three, each tied to its deal, while all three are tracked.
+        l.runOnce()
+        assertEquals(served.mapTo(HashSet()) { it.directiveId }, progress.loadHandledDirectives())
+
+        // Then two of the deals leave the tracked set.
+        marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("kept")), directives = listOf(kept), ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
         l.runOnce()
 
         assertEquals(setOf(DirectiveId("dir-kept")), progress.loadHandledDirectives())
@@ -118,5 +134,47 @@ class TrackerJournalPruningTest {
         loop(progress, listOf(deal("kept"))).runOnce()
 
         assertEquals(setOf(directive.directiveId), progress.loadHandledDirectives(), "the entry of a tracked deal survives the restart")
+    }
+
+    @Test
+    fun after_a_restart_a_stored_directive_of_a_tracked_deal_survives_a_first_heartbeat_that_serves_another_directive() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-stored")))
+        val served = Directive(
+            directiveId = DirectiveId("dir-served"),
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("other"),
+            steamOfferId = OfferId("offer-9"),
+        )
+        val clock = FakeClock()
+        val l = TradeTrackerLoop(
+            config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
+            marketplace = FakeMarketplaceClient(
+                heartbeatResponse = HeartbeatResponse(
+                    activeTracking = listOf(deal("kept"), deal("other")),
+                    directives = listOf(served),
+                    ttlSeconds = 60,
+                ),
+            ),
+            steamReader = FakeSteamReadClient(),
+            credentials = SteamCredentialProvider(
+                vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
+                scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
+                clock = clock,
+            ),
+            scheduler = FakeScheduler(),
+            clock = clock,
+            deviceId = FakeDeviceIdStore(),
+            progress = progress,
+            directivesEnabled = true,
+        )
+
+        l.runOnce()
+
+        assertEquals(
+            true,
+            DirectiveId("dir-stored") in progress.loadHandledDirectives(),
+            "a stored id this instance has not mapped to a deal is kept, so it is not planned again when re-served",
+        )
     }
 }

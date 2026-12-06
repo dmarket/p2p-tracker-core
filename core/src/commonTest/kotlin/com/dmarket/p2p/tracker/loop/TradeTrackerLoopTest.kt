@@ -3827,6 +3827,26 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_proof_that_never_started_after_a_long_wait_does_not_arm_the_breaker() = runTest {
+        // The request waited for a slot (or the notary backoff) and ended without a grant: refused at the grant, or
+        // dropped when the pool closed. The wait is not the prover's own run, so it never counts (P13).
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.NotStarted("the proof request was cancelled"))
+            onProve = { clock.advance(10.minutes) }
+        }
+        val events = RecordingEventObserver()
+
+        // The cadence outlasts the wait, so it is the breaker alone that could skip the deals behind the first.
+        val marketplace = threeProofDeals().apply { heartbeatResponse = heartbeatResponse.copy(ttlSeconds = 3600) }
+
+        threeProofLoop(notary, clock, events = events, marketplace = marketplace).runOnce()
+
+        assertEquals(3, notary.proven.size, "waiting must not park the deals behind it")
+        assertTrue(parkedSuppressions(events).isEmpty(), "nothing should have been parked")
+    }
+
+    @Test
     fun slow_failures_still_arm_the_breaker() = runTest {
         // The counterpart that keeps the breaker meaningful: a failure that consumed real prover time (the
         // wedge takes 30-75 s) counts, exactly as before the floor existed.

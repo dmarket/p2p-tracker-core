@@ -3467,19 +3467,19 @@ class TradeTrackerLoop(
 
     /**
      * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
-     * [executeDirectives]. Kept: every directive this heartbeat leases (the backend re-serves it until it is
-     * acknowledged), and the ones of a deal still tracked ([directiveDeals]). The set is union-only otherwise.
+     * [executeDirectives]. Dropped: only an id this instance has tied to a deal ([directiveDeals]) that is no longer
+     * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged). A stored
+     * id this instance has not been served is kept: after a restart nothing says which deal it belongs to, and
+     * dropping it would plan it again when it is re-served.
      */
     private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
-        // After a restart no id is tied to a deal yet: until a heartbeat has served a directive, nothing says which
-        // stored ids belong to a deal still tracked, so the journal is left alone rather than re-planning them later.
-        if (heartbeat.directives.isEmpty() && !directiveDeals.any { it.value != null }) return
         val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
         heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
-        val keep = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
-        directiveDeals.forEach { (id, deal) -> if (deal != null && deal in trackedIds) keep += id }
-        directiveDeals.keys.retainAll(keep)
-        runCatching { progress.retainHandledDirectives(keep) }
+        val leased = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
+        val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toSet()
+        if (gone.isEmpty()) return
+        directiveDeals.keys.removeAll(gone)
+        runCatching { progress.retainHandledDirectives(progress.loadHandledDirectives() - gone) }
             .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainHandledDirectives", it.redactedSummary())) }
     }
 
@@ -3522,6 +3522,9 @@ class TradeTrackerLoop(
         // never uses, and it must not sit behind the empty-plan return, which is *precisely* the state a
         // demand exists in. It runs before the transition intents for the same reason: a mark is a payout on a
         // ~2-minute clock, while a transition's report is re-detected next cycle.
+        // Taken BEFORE the journal loads, like [pendingAtLoad] on the intent path: a verdict that lands after the read
+        // clears its slot from `pendingProofs`, but the snapshot below still predates it.
+        val demandedAtLoad = pendingProofs.keys.toSet()
         val freshProgress = loadFreshProofProgress(tracking)
         val freshness = ProofFreshness.due(tracking, freshProgress)
         // Read only when something is actually going to mint — see the note at the intent-path read below for
@@ -3535,7 +3538,7 @@ class TradeTrackerLoop(
         }
         for (demand in freshness.demands) {
             // Its proof is with the scheduler: nothing to ask again, and nothing new to say.
-            if (demand in pendingProofs) continue
+            if (demand in pendingProofs || demand in demandedAtLoad) continue
             emit(LifecycleEvent.FreshProofDemanded(demand.dealId.value, demand.tradeId.value, demand.proveAfter.toString()))
             val now = clock.now()
             val standing = freshProgress[demand.dealId]
@@ -4303,7 +4306,10 @@ class TradeTrackerLoop(
             val hosted = (failure as? HostedProofException)?.failure
             val proxyDown = hosted is ProofFailure.ProxyUnreachable
             val proxyCut = hosted is ProofFailure.ProverKilled && hosted.cause == KillCause.PROXY_PINNED
-            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut) {
+            // A request that never started waited, it did not prove: refused at the grant or dropped at close, its clock
+            // began at the wait. Waiting never counts toward the breaker.
+            val neverStarted = hosted is ProofFailure.NotStarted
+            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut && !neverStarted) {
                 notaryThrottle.onResult(generated = false, now = clock.now())
             }
             // A refusal that names the online budget it needed is the one failure on this path that teaches

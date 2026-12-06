@@ -113,14 +113,15 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
 
     /** Running and failing requests, then the queued ones in grant order. */
     fun requests(): List<ProofRequest> {
-        val running = entries.filter { it.state == ProofState.Proving }.size
+        // A failing request is granted before any queued one (its deadline has passed), so it is ahead like a running one.
+        val ahead = entries.count { it.state != ProofState.Queued }
         val held = entries.filter { it.state != ProofState.Queued }.sortedBy { it.arrival }
         val queued = queuedInGrantOrder()
         val now = nowMs()
         val median = recentProofDurationMs
         return held.map { it.toRequest(null, null, false) } + queued.mapIndexed { index, entry ->
             val position = index + 1
-            val predicted = median?.let { now + ((running + position - 1) / poolSize + 1) * it }
+            val predicted = median?.let { now + ((ahead + position - 1) / poolSize + 1) * it }
             entry.toRequest(position, predicted, atRisk(entry, predicted))
         }
     }

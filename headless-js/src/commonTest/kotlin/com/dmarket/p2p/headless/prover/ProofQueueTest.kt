@@ -220,4 +220,20 @@ class ProofQueueTest {
         assertEquals((6L..25L).toList(), q.recentDurationsMs)
         assertEquals(15L, q.recentProofDurationMs) // median of 6..25
     }
+
+    @Test
+    fun failingRequestsAreCountedAheadOfTheQueuedOnes() {
+        val q = queue(poolSize = 1)
+        q.learn(10 * minute)
+        q.status("a", "f1", 100 * hour)
+        q.status("a", "f2", 101 * hour)
+        for (i in 1..3) q.status("a", "q$i", (110 + i) * hour)
+        q.markFailing("a", "f1", ProofKind.Status)
+        q.markFailing("a", "f2", ProofKind.Status)
+        val queued = q.requests().filter { it.state == ProofState.Queued }.associateBy { it.dealId }
+        // Both failing requests are granted first, so the first queued one finishes after them.
+        assertEquals(now + 3 * 10 * minute, queued.getValue("q1").predictedFinishMs)
+        assertEquals(now + 4 * 10 * minute, queued.getValue("q2").predictedFinishMs)
+        assertEquals(now + 5 * 10 * minute, queued.getValue("q3").predictedFinishMs)
+    }
 }
