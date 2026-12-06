@@ -88,7 +88,7 @@ class SurfaceContractTest {
         assertEquals("STEAM_PROXY_LOCKED", entry.steamProxyLockedCode())
         assertEquals("STEAM_PROXY_REQUIRED", entry.steamProxyRequiredCode())
         assertEquals(1_800_000.0, entry.minWriteTokenLifetimeMs())
-        assertEquals(60_000.0, entry.maxClockSkewMs())
+        assertEquals(120_000.0, entry.maxClockSkewMs())
         assertEquals("wss://api.dmarket.com/provenance/v1/", entry.defaultNotaryUrl())
         assertEquals("https://api.dmarket.com", entry.defaultBaseUrl())
         assertEquals(headlessVersion(), entry.headlessVersion())

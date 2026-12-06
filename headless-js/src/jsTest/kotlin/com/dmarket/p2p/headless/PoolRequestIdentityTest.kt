@@ -138,4 +138,24 @@ class PoolRequestIdentityTest {
         val cancelled = events.filter { it.event == "ProofCancelled" && it.accountLabel == "second" }
         assertEquals(setOf("deal-early", "deal-late"), cancelled.map { it.dealId as String }.toSet())
     }
+
+    @Test
+    fun a_backend_mark_waits_in_the_pool_as_a_hold_expiry_request_with_the_deals_deadline() = runTest {
+        val pool = busyPool()
+        val marked = """{"activeTracking":[{"dealId":"deal-hold","steamOfferId":"555","watch":["GetTradeStatus"],
+            "proofRequired":true,"role":"seller","deadlineTime":"2026-06-16T13:00:00Z","steamTradeId":"744935517744884653",
+            "proveAfter":"2020-01-01T00:00:00Z"}],"directives":[],"ttlSeconds":100,"linkedSteamId":"$STEAM_ID"}"""
+        val second = tracker(marked, "second", pool)
+
+        cycle(second).catch { }
+        waitFor { queuedOf(pool, "second").any { it.kind == "hold_expiry" } }
+
+        val request = queuedOf(pool, "second").single { it.kind == "hold_expiry" }
+        assertEquals("deal-hold", request.dealId as String)
+        assertEquals(
+            "2026-06-16T13:00:00Z",
+            kotlin.time.Instant.fromEpochMilliseconds((request.deadlineMs as Double).toLong()).toString(),
+            "the deal's own deadline",
+        )
+    }
 }

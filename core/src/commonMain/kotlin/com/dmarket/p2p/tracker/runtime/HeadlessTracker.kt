@@ -733,10 +733,10 @@ class HeadlessTracker(
         val IDLE_RECHECK: Duration = 30.seconds
 
         /**
-         * How far this host's clock may be off DMarket's before it is reported. The gateway accepts a signature made
-         * within two minutes of its own clock; this leaves room for the reply's own transit.
+         * How far this host's clock may be off DMarket's before it is reported: the window inside which the gateway
+         * accepts a signature, so a clock past it is the reason every signature is refused.
          */
-        val MAX_CLOCK_SKEW: Duration = 60.seconds
+        val MAX_CLOCK_SKEW: Duration = 120.seconds
 
         /**
          * How long after a create Steam did not answer its offer may still be missing from the sent offers before

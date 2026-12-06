@@ -2,15 +2,22 @@ package com.dmarket.p2p.headless
 
 import com.dmarket.p2p.headless.node.LoopbackServer
 import com.dmarket.p2p.headless.node.createServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
 import kotlin.js.Promise
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * `checkTradingApiKey` and `pushTradingApiKey(..., {checked})` as a host sees them (public-api.md 1b, 2), against a
@@ -113,6 +120,47 @@ class CheckTradingApiKeyFacadeTest {
         }
     }
 
+    /** A 401 whose `Date` is [offsetSeconds] ahead of the local clock now. */
+    private suspend fun checkWithDateOffset(offsetSeconds: Int): dynamic {
+        val server = createServer { request, response ->
+            request.on("data") { _: dynamic -> }
+            request.on("end") {
+                val headers: dynamic = js("({'content-type': 'application/json'})")
+                headers["date"] = js("new Date(Date.now() + offsetSeconds * 1000).toUTCString()")
+                response.writeHead(401, headers)
+                response.end("""{"code":"Unauthorized"}""")
+            }
+        }
+        suspendCancellableCoroutine { continuation -> server.listen(0, "127.0.0.1") { continuation.resume(Unit) } }
+        try {
+            return check("http://127.0.0.1:${server.address().port}")
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun a_401_with_a_date_90_seconds_off_is_refused_not_clock_skew() = runTest {
+        assertEquals("refused", checkWithDateOffset(90).type)
+        assertEquals("refused", checkWithDateOffset(-90).type)
+    }
+
+    @Test
+    fun a_401_with_a_date_130_seconds_off_is_clock_skew() = runTest {
+        assertEquals("clockSkew", checkWithDateOffset(130).type)
+        assertEquals("clockSkew", checkWithDateOffset(-130).type)
+    }
+
+    @Test
+    fun a_json_400_of_2_kib_is_refused_whatever_its_length() = runTest {
+        val long = """{"code":"BadRequest","message":"${"x".repeat(2048)}"}"""
+        stub(400, long) { server ->
+            val result = check(server.base)
+            assertEquals("refused", result.type)
+            assertNoSecret(json(result))
+        }
+    }
+
     @Test
     fun a_5xx_or_429_is_unreachable_never_a_rejection() = runTest {
         for (status in listOf(500, 503, 522, 429)) {
@@ -128,10 +176,22 @@ class CheckTradingApiKeyFacadeTest {
     fun a_non_json_4xx_from_the_edge_is_unreachable_never_a_rejection() = runTest {
         val edgePage = "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body><center><h1>403 Forbidden</h1></center></body></html>"
         for (body in listOf(edgePage, "")) {
-            stub(403, body) { server ->
-                val result = check(server.base)
+            val server = createServer { request, response ->
+                request.on("data") { _: dynamic -> }
+                request.on("end") {
+                    // The edge says what it sends: an HTML page, or nothing declared at all.
+                    val headers: dynamic = if (body.isEmpty()) js("({})") else js("({'content-type': 'text/html'})")
+                    response.writeHead(403, headers)
+                    response.end(body)
+                }
+            }
+            suspendCancellableCoroutine { continuation -> server.listen(0, "127.0.0.1") { continuation.resume(Unit) } }
+            try {
+                val result = check("http://127.0.0.1:${server.address().port}")
                 assertEquals(mapOf("type" to "string"), shapeOf(result), "body $body")
                 assertEquals("unreachable", result.type, "body $body")
+            } finally {
+                server.close()
             }
         }
     }
@@ -155,12 +215,33 @@ class CheckTradingApiKeyFacadeTest {
 
     @Test
     fun a_check_goes_through_the_given_rate_guard() = runTest {
-        stub(200, """{"id":"$dmarketId","steamAccount":{"steamId":"$STEAM_ID"}}""") { server ->
+        val gate = CompletableDeferred<Unit>()
+        var arrived = false
+        val server = createServer { request, response ->
+            request.on("data") { _: dynamic -> }
+            request.on("end") {
+                arrived = true
+                gate.invokeOnCompletion {
+                    val headers: dynamic = js("({'content-type': 'application/json'})")
+                    response.writeHead(200, headers)
+                    response.end("""{"id":"$dmarketId","steamAccount":{"steamId":"$STEAM_ID"}}""")
+                }
+            }
+        }
+        suspendCancellableCoroutine { continuation -> server.listen(0, "127.0.0.1") { continuation.resume(Unit) } }
+        try {
             val guard = createRateGuard()
-            val o = options(server.base)
+            val o = options("http://127.0.0.1:${server.address().port}")
             o.rateGuard = guard
-            assertEquals("ok", checkTradingApiKey(PUBLIC_KEY, SECRET_SEED, o).await().type)
-            assertEquals(1, server.seen.size)
+            val pending = checkTradingApiKey(PUBLIC_KEY, SECRET_SEED, o)
+            withContext(Dispatchers.Default) { withTimeout(10.seconds) { while (!arrived) delay(10.milliseconds) } }
+            assertEquals(1, rateGuardState(guard).inFlight, "the check counts as in flight in the guard it was given")
+            gate.complete(Unit)
+            assertEquals("ok", pending.await().type)
+            assertEquals(0, rateGuardState(guard).inFlight)
+        } finally {
+            gate.complete(Unit)
+            server.close()
         }
     }
 
@@ -184,12 +265,16 @@ class CheckTradingApiKeyFacadeTest {
         val first = pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED, opts).await()
         assertEquals(listOf("held", PUBLIC_KEY, "REPLACED"), listOf(first.type, first.publicKey, first.change))
         assertEquals(true, trackerState(handle).hasTradingApiKey)
+        assertEquals("held", pushSteamToken(handle, steamToken()).await().type)
         assertEquals("SAME", pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED, opts).await().change)
 
+        // A token is held now: an unchecked rotation would ask DMarket whose account the new key is; a checked one must not.
+        val before = host.backend.requested.toList()
         val rotated = pushTradingApiKey(handle, OTHER_PUBLIC_KEY, OTHER_SECRET_SEED, opts).await()
         assertEquals("held", rotated.type)
         assertTrue(rotated.change in listOf("REPLACED", "ROTATED"), "a different checked key replaces the held one: ${rotated.change}")
-        assertEquals(emptyList(), host.backend.requested, "a checked key is not checked again")
+        assertEquals(before, host.backend.requested, "a checked key is not checked again")
+        assertEquals(true, trackerState(handle).hasTradingApiKey)
     }
 
     @Test

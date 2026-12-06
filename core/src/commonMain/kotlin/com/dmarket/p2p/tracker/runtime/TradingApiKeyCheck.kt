@@ -1,7 +1,6 @@
 package com.dmarket.p2p.tracker.runtime
 
 import com.dmarket.p2p.tracker.client.HttpStatusException
-import com.dmarket.p2p.tracker.client.captureErrorBody
 import com.dmarket.p2p.tracker.client.marketplace.MarketplaceRequest
 import com.dmarket.p2p.tracker.client.marketplace.RateLimitedException
 import com.dmarket.p2p.tracker.client.marketplace.TradingApiAuthenticator
@@ -14,6 +13,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.fromHttpToGmtDate
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,7 +43,6 @@ private const val USER_PATH = "/account/v1/user"
 private const val HTTP_UNAUTHORIZED = 401
 private const val HTTP_TOO_MANY_REQUESTS = 429
 private const val HTTP_SERVER_ERROR = 500
-private const val ERROR_BODY_MAX = 512
 
 /**
  * Checks a Trading API key with DMarket on its own, holding nothing: `GET /account/v1/user` signed with the key
@@ -76,7 +75,6 @@ suspend fun checkTradingApiKey(
         try {
             httpClient.get("$baseUrl$USER_PATH") {
                 headers.forEach { (name, value) -> header(name, value) }
-                captureErrorBody(ERROR_BODY_MAX)
             }.bodyAsText()
         } catch (e: HttpStatusException) {
             if (e.statusCode == HTTP_TOO_MANY_REQUESTS) throw RateLimitedException(e.retryAfterSeconds)
@@ -94,7 +92,7 @@ suspend fun checkTradingApiKey(
             e.statusCode == HTTP_UNAUTHORIZED && clockOff(e.serverDate, clock) -> TradingApiKeyCheck.ClockSkew
             e.statusCode >= HTTP_SERVER_ERROR -> TradingApiKeyCheck.Unreachable
             e.statusCode == HTTP_UNAUTHORIZED -> TradingApiKeyCheck.Refused("DMarket refused the key")
-            !isJsonObject(e.errorBody) -> TradingApiKeyCheck.Unreachable
+            !isJson(e.contentType) -> TradingApiKeyCheck.Unreachable
             else -> TradingApiKeyCheck.Refused("DMarket refused the key: HTTP ${e.statusCode}")
         }
     } catch (_: Throwable) {
@@ -104,11 +102,14 @@ suspend fun checkTradingApiKey(
 }
 
 /**
- * Whether a non-2xx body is DMarket's own JSON error. An HTML page or an empty body comes from the edge in front of
- * DMarket (Cloudflare, nginx), which answered before the key was ever looked at: nothing is known of the key.
+ * Whether a non-2xx reply is DMarket's own JSON error, told by its content type so the length of the body does not
+ * matter. An HTML page or an empty reply comes from the edge in front of DMarket (Cloudflare, nginx), which answered
+ * before the key was ever looked at: nothing is known of the key.
  */
-private fun isJsonObject(body: String?): Boolean =
-    body != null && runCatching { TrackerJson.parseToJsonElement(body) is JsonObject }.getOrDefault(false)
+private fun isJson(contentType: String?): Boolean {
+    val type = contentType?.let { runCatching { ContentType.parse(it) }.getOrNull() } ?: return false
+    return type.match(ContentType.Application.Json) || (type.contentType == "application" && type.contentSubtype.endsWith("+json"))
+}
 
 private fun clockOff(serverDate: String?, clock: Clock): Boolean {
     val millis = serverDate?.let { runCatching { it.fromHttpToGmtDate().timestamp }.getOrNull() } ?: return false

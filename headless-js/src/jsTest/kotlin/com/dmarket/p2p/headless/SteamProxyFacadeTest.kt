@@ -353,10 +353,7 @@ class SteamProxyFacadeTest {
         assertEquals("held", pushSteamToken(handle, steamToken(), proxyOption(proxy.url)).await().type)
 
         val refused = runCatching { pushSteamProxy(handle, null).await() }.exceptionOrNull()
-        assertTrue(
-            refused.asDynamic().code as String? in listOf(steamProxyRequiredCode(), steamProxyLockedCode()),
-            refused?.message,
-        )
+        assertEquals(steamProxyLockedCode(), refused.asDynamic().code as String?, refused?.message)
         assertEquals(listOf<Any?>("set", true), proxyState(handle))
     }
 
