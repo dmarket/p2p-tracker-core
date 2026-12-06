@@ -76,13 +76,53 @@ class Release2Test {
             "rateGuard", // the createHeadlessTracker option
             "notaryUrl", // a tracker's must equal the pool's
             "steam.proxyRequired", // replaces 1.1.0-beta's per-account Proxy pin
-            "256 bits", // weaker Management secret refuses the start
-            "openssl rand -hex 32",
+            "answers + inFlight", // the rate guard's bound
+            "start(", // start's startDelayMs option
+            "runtime dependenc", // the prover child's dependency read grant
         )
         val missing = required.filterNot { s.contains(it) }
         assertTrue(missing.isEmpty(), "2.0.0 entry does not mention: $missing")
         assertTrue(Regex("""accountLabel[^\n]*unique""", RegexOption.IGNORE_CASE).containsMatchIn(s), "accountLabel unique per pool")
-        assertTrue(s.contains("unhealthy", ignoreCase = true), "an offline account no longer reports the container unhealthy")
         assertTrue(s.contains("Proxy pin", ignoreCase = true), "the 1.1.0-beta Proxy pin replacement is named")
+    }
+
+    /** What the SDK does (secret strength, container health) is the SDK's to announce; neither package built here does it. */
+    @Test
+    fun the_2_0_0_entry_lists_only_this_packages_behaviour() {
+        val s = section("2.0.0")
+        for (sdkOnly in listOf("256 bits", "openssl rand", "unhealthy", "Management secret")) {
+            assertTrue(!s.contains(sdkOnly, ignoreCase = true), "2.0.0 entry names SDK-only behaviour: $sdkOnly")
+        }
+    }
+
+    private val declarations get() = File(repoFile("CHANGELOG.md").parentFile, "headless-js/npm/index.d.ts").readText()
+
+    private fun commentBefore(declaration: String): String {
+        val at = declarations.indexOf(declaration)
+        assertTrue(at >= 0, "index.d.ts has no `$declaration`")
+        return declarations.substring(declarations.lastIndexOf("/**", at), at)
+    }
+
+    @Test
+    fun the_shipped_declarations_state_the_contract_not_the_old_wording() {
+        val guard = commentBefore("export declare function createRateGuard")
+        assertTrue(guard.contains("answers + inFlight"), "createRateGuard states answers + inFlight <= 40")
+        assertTrue(!guard.contains("never lets the window exceed 40"), "createRateGuard keeps the old wording")
+
+        val label = commentBefore("accountLabel?: string")
+        assertTrue(label.contains("unique", ignoreCase = true), "accountLabel says it is unique per pool")
+
+        val next = commentBefore("readonly nextCycleDueAtMs")
+        assertTrue(next.contains("startDelayMs"), "nextCycleDueAtMs counts the first cycle's start delay")
+        assertTrue(next.contains("tracker stopped"), "nextCycleDueAtMs: trackerState throws after stop")
+
+        val outcome = commentBefore("onProofOutcome?:")
+        assertTrue(outcome.contains("failing"), "onProofOutcome also hears a failing request's failures")
+
+        val create = commentBefore("export declare function createHeadlessTracker")
+        for (refusal in listOf("accountLabel", "notaryUrl", "rateGuard")) {
+            assertTrue(create.contains(refusal), "createHeadlessTracker's refusals name $refusal")
+        }
+        assertTrue(create.contains("open", ignoreCase = true), "a label held by an open tracker is refused")
     }
 }

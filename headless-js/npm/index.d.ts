@@ -122,16 +122,20 @@ export interface HeadlessTrackerOptions {
     proverPool?: ProverPoolHandle;
     /**
      * The host's name for this tracker, carried on every event and in the pool's requests; never sent to DMarket.
-     * 1 to 64 of `[A-Za-z0-9._-]`; `"default"` when unset.
+     * 1 to 64 of `[A-Za-z0-9._-]`; `"default"` when unset. Unique among the open trackers of one `proverPool`: a
+     * second tracker with the label of an open one is refused naming `accountLabel`. A stopped tracker frees its label.
      */
     accountLabel?: string;
-    /** Delay of the first cycle after `start`, in ms; 0 by default. */
+    /** Delay of the first cycle after `start`, in ms; 0 by default. `start`'s `startDelayMs` replaces it. */
     startDelayMs?: number;
-    /** The process's edge rate guard, the same handle for every tracker. */
+    /** The process's edge rate guard (`createRateGuard`), the same handle for every tracker: a value that is not a guard handle is refused. */
     rateGuard?: RateGuardHandle;
     /** Each of the loop's events, as a JSON string with no secret in it. */
     onEvent?: (json: string) => void;
-    /** How each proof ended, before the loop's event about it. */
+    /**
+     * How each proof ended, before the loop's event about it. Also called for each failure of a request that is
+     * `failing` and stays in flight (`failure` is then set, and the request is not over).
+     */
     onProofOutcome?: (outcome: ProofOutcome) => void;
     /** The clock, in epoch milliseconds; the system clock by default. */
     nowMs?: () => number;
@@ -209,7 +213,10 @@ export interface TrackerState {
     readonly cycleStartedAtMs: number | null;
     /** When the last cycle ended, finished or threw; `null` before the first. */
     readonly lastCycleEndedAtMs: number | null;
-    /** When the driver's next cycle is due; `null` before `start`. */
+    /**
+     * When the driver's next cycle is due, from `start` on (the first cycle's `start` time plus `startDelayMs`
+     * included); `null` before `start`. After `stop`, `trackerState` throws "tracker stopped".
+     */
     readonly nextCycleDueAtMs: number | null;
     /** This tracker's requests in the pool, as `proverPoolState` shows them; empty without a pool. */
     readonly proofs: readonly ProofRequestState[];
@@ -269,7 +276,9 @@ export declare function proverPoolState(pool: ProverPoolHandle): ProverPoolState
 /**
  * The process's edge rate guard, handed to every tracker as `rateGuard`. It counts the 429 answers of every tracker's
  * DMarket requests in a sliding 10 s window; above 20 it holds every tracker's requests until the longest `Retry-After`
- * seen, and it never lets the window exceed 40.
+ * seen, and after that only as many as the window leaves room for go out. It keeps `answers + inFlight <= 40` at every
+ * moment: a request in flight may still come back 429, so the window can never exceed 40. With no 429 in the window,
+ * 40 requests may be in flight; each 429 in the window takes one place until it leaves the window.
  */
 export declare function createRateGuard(): RateGuardHandle;
 
@@ -279,8 +288,9 @@ export declare function rateGuardState(guard: RateGuardHandle): RateGuardState;
 /**
  * Builds a tracker for one process and one Steam account. Nothing runs until `start`. Throws on an unknown option
  * or a value of the wrong type, naming the option and never the value; passing `prover` throws "prover moved to
- * createProverPool"; a closed or foreign `proverPool`, an `accountLabel` outside its pattern or a negative `startDelayMs`
- * is refused by its name.
+ * createProverPool"; a closed or foreign `proverPool`, an `accountLabel` outside its pattern or held by an open tracker
+ * of the same pool, a `notaryUrl` other than the pool's, a negative `startDelayMs` and a `rateGuard` that is not a guard
+ * handle are refused by their names.
  */
 export declare function createHeadlessTracker(options: HeadlessTrackerOptions): TrackerHandle;
 
@@ -334,9 +344,10 @@ export interface TradingApiKeyPushOptions {
 
 /**
  * Checks a Trading API key pair (hex) with DMarket, signed with the key itself, and holds nothing. `refused`: DMarket
- * refused the key (its reason, never the key); `unreachable`: DMarket could not be reached, answered 5xx or 429, or
- * the edge in front of it answered a non-JSON error page; `clockSkew`: the signature was refused while this host's clock is off. `linkedSteamId` is `null` when the key's
- * account links no Steam account. Never rejects for a DMarket answer; rejects only on a malformed key, with an `Error`
+ * refused the key: a `401`, or another `4xx` with DMarket's JSON error body (its reason, never the key);
+ * `unreachable`: a network error or timeout, a `5xx` (Cloudflare `52x` included), a `429`, or a non-JSON `4xx` from the
+ * edge; `clockSkew`: a `401` whose response `Date` is more than 120 s off this host's clock. `linkedSteamId` is `null`
+ * when the key's account links no Steam account. Never rejects for a DMarket answer; rejects only on a malformed key, with an `Error`
  * naming the rule and never the value.
  */
 export declare function checkTradingApiKey(
@@ -347,7 +358,8 @@ export declare function checkTradingApiKey(
 
 /**
  * Pushes the DMarket Trading API key pair (hex). With `options.checked`, the key the host checked through
- * `checkTradingApiKey` is held without a second DMarket check; without it, unchanged from 1.x. Throws on an unknown
+ * `checkTradingApiKey` is held without a second DMarket check, and the first key is reported `REPLACED`; its
+ * `dmarketAccountId` is validated as a string and compared with nothing. Without it, unchanged from 1.x. Throws on an unknown
  * option, naming it.
  */
 export declare function pushTradingApiKey(
