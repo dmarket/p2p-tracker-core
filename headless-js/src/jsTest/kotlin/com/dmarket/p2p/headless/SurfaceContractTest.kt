@@ -22,6 +22,7 @@ import kotlin.test.assertTrue
  */
 class SurfaceContractTest {
     private val facade = listOf(
+        "checkTradingApiKey",
         "closeProverPool",
         "createHeadlessTracker",
         "createProverPool",

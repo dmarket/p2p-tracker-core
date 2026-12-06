@@ -1,3 +1,4 @@
+export declare function checkTradingApiKey(publicKey: string, secretKey: string, options?: any): Promise<any>;
 export declare function closeProverPool(pool: any): Promise<void>;
 export declare function createHeadlessTracker(options: any): any;
 export declare function createProverPool(options: any): any;
@@ -13,7 +14,7 @@ export declare function minWriteTokenLifetimeMs(): number;
 export declare function proverPoolState(pool: any): any;
 export declare function pushSteamProxy(handle: any, proxy: any): Promise<any>;
 export declare function pushSteamToken(handle: any, accessToken: string, options?: any): Promise<any>;
-export declare function pushTradingApiKey(handle: any, publicKey: string, secretKey: string): Promise<any>;
+export declare function pushTradingApiKey(handle: any, publicKey: string, secretKey: string, options?: any): Promise<any>;
 export declare function rateGuardState(guard: any): any;
 export declare function reasons(): any;
 export declare function runProverChild(): void;

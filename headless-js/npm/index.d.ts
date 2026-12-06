@@ -304,11 +304,50 @@ export declare function stop(handle: TrackerHandle): Promise<void>;
  */
 export declare function setSteamWrites(handle: TrackerHandle, enabled: boolean): void;
 
-/** Pushes the DMarket Trading API key pair (hex). */
+/** What DMarket says of a Trading API key. No case carries the secret key. */
+export type TradingApiKeyCheck =
+    | { readonly type: "ok"; readonly dmarketAccountId: string; readonly linkedSteamId: string | null }
+    | { readonly type: "refused"; readonly reason: string }
+    | { readonly type: "unreachable" }
+    | { readonly type: "clockSkew" };
+
+/** Options of `checkTradingApiKey`. */
+export interface CheckTradingApiKeyOptions {
+    /** The DMarket gateway; `defaultBaseUrl()` by default. */
+    readonly baseUrl?: string;
+    /** The process's rate guard: the check waits like every DMarket request under it. */
+    readonly rateGuard?: RateGuardHandle;
+}
+
+/** Options of `pushTradingApiKey`. */
+export interface TradingApiKeyPushOptions {
+    /** The key was checked through `checkTradingApiKey` already: it is held without a second DMarket check. */
+    readonly checked?: { readonly dmarketAccountId: string };
+}
+
+/**
+ * Checks a Trading API key pair (hex) with DMarket, signed with the key itself, and holds nothing. `refused`: DMarket
+ * refused the key (its reason, never the key); `unreachable`: DMarket could not be reached or answered 5xx or 429;
+ * `clockSkew`: the signature was refused while this host's clock is off. `linkedSteamId` is `null` when the key's
+ * account links no Steam account. Never rejects for a DMarket answer; rejects only on a malformed key, with an `Error`
+ * naming the rule and never the value.
+ */
+export declare function checkTradingApiKey(
+    publicKey: string,
+    secretKey: string,
+    options?: CheckTradingApiKeyOptions,
+): Promise<TradingApiKeyCheck>;
+
+/**
+ * Pushes the DMarket Trading API key pair (hex). With `options.checked`, the key the host checked through
+ * `checkTradingApiKey` is held without a second DMarket check; without it, unchanged from 1.x. Throws on an unknown
+ * option, naming it.
+ */
 export declare function pushTradingApiKey(
     handle: TrackerHandle,
     publicKey: string,
     secretKey: string,
+    options?: TradingApiKeyPushOptions,
 ): Promise<TradingApiKeyPushResult>;
 
 /**

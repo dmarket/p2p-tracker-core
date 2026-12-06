@@ -22,6 +22,7 @@ import com.dmarket.p2p.headless.prover.runProverChild
 import com.dmarket.p2p.headless.proxy.SteamHttpTransport
 import com.dmarket.p2p.tracker.adapter.host.NoOpEventObserver
 import com.dmarket.p2p.tracker.adapter.host.SystemClock
+import com.dmarket.p2p.tracker.client.createMarketplaceHttpClient
 import com.dmarket.p2p.tracker.config.NotaryConfig
 import com.dmarket.p2p.tracker.config.TrackerConfig
 import com.dmarket.p2p.tracker.credential.marketplace.KeyChange
@@ -56,6 +57,7 @@ import kotlinx.coroutines.promise
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.js.Promise
 import kotlin.time.Duration.Companion.milliseconds
+import com.dmarket.p2p.tracker.runtime.checkTradingApiKey as checkKeyWithDmarket
 
 /**
  * The entry of a prover process: proves what the tracker that forked it sends, and exits when it closes the
@@ -229,21 +231,90 @@ fun stop(handle: Any): Promise<Unit> {
 }
 
 /**
- * Pushes the DMarket Trading API key pair (hex). Resolves to a plain object keyed by `type`: `held` (with `change`),
- * `invalid`, `accountChanged` or `unverified`. No result and no error carries the secret key.
+ * Checks a DMarket Trading API key pair (hex) with DMarket, signed with the key itself, and holds nothing. Resolves to
+ * a plain object keyed by `type`: `ok` (with `dmarketAccountId` and `linkedSteamId`, `null` when no Steam account is
+ * linked), `refused` (with DMarket's `reason`), `unreachable` (DMarket could not be reached or answered 5xx or 429) or
+ * `clockSkew` (the signature was refused while this host's clock is off). Rejects only for a malformed key, naming the
+ * rule and never the value; no result and no error carries the secret key.
+ *
+ * `options` (optional) is a plain object of `baseUrl` (the DMarket gateway; `defaultBaseUrl()` by default) and
+ * `rateGuard` (a `createRateGuard()` handle: the check waits like every DMarket request under it).
  */
 @Suppress("NON_EXPORTABLE_TYPE")
 @JsExport
-fun pushTradingApiKey(handle: Any, publicKey: String, secretKey: String): Promise<dynamic> {
+fun checkTradingApiKey(publicKey: String, secretKey: String, options: dynamic = undefined): Promise<dynamic> {
     if (jsTypeOf(publicKey) != "string" || jsTypeOf(secretKey) != "string") {
         return refused(IllegalArgumentException("publicKey and secretKey must be strings"))
     }
+    val baseUrl: String
+    val guard: RateGuard?
+    try {
+        require(options === undefined || options === null || jsTypeOf(options) == "object") { "options must be an object" }
+        val given = options !== undefined && options !== null
+        if (given) HeadlessOptions.refuseUnknown(options, setOf("baseUrl", "rateGuard"), prefix = "")
+        baseUrl = (if (given) HeadlessOptions.optional<String>(options.baseUrl, "baseUrl", "string") else null)
+            ?: TrackerConfig.DEFAULT_DMARKET_BASE_URL
+        require(baseUrl.startsWith("https://") || baseUrl.startsWith("http://")) { "baseUrl must be an http:// or https:// URL" }
+        val handle: dynamic = if (given) options.rateGuard else null
+        guard =
+            if (handle ==
+                null
+            ) {
+                null
+            } else {
+                rateGuards.get(handle) ?: throw IllegalArgumentException("rateGuard must be a rate guard's handle")
+            }
+    } catch (e: IllegalArgumentException) {
+        return refused(e)
+    }
+    return CoroutineScope(Dispatchers.Default).promise {
+        val client = createMarketplaceHttpClient(describeTransportCauses = true)
+        try {
+            checkKeyWithDmarket(publicKey, secretKey, client, baseUrl, SystemClock(), guard).toJs()
+        } finally {
+            client.close()
+        }
+    }
+}
+
+/**
+ * Pushes the DMarket Trading API key pair (hex). Resolves to a plain object keyed by `type`: `held` (with `change`),
+ * `invalid`, `accountChanged` or `unverified`. No result and no error carries the secret key.
+ *
+ * `options` (optional) is a plain object of `checked`, `{dmarketAccountId}`: the key was checked through
+ * [checkTradingApiKey] already, so it is held without a second DMarket check. Without it, a key other than the held
+ * one is checked with DMarket first.
+ */
+@Suppress("NON_EXPORTABLE_TYPE")
+@JsExport
+fun pushTradingApiKey(handle: Any, publicKey: String, secretKey: String, options: dynamic = undefined): Promise<dynamic> {
+    if (jsTypeOf(publicKey) != "string" || jsTypeOf(secretKey) != "string") {
+        return refused(IllegalArgumentException("publicKey and secretKey must be strings"))
+    }
+    val checked = try {
+        checkedOption(options)
+    } catch (e: IllegalArgumentException) {
+        return refused(e)
+    }
     return call(handle) {
-        val push = tracker.pushTradingApiKey(publicKey, secretKey)
+        val push = tracker.pushTradingApiKey(publicKey, secretKey, checked)
         // A new key may answer the notary's refusal of the old one: the next proof need not wait it out.
         if (push is TradingKeyPushResult.Held && push.change != KeyChange.SAME) proofHost?.keyChanged()
         push.toJs()
     }
+}
+
+/** Whether [pushTradingApiKey]'s options say the key was checked; refuses an unknown option or a malformed `checked`. */
+private fun checkedOption(options: dynamic): Boolean {
+    if (options === undefined || options === null) return false
+    require(jsTypeOf(options) == "object") { "options must be an object" }
+    HeadlessOptions.refuseUnknown(options, setOf("checked"), prefix = "")
+    val checked: dynamic = options.checked
+    if (checked === undefined || checked === null) return false
+    require(jsTypeOf(checked) == "object") { "checked must be an object" }
+    HeadlessOptions.refuseUnknown(checked, setOf("dmarketAccountId"), prefix = "checked.")
+    require(jsTypeOf(checked.dmarketAccountId) == "string") { "checked.dmarketAccountId must be a string" }
+    return true
 }
 
 /**

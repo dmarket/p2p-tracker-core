@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const FACADE = [
+  'checkTradingApiKey',
   'closeProverPool',
   'createHeadlessTracker',
   'createProverPool',

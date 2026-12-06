@@ -427,9 +427,18 @@ class HeadlessTracker(
      * refused ([TradingKeyPushResult.AccountChanged]), and so is one DMarket refuses or that could not be checked:
      * the held key and the binding stay. The first key heartbeats at once; a rotated one does not, its check was
      * that heartbeat. A key that replaced one with no account bound yet unbinds until its own heartbeat comes back.
+     *
+     * With [checked] the host has already checked the key with DMarket ([checkTradingApiKey]): it is held without
+     * that heartbeat, and reported as [KeyChange.REPLACED] (or [KeyChange.SAME]) whether or not a key was held: a key
+     * the host vouched for was not taken on a first sight. Which account it belongs to is the host's to have compared.
      */
-    suspend fun pushTradingApiKey(publicKey: String, secretKey: String): TradingKeyPushResult {
-        val push = key.push(publicKey, secretKey, ::checkKey)
+    suspend fun pushTradingApiKey(publicKey: String, secretKey: String, checked: Boolean = false): TradingKeyPushResult {
+        val pushed = if (checked) key.push(publicKey, secretKey) else key.push(publicKey, secretKey, ::checkKey)
+        val push = if (checked && pushed is TradingKeyPushResult.Held && pushed.change == KeyChange.FIRST) {
+            pushed.copy(change = KeyChange.REPLACED)
+        } else {
+            pushed
+        }
         if (push is TradingKeyPushResult.Held) {
             when (push.change) {
                 KeyChange.FIRST -> nudge()
