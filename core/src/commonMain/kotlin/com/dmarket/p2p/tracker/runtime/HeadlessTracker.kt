@@ -307,10 +307,16 @@ class HeadlessTracker(
 
     internal val loop: TradeTrackerLoop = buildLoop()
 
-    /** Starts the driver: a cycle now, then one per wake the loop asks for. */
-    fun start() {
+    /**
+     * Starts the driver: the first cycle after the start delay, then one per wake the loop asks for. Until now no cycle
+     * ran, whatever was pushed: a push only marked the first cycle due.
+     *
+     * @param startDelay replaces the constructor's delay, counted from this call; `null` keeps the constructor's.
+     */
+    fun start(startDelay: Duration? = null) {
+        require(startDelay == null || !startDelay.isNegative()) { "startDelay must not be negative" }
         if (firstCycleNotBefore == null) {
-            firstCycleNotBefore = clock.now() + startDelay
+            firstCycleNotBefore = clock.now() + (startDelay ?: this.startDelay)
             nextCycleDueAt = firstCycleNotBefore
         }
         scope.launch { scheduler.ticks.collect { cycle() } }
@@ -623,11 +629,12 @@ class HeadlessTracker(
         }
     }
 
-    /** A push changed what the tracker can do: heartbeat now instead of at the next scheduled wake. */
+    /** A push changed what the tracker can do: heartbeat now instead of at the next scheduled wake, once started and past the first-cycle slot. */
     private fun nudge() {
         scope.launch {
             loop.forceHeartbeatNow()
-            cycle()
+            // Before [start] the push only marks the first cycle due: [start] runs it at its slot, never during the push.
+            if (firstCycleNotBefore != null) cycle()
         }
     }
 

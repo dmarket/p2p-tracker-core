@@ -284,8 +284,15 @@ export declare function rateGuardState(guard: RateGuardHandle): RateGuardState;
  */
 export declare function createHeadlessTracker(options: HeadlessTrackerOptions): TrackerHandle;
 
-/** Starts the driver: a cycle now, then one per wake the loop asks for. A second call does nothing. */
-export declare function start(handle: TrackerHandle): void;
+/**
+ * Starts the driver: the first cycle after the start delay, then one per wake the loop asks for. No cycle runs
+ * before this call, whatever is pushed: a push before it only marks the first cycle due, and a push after it never
+ * runs a cycle ahead of the first-cycle slot. A second call does nothing.
+ *
+ * `options.startDelayMs` replaces the create option and is counted from this call. Throws on an unknown option or a
+ * `startDelayMs` that is not a non-negative whole number, naming the option.
+ */
+export declare function start(handle: TrackerHandle, options?: { startDelayMs?: number }): void;
 
 /** Runs one cycle now, behind the cycle in flight. */
 export declare function cycle(handle: TrackerHandle): Promise<void>;

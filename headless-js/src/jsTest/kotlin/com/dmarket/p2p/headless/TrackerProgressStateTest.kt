@@ -256,6 +256,18 @@ class TrackerProgressStateTest {
     }
 
     @Test
+    fun the_start_option_replaces_the_create_delay_and_is_counted_from_the_call() = runTest {
+        val options = host.options(tempDir())
+        options.startDelayMs = 60_000
+        val handle = createHeadlessTrackerForTest(options, controlled().engine, running()).also { handles += it }
+        val startedAt = nowMs()
+
+        start(handle, js("({startDelayMs: 5000})"))
+
+        assertEquals(startedAt + 5_000, trackerState(handle).nextCycleDueAtMs)
+    }
+
+    @Test
     fun with_no_start_delay_the_next_cycle_is_due_at_the_start_time() = runTest {
         val handle = tracker(controlled(), scope = running())
         val startedAt = nowMs()

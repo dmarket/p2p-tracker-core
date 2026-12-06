@@ -126,6 +126,9 @@ void noDataDir;
 
 const handle: TrackerHandle = createHeadlessTracker(options);
 start(handle);
+start(handle, { startDelayMs: 0 });
+// @ts-expect-error an option start does not have
+start(handle, { delayMs: 0 });
 // @ts-expect-error a plain object is not a handle
 start({});
 

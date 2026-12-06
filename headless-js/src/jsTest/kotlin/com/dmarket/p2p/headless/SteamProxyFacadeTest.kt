@@ -175,6 +175,7 @@ class SteamProxyFacadeTest {
 
             pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
             pushSteamToken(handle, steamToken(), proxyOption(proxy.url)).await()
+            start(handle)
             withTimeout(10.seconds) { while (proxy.connects.isEmpty()) delay(20.milliseconds) }
 
             assertTrue(dmarket.seen.any { it.url.endsWith("/p2p/ext/heartbeat") }, "the heartbeat reached DMarket directly")

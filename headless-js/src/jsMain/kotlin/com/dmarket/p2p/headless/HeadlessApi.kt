@@ -56,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.promise
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.js.Promise
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import com.dmarket.p2p.tracker.runtime.checkTradingApiKey as checkKeyWithDmarket
 
@@ -197,13 +198,30 @@ fun setSteamWrites(handle: Any, enabled: Boolean) {
     if (!entry.stopped) entry.tracker.setSteamWrites(enabled)
 }
 
-/** Starts the driver: a cycle now, then one per wake the loop asks for. A second call does nothing. */
+/**
+ * Starts the driver: the first cycle after the start delay, then one per wake the loop asks for. No cycle runs before
+ * this call, whatever is pushed. A second call does nothing.
+ *
+ * `options` (optional) is a plain object of `startDelayMs`, a non-negative whole number of milliseconds: it replaces
+ * the create option and is counted from this call.
+ */
 @JsExport
-fun start(handle: Any) {
+fun start(handle: Any, options: dynamic = undefined) {
     val entry = entryOf(handle)
+    val startDelay = startDelayOption(options)
     if (entry.started) return
     entry.started = true
-    entry.tracker.start()
+    entry.tracker.start(startDelay)
+}
+
+/** The start delay [start]'s options give; `null` when they give none. Refuses an unknown option or a malformed delay by its name. */
+private fun startDelayOption(options: dynamic): Duration? {
+    if (options === undefined || options === null) return null
+    require(jsTypeOf(options) == "object") { "options must be an object" }
+    HeadlessOptions.refuseUnknown(options, setOf("startDelayMs"), prefix = "")
+    val ms = HeadlessOptions.optional<Double>(options.startDelayMs, "startDelayMs", "number") ?: return null
+    require(js("Number.isSafeInteger")(ms) as Boolean && ms >= 0) { "startDelayMs must be a non-negative whole number" }
+    return ms.toLong().milliseconds
 }
 
 /** Runs one cycle now, behind any cycle in flight. */
