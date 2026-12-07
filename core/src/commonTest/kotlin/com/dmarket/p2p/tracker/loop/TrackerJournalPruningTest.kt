@@ -13,6 +13,7 @@ import com.dmarket.p2p.tracker.model.marketplace.DirectiveAction
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.port.host.ElapsedClock
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeCredentialVault
 import com.dmarket.p2p.tracker.support.FakeDeviceIdStore
@@ -24,6 +25,10 @@ import com.dmarket.p2p.tracker.support.fakeSteamCredential
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -180,8 +185,13 @@ class TrackerJournalPruningTest {
 
     private class Instance(val loop: TradeTrackerLoop, val clock: FakeClock, val marketplace: FakeMarketplaceClient)
 
-    private fun instance(progress: TrackerProgressStore, tracking: List<TrackedDeal>, directives: List<Directive> = emptyList()): Instance {
-        val clock = FakeClock()
+    private fun instance(
+        progress: TrackerProgressStore,
+        tracking: List<TrackedDeal>,
+        directives: List<Directive> = emptyList(),
+        clock: FakeClock = FakeClock(),
+        leaseClock: ElapsedClock? = null,
+    ): Instance {
         val marketplace = FakeMarketplaceClient(
             heartbeatResponse = HeartbeatResponse(activeTracking = tracking, directives = directives, ttlSeconds = 60),
         )
@@ -199,6 +209,7 @@ class TrackerJournalPruningTest {
             deviceId = FakeDeviceIdStore(),
             progress = progress,
             directivesEnabled = true,
+            leaseClock = leaseClock,
         )
         return Instance(l, clock, marketplace)
     }
@@ -269,22 +280,112 @@ class TrackerJournalPruningTest {
     }
 
     @Test
-    fun an_id_left_over_across_repeated_restarts_with_overlapping_deals_is_gone_one_window_after_the_last_restart() = runTest {
+    fun an_id_left_over_across_repeated_restarts_is_gone_one_window_after_the_first_heartbeat_of_an_instance_that_lives_that_long() =
+        runTest {
+            val progress = InMemoryTrackerProgressStore()
+            progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+
+            // Four short-lived instances, each tracking the same deal and never serving the id.
+            repeat(4) {
+                val i = instance(progress, listOf(deal("a")))
+                i.loop.runOnce()
+                i.beatEveryMinute(1)
+            }
+            assertEquals(setOf(DirectiveId("dir-old")), progress.loadHandledDirectives(), "restarts alone do not settle it")
+
+            val last = instance(progress, listOf(deal("a")))
+            last.loop.runOnce()
+            last.beatEveryMinute(7)
+
+            assertEquals(emptySet(), progress.loadHandledDirectives(), "a held deal does not keep a leftover id beyond the window")
+        }
+
+    @Test
+    fun on_one_clock_instances_shorter_than_the_window_keep_a_leftover_id_and_the_first_that_lives_the_window_drops_it() = runTest {
         val progress = InMemoryTrackerProgressStore()
         progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+        val clock = FakeClock()
 
-        // Four short-lived instances, each tracking the same deal and never serving the id.
-        repeat(4) {
-            val i = instance(progress, listOf(deal("a")))
+        // A restart every five minutes for an hour: each instance lives less than the six-minute window.
+        repeat(12) {
+            val i = instance(progress, listOf(deal("a")), clock = clock)
             i.loop.runOnce()
-            i.beatEveryMinute(1)
+            i.beatEveryMinute(4)
+            clock.advance(60.seconds)
         }
-        assertEquals(setOf(DirectiveId("dir-old")), progress.loadHandledDirectives(), "restarts alone do not settle it")
+        assertEquals(
+            setOf(DirectiveId("dir-old")),
+            progress.loadHandledDirectives(),
+            "the window is per instance: an hour of short-lived instances keeps the id",
+        )
 
-        val last = instance(progress, listOf(deal("a")))
-        last.loop.runOnce()
-        last.beatEveryMinute(7)
+        val long = instance(progress, listOf(deal("a")), clock = clock)
+        long.loop.runOnce()
+        long.beatEveryMinute(5)
+        assertEquals(setOf(DirectiveId("dir-old")), progress.loadHandledDirectives(), "still inside this instance's window")
+        long.beatEveryMinute(1)
+        assertEquals(emptySet(), progress.loadHandledDirectives(), "dropped at the window's boundary by the first instance that lives it")
+    }
 
-        assertEquals(emptySet(), progress.loadHandledDirectives(), "a held deal does not keep a leftover id beyond the window")
+    @Test
+    fun a_forward_wall_clock_jump_does_not_drop_a_leftover_id_early_on_a_loop_with_a_lease_clock() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+        val elapsed = object : ElapsedClock {
+            var now = 10.hours
+            override fun elapsed(): Duration = now
+        }
+        val i = instance(progress, listOf(deal("a")), leaseClock = elapsed)
+
+        i.loop.runOnce()
+        // The wall clock is set an hour forward; one minute passes on the lease clock.
+        i.clock.advance(1.hours)
+        elapsed.now += 1.minutes
+        i.loop.forceHeartbeatNow()
+        i.loop.runOnce()
+        assertEquals(
+            setOf(DirectiveId("dir-old")),
+            progress.loadHandledDirectives(),
+            "the window is measured on the lease clock, so a wall-clock jump does not end it",
+        )
+
+        // Six minutes on the lease clock end it, whatever the wall clock says.
+        elapsed.now += 5.minutes
+        i.loop.forceHeartbeatNow()
+        i.loop.runOnce()
+        assertEquals(emptySet(), progress.loadHandledDirectives(), "three lease TTLs on the lease clock")
+    }
+
+    @Test
+    fun a_directive_served_with_a_longer_lease_ttl_stretches_the_window_to_three_of_that_ttl() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+        val longLease = Directive(
+            directiveId = DirectiveId("dir-long-lease"),
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("a"),
+            steamOfferId = OfferId("offer-9"),
+            leaseTtl = 5.minutes,
+        )
+        val i = instance(progress, listOf(deal("a")))
+
+        i.loop.runOnce()
+        i.beatEveryMinute(1)
+        // Served after the window began: a lease of five minutes, longer than the two-minute default.
+        i.marketplace.heartbeatResponse =
+            HeartbeatResponse(activeTracking = listOf(deal("a")), directives = listOf(longLease), ttlSeconds = 60)
+        i.beatEveryMinute(1)
+        i.marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("a")), ttlSeconds = 60)
+        i.beatEveryMinute(12)
+        assertTrue(
+            DirectiveId("dir-old") in progress.loadHandledDirectives(),
+            "fourteen minutes in, inside three five-minute lease TTLs",
+        )
+
+        i.beatEveryMinute(1)
+        assertTrue(
+            DirectiveId("dir-old") !in progress.loadHandledDirectives(),
+            "dropped once three of the longest lease TTL served have passed",
+        )
     }
 }

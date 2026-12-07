@@ -223,13 +223,15 @@ class ProverGrantSetTest {
     /** The real packed child forked under [flags]: sent a proof, it asks for headers, gets them, and answers. */
     private suspend fun runRealChild(layout: Layout, flags: List<String>): RealRun {
         val notary = LoopbackNotary.start()
+        // Killed in `finally`: a child that hangs past mocha's timeout would otherwise keep the test process alive.
+        var child: dynamic = null
         try {
             val env: dynamic = js("({})")
             minimalProverEnv().forEach { (key, value) -> env[key] = value }
             val options: dynamic = js("({stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'json'})")
             options.execArgv = flags.toTypedArray()
             options.env = env
-            val child = nodeChildProcess.fork(realPath(layout.script), emptyArray<String>(), options)
+            child = nodeChildProcess.fork(realPath(layout.script), emptyArray<String>(), options)
             val output = StringBuilder()
             child.stdout.on("data") { data: dynamic -> output.append(data.toString() as String) }
             child.stderr.on("data") { data: dynamic -> output.append(data.toString() as String) }
@@ -248,10 +250,10 @@ class ProverGrantSetTest {
                 }
                 child.send(JSON.stringify(prove))
             }.await()
-            child.removeAllListeners("exit")
-            child.kill("SIGKILL")
             return RealRun(notary.connections, answer)
         } finally {
+            child?.removeAllListeners("exit")
+            child?.kill("SIGKILL")
             notary.stop()
         }
     }

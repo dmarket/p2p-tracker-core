@@ -43,7 +43,7 @@ GitHub Release.
 
 ### Fixed
 
-- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once its time window has passed, so time settles it and not the deals tracked at load (DMA-1083, DMA-1259, DMA-1268).
+- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once its time window has passed, so time settles it and not the deals tracked at load. The window is about three directive lease TTLs (6 minutes by default, longer when the backend serves a longer lease), counted per instance from the first heartbeat after the restart, so the id is dropped by the first instance that runs that long; with a lease clock (mobile) it is measured on that clock, not the wall clock (DMA-1083, DMA-1259, DMA-1268, DMA-1283).
 
 ## [1.6.0-beta] - 2026-12-03
 

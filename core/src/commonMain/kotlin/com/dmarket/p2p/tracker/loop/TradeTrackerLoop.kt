@@ -3473,42 +3473,50 @@ class TradeTrackerLoop(
 
     /**
      * What the first heartbeat after load found, kept until it has been used: the stored handled ids no heartbeat had
-     * served yet, which are the ones [directiveDeals] cannot tie to a deal, and the moment they are settled. Null
-     * before that heartbeat and again once those ids are settled.
+     * served yet, which are the ones [directiveDeals] cannot tie to a deal, and when that heartbeat ran. Null before
+     * that heartbeat and again once those ids are settled.
      */
     private var restartLeftovers: RestartLeftovers? = null
     private var restartLeftoversTaken = false
 
-    private class RestartLeftovers(val settleAt: Instant, val ids: MutableSet<DirectiveId>)
+    /** The longest directive lease served to this instance, and never shorter than [LoopConfig.leaseTtl]. */
+    private var longestLeaseTtl: Duration = config.leaseTtl
+
+    /** When the window began: on the [leaseClock] when the loop has one ([since]), else on the wall clock ([sinceWall]). */
+    private class RestartLeftovers(val since: Duration?, val sinceWall: Instant, val ids: MutableSet<DirectiveId>)
 
     /**
      * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
      * [executeDirectives]. Dropped: an id this instance has tied to a deal ([directiveDeals]) that is no longer
      * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged); and
      * the ids stored before a restart that no heartbeat has served since, once [RESTART_SETTLE_LEASE_TTLS] directive
-     * lease TTLs have passed since the first heartbeat after load. Until then such an id is kept: an unanswered
-     * directive is leased again within one TTL, and dropping it earlier would plan it again. An acknowledged one is
-     * never served again, so waiting out the window is enough, whatever the deals tracked in the meantime.
+     * lease TTLs have passed since this instance's first heartbeat. The TTL is the longest lease served to this
+     * instance, and at least [LoopConfig.leaseTtl]. Until then such an id is kept: an unanswered directive is leased
+     * again within one TTL, and dropping it earlier would plan it again. An acknowledged one is held by the backend,
+     * not leased again, while its report settles (up to 10 minutes); one served after the window is planned again, and
+     * the write claim keeps that from a second create. The window is held in memory by each instance, so it ends only
+     * in an instance that lives that long. It is measured on the [leaseClock] when the loop has one; without one it is
+     * measured on the wall clock, which a forward jump ends early.
      */
     private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
         val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
         heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
+        heartbeat.directives.forEach { d -> d.leaseTtl?.let { if (it > longestLeaseTtl) longestLeaseTtl = it } }
         val leased = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
         val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toMutableSet()
         directiveDeals.keys.removeAll(gone)
         val stored = runCatching { progress.loadHandledDirectives() }.getOrNull()
+        val elapsed = leaseClock?.elapsed()
         val now = clock.now()
         if (!restartLeftoversTaken && stored != null) {
             restartLeftoversTaken = true
-            restartLeftovers = RestartLeftovers(
-                now + config.leaseTtl * RESTART_SETTLE_LEASE_TTLS,
-                (stored - directiveDeals.keys - gone - leased).toMutableSet(),
-            )
+            restartLeftovers = RestartLeftovers(elapsed, now, (stored - directiveDeals.keys - gone - leased).toMutableSet())
         }
         restartLeftovers?.let { left ->
             left.ids.removeAll(directiveDeals.keys)
             left.ids.removeAll(leased)
-            if (now >= left.settleAt) {
+            val passed = if (elapsed != null && left.since != null) elapsed - left.since else now - left.sinceWall
+            if (passed >= longestLeaseTtl * RESTART_SETTLE_LEASE_TTLS) {
                 gone += left.ids
                 restartLeftovers = null
             }

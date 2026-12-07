@@ -203,12 +203,20 @@ class Release2Test {
             line.contains("time", ignoreCase = true) || line.contains("window", ignoreCase = true),
             "the pruning line says time settles it: $line",
         )
+        assertTrue(line.contains("lease TTL"), "the pruning line names the window's length in directive lease TTLs: $line")
+        assertTrue(line.contains("6 minutes"), "the pruning line names the default window: $line")
+        assertTrue(line.contains("first heartbeat"), "the pruning line names when the window starts: $line")
+        assertTrue(
+            line.contains("per instance") || line.contains("each instance"),
+            "the pruning line says the window is per instance: $line",
+        )
+        assertTrue(line.contains("DMA-1283"), "the pruning line carries the window-wording ticket: $line")
     }
 
     @Test
     fun every_fix_ticket_of_the_review_rounds_has_a_line_in_the_2_0_0_entry() {
         val s = section("2.0.0")
-        val missing = listOf("DMA-1258", "DMA-1267", "DMA-1268").filterNot { id ->
+        val missing = listOf("DMA-1258", "DMA-1267", "DMA-1268", "DMA-1283").filterNot { id ->
             s.lines().any { it.startsWith("- ") && it.contains(id) }
         }
         assertTrue(missing.isEmpty(), "2.0.0 has no line for: $missing")
