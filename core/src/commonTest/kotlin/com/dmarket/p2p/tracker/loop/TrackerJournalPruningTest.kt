@@ -178,13 +178,13 @@ class TrackerJournalPruningTest {
         )
     }
 
-    @Test
-    fun after_a_restart_a_stored_directive_never_served_again_is_pruned_once_the_deals_tracked_at_load_are_all_gone() = runTest {
-        val progress = InMemoryTrackerProgressStore()
-        progress.recordHandledDirectives(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")))
+    private class Instance(val loop: TradeTrackerLoop, val clock: FakeClock, val marketplace: FakeMarketplaceClient)
+
+    private fun instance(progress: TrackerProgressStore, tracking: List<TrackedDeal>, directives: List<Directive> = emptyList()): Instance {
         val clock = FakeClock()
-        val marketplace =
-            FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("a"), deal("b")), ttlSeconds = 60))
+        val marketplace = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = tracking, directives = directives, ttlSeconds = 60),
+        )
         val l = TradeTrackerLoop(
             config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
             marketplace = marketplace,
@@ -200,24 +200,91 @@ class TrackerJournalPruningTest {
             progress = progress,
             directivesEnabled = true,
         )
+        return Instance(l, clock, marketplace)
+    }
 
-        // First heartbeat after the restart: deals a and b are tracked; nothing serves the stored ids.
-        l.runOnce()
-        assertEquals(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")), progress.loadHandledDirectives())
+    /** Runs a heartbeat cycle every minute for [minutes] minutes. */
+    private suspend fun Instance.beatEveryMinute(minutes: Int) {
+        repeat(minutes) {
+            clock.advance(60.seconds)
+            loop.forceHeartbeatNow()
+            loop.runOnce()
+        }
+    }
 
-        // One of them leaves, the other is still tracked: the stored ids may still belong to it, so they stay.
-        marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("b"), deal("c")), ttlSeconds = 60)
-        clock.advance(60.seconds)
-        l.forceHeartbeatNow()
-        l.runOnce()
-        assertEquals(setOf(DirectiveId("dir-old-1"), DirectiveId("dir-old-2")), progress.loadHandledDirectives(), "b is still tracked")
+    private val stored = DirectiveId("dir-create-not-yet-acked")
 
-        // None of the deals tracked at load is tracked any more: the ids nothing served are dropped.
-        marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("c")), ttlSeconds = 60)
-        clock.advance(60.seconds)
-        l.forceHeartbeatNow()
-        l.runOnce()
+    @Test
+    fun after_a_restart_a_stored_directive_survives_an_empty_first_heartbeat_and_the_following_ones_inside_the_window() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(stored))
+        val i = instance(progress, emptyList())
 
-        assertEquals(emptySet(), progress.loadHandledDirectives(), "stored ids left from before the restart are pruned")
+        i.loop.runOnce()
+        assertEquals(setOf(stored), progress.loadHandledDirectives(), "an empty first heartbeat does not drop an unacknowledged create")
+
+        // Three lease TTLs are six minutes; five minutes in, the id is still inside the window.
+        i.beatEveryMinute(5)
+        assertEquals(setOf(stored), progress.loadHandledDirectives(), "still inside the window")
+    }
+
+    @Test
+    fun after_a_restart_a_stored_directive_never_served_is_dropped_once_the_window_has_passed_even_while_deals_are_tracked() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(stored))
+        val i = instance(progress, listOf(deal("a")))
+
+        i.loop.runOnce()
+        i.beatEveryMinute(5)
+        assertEquals(setOf(stored), progress.loadHandledDirectives(), "inside the window")
+
+        i.beatEveryMinute(2)
+        assertEquals(emptySet(), progress.loadHandledDirectives(), "a window of three lease TTLs has passed without it being served")
+    }
+
+    @Test
+    fun after_a_restart_a_stored_directive_served_again_inside_the_window_is_kept_past_it_while_its_deal_is_tracked() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(stored))
+        val reLeased = Directive(
+            directiveId = stored,
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("a"),
+            steamOfferId = OfferId("offer-9"),
+        )
+        val i = instance(progress, listOf(deal("a")))
+
+        i.loop.runOnce()
+        i.marketplace.heartbeatResponse =
+            HeartbeatResponse(activeTracking = listOf(deal("a")), directives = listOf(reLeased), ttlSeconds = 60)
+        i.beatEveryMinute(1)
+        i.marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("a")), ttlSeconds = 60)
+        i.beatEveryMinute(8)
+
+        assertEquals(
+            setOf(stored),
+            progress.loadHandledDirectives(),
+            "an id the backend served is tied to its tracked deal, not to the window",
+        )
+    }
+
+    @Test
+    fun an_id_left_over_across_repeated_restarts_with_overlapping_deals_is_gone_one_window_after_the_last_restart() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+
+        // Four short-lived instances, each tracking the same deal and never serving the id.
+        repeat(4) {
+            val i = instance(progress, listOf(deal("a")))
+            i.loop.runOnce()
+            i.beatEveryMinute(1)
+        }
+        assertEquals(setOf(DirectiveId("dir-old")), progress.loadHandledDirectives(), "restarts alone do not settle it")
+
+        val last = instance(progress, listOf(deal("a")))
+        last.loop.runOnce()
+        last.beatEveryMinute(7)
+
+        assertEquals(emptySet(), progress.loadHandledDirectives(), "a held deal does not keep a leftover id beyond the window")
     }
 }

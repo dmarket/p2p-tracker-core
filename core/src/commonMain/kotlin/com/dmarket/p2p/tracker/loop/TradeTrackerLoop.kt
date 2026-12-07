@@ -158,6 +158,12 @@ data class TickOutcome(val directivesExecuted: Int = 0, val reportsSent: Int = 0
     }
 }
 
+/**
+ * How many directive lease TTLs a handled directive id stored before a restart may stay unserved before it is dropped:
+ * an unanswered directive is leased again within one TTL, so three leave room for a late or skipped heartbeat.
+ */
+private const val RESTART_SETTLE_LEASE_TTLS = 3
+
 /** Reported outcome error for a create blocked by the wrong-account guard (releases the backend lease). */
 private const val ACCOUNT_MISMATCH_ERROR =
     "steam account mismatch: the DMarket-linked Steam account differs from the authenticated Steam session"
@@ -3466,22 +3472,23 @@ class TradeTrackerLoop(
     private val directiveDeals = mutableMapOf<DirectiveId, DealId?>()
 
     /**
-     * What the first heartbeat after load found, kept until it has been used: the deals tracked then and the stored
-     * handled ids no heartbeat had served yet, which are the ones [directiveDeals] cannot tie to a deal. Null before
-     * that heartbeat and again once those ids are settled.
+     * What the first heartbeat after load found, kept until it has been used: the stored handled ids no heartbeat had
+     * served yet, which are the ones [directiveDeals] cannot tie to a deal, and the moment they are settled. Null
+     * before that heartbeat and again once those ids are settled.
      */
     private var restartLeftovers: RestartLeftovers? = null
     private var restartLeftoversTaken = false
 
-    private class RestartLeftovers(val trackedAtLoad: MutableSet<DealId>, val ids: MutableSet<DirectiveId>)
+    private class RestartLeftovers(val settleAt: Instant, val ids: MutableSet<DirectiveId>)
 
     /**
      * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
      * [executeDirectives]. Dropped: an id this instance has tied to a deal ([directiveDeals]) that is no longer
      * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged); and
-     * the ids stored before a restart that no heartbeat has served since, once none of the deals tracked at the first
-     * heartbeat after load is tracked any more. Until then such an id is kept: nothing says which deal it belongs to,
-     * and dropping it would plan it again when it is re-served.
+     * the ids stored before a restart that no heartbeat has served since, once [RESTART_SETTLE_LEASE_TTLS] directive
+     * lease TTLs have passed since the first heartbeat after load. Until then such an id is kept: an unanswered
+     * directive is leased again within one TTL, and dropping it earlier would plan it again. An acknowledged one is
+     * never served again, so waiting out the window is enough, whatever the deals tracked in the meantime.
      */
     private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
         val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
@@ -3490,15 +3497,18 @@ class TradeTrackerLoop(
         val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toMutableSet()
         directiveDeals.keys.removeAll(gone)
         val stored = runCatching { progress.loadHandledDirectives() }.getOrNull()
+        val now = clock.now()
         if (!restartLeftoversTaken && stored != null) {
             restartLeftoversTaken = true
-            restartLeftovers = RestartLeftovers(trackedIds.toMutableSet(), (stored - directiveDeals.keys - gone - leased).toMutableSet())
+            restartLeftovers = RestartLeftovers(
+                now + config.leaseTtl * RESTART_SETTLE_LEASE_TTLS,
+                (stored - directiveDeals.keys - gone - leased).toMutableSet(),
+            )
         }
         restartLeftovers?.let { left ->
             left.ids.removeAll(directiveDeals.keys)
             left.ids.removeAll(leased)
-            left.trackedAtLoad.removeAll { it !in trackedIds }
-            if (left.trackedAtLoad.isEmpty()) {
+            if (now >= left.settleAt) {
                 gone += left.ids
                 restartLeftovers = null
             }
