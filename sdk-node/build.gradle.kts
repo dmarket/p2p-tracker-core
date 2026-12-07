@@ -82,6 +82,14 @@ tasks.named<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>("jsNode
         .files(proverChildLayout)
         .withPropertyName("proverChildLayout")
         .withPathSensitivity(PathSensitivity.RELATIVE)
+    // The Node the tests run on is an input too: a run on another Node release must not reuse this one's result. Read
+    // lazily, so a version an init script sets after this file is evaluated is the one recorded.
+    inputs.property(
+        "nodeVersion",
+        project.extensions
+            .getByName<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsEnvSpec>("kotlinNodeJsSpec")
+            .version,
+    )
     // The prover's `pkg/` and `transport/`: the confined child opens its notary connection only after loading them.
     environment("SDK_NODE_PROVER_ASSETS", rootProject.layout.buildDirectory.dir("js/headless-dist-under-test").get().asFile.absolutePath)
     environment(

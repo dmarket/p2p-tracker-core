@@ -93,8 +93,10 @@ import kotlin.time.Duration.Companion.seconds
  *   replaces it once one comes back. `null` (web, headless): the first cycle waits for the heartbeat, as before.
  * @param leaseTtl How long this device's lease on a directive lasts when the backend does not say
  *   (`leaseDuration`): the backend's `DefaultLeaseTTL`, 2 min. The lease fence reads it only on a loop given a lease
- *   clock (mobile); every loop also counts the window that settles handled-directive ids left from before a restart
- *   in it (three of the longest lease served, never shorter than this).
+ *   clock (mobile). Every loop, headless included, reads it in two more places: the sent-offer read before every
+ *   create (`time_historical_cutoff`) reaches back one lease TTL, this one when the directive carries none; and the
+ *   window that settles handled-directive ids left from before a restart is counted in it (three of the longest lease
+ *   served, never shorter than this).
  * @param leaseRenewBefore With less than this left of a directive's lease, the loop heartbeats before the Steam write,
  *   and writes only if that heartbeat leaves at least this much. 30 s by default.
  */

@@ -223,7 +223,8 @@ class ProverGrantSetTest {
     /** The real packed child forked under [flags]: sent a proof, it asks for headers, gets them, and answers. */
     private suspend fun runRealChild(layout: Layout, flags: List<String>): RealRun {
         val notary = LoopbackNotary.start()
-        // Killed in `finally`: a child that hangs past mocha's timeout would otherwise keep the test process alive.
+        // Killed in `finally`: a child that hangs past `runTest`'s 60 s timeout, which cancels the test and so runs the
+        // `finally`, would otherwise keep the test process alive.
         var child: dynamic = null
         try {
             val env: dynamic = js("({})")

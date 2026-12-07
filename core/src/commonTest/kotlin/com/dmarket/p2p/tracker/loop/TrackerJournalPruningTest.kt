@@ -388,4 +388,36 @@ class TrackerJournalPruningTest {
             "dropped once three of the longest lease TTL served have passed",
         )
     }
+
+    @Test
+    fun a_directive_served_with_a_shorter_lease_ttl_does_not_shrink_the_window_below_three_of_the_configured_ttl() = runTest {
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordHandledDirectives(setOf(DirectiveId("dir-old")))
+        val shortLease = Directive(
+            directiveId = DirectiveId("dir-short-lease"),
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("a"),
+            steamOfferId = OfferId("offer-9"),
+            leaseTtl = 30.seconds,
+        )
+        val i = instance(progress, listOf(deal("a")))
+
+        i.loop.runOnce()
+        // Served at minute one: a lease of thirty seconds, shorter than the two-minute default.
+        i.marketplace.heartbeatResponse =
+            HeartbeatResponse(activeTracking = listOf(deal("a")), directives = listOf(shortLease), ttlSeconds = 60)
+        i.beatEveryMinute(1)
+        i.marketplace.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("a")), ttlSeconds = 60)
+        i.beatEveryMinute(4)
+        assertTrue(
+            DirectiveId("dir-old") in progress.loadHandledDirectives(),
+            "five minutes in, inside three two-minute lease TTLs: a shorter lease served does not shrink the window",
+        )
+
+        i.beatEveryMinute(1)
+        assertTrue(
+            DirectiveId("dir-old") !in progress.loadHandledDirectives(),
+            "dropped once three of the configured lease TTL have passed",
+        )
+    }
 }
