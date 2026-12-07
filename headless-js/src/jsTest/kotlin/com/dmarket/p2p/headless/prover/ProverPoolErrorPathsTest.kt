@@ -9,6 +9,7 @@ import com.dmarket.p2p.headless.node.tempDir
 import com.dmarket.p2p.headless.steamToken
 import com.dmarket.p2p.tracker.notary.HostedProofOutcome
 import com.dmarket.p2p.tracker.notary.HostedProofRequest
+import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotaryProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
@@ -30,8 +31,9 @@ import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * The process-wide prover pool's error paths on real prover processes, forked by the pool itself: a child the SDK
- * has to kill (its IPC channel broke) starts no pool-wide backoff, a child that crashes on its own still does, and a
- * fork that cannot start frees the only slot of a size-1 pool so the next request runs and the account can be stopped.
+ * has to kill (its IPC channel broke, before or after the SDK's answer) starts no pool-wide backoff, a child that
+ * crashes or exits on its own still does, and a fork that cannot start frees the only slot of a size-1 pool so the next
+ * request runs and the account can be stopped.
  */
 class ProverPoolErrorPathsTest {
     private val clock = TestClock()
@@ -86,6 +88,28 @@ class ProverPoolErrorPathsTest {
     }
 
     @Test
+    fun a_child_whose_channel_closes_after_the_sdk_answered_is_killed_and_starts_no_pool_wide_backoff() = runTest {
+        // The SDK's answer is written before the child closes its channel: no send fails, only the channel's close says so.
+        val pool = pool("drop-channel-after-headers")
+
+        val outcome = pool.outcomeOf("deal-1", "the proof of a child that closed its channel after the answer")
+
+        assertNull(pool.notaryBackoffUntilMs(), "a channel that closed under a live child must not pause every account's proofs: $outcome")
+        val failure = assertIs<ProofFailure.ProverKilled>(assertIs<HostedProofOutcome.Failed>(outcome).failure)
+        assertEquals(KillCause.EXITED, failure.cause, "the SDK ended it for its closed channel, not for a deadline")
+    }
+
+    @Test
+    fun a_child_that_closes_its_channel_and_exits_on_its_own_still_starts_the_pool_wide_backoff() = runTest {
+        val pool = pool("close-then-exit")
+
+        val outcome = pool.outcomeOf("deal-1", "the proof of a child that closed its channel and exited")
+
+        assertIs<ProofFailure.ProverKilled>(assertIs<HostedProofOutcome.Failed>(outcome).failure)
+        assertNotNull(pool.notaryBackoffUntilMs(), "an exit the SDK did not cause backs the notary off, closed channel or not")
+    }
+
+    @Test
     fun a_child_that_crashes_on_its_own_still_starts_the_pool_wide_backoff() = runTest {
         val pool = pool("crash")
 
@@ -123,17 +147,22 @@ class ProverPoolErrorPathsTest {
                 if (mode === 'crash') process.exit(1);
                 const wanted = JSON.stringify({ type: 'headers_wanted', id: msg.id });
                 if (mode === 'drop-channel') {
-                  // Asks for the headers, then closes its end of the channel and stays alive: the SDK's answer cannot reach it.
+                  // Asks for the headers, then closes its end of the channel and stays alive. The SDK's answer may still
+                  // reach it first (a loaded machine); it never answers back.
                   process.send(wanted, () => process.disconnect());
-                  setInterval(() => {}, 1000);
                 } else {
                   setTimeout(() => process.send(wanted), 20);
                 }
               } else if (msg.type === 'headers') {
+                // Closes its channel only once the SDK's answer has reached it, and stays alive.
+                if (mode === 'drop-channel-after-headers') return process.disconnect();
+                if (mode === 'close-then-exit') { process.disconnect(); process.exit(1); }
+                if (mode === 'drop-channel') return;
                 process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=:' + process.pid }));
               }
             });
-            if (mode !== 'drop-channel') process.on('disconnect', () => process.exit(0));
+            if (mode === 'drop-channel' || mode === 'drop-channel-after-headers') setInterval(() => {}, 1000);
+            else process.on('disconnect', () => process.exit(0));
         """
     }
 }

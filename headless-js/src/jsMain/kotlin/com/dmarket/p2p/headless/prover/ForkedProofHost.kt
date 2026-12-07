@@ -29,7 +29,7 @@ import kotlin.time.TimeSource
  *   headers: catches a child that wedges before it connects.
  * @property sessionDeadline from that ask to the answer: the notary's queue wait plus the session.
  * @property proofsPerChild proofs one child serves before it is ended; 1 means a fresh process per proof.
- * @property exitGrace how long an ended child gets to exit before it is killed.
+ * @property exitGrace how long an ended child, or one whose IPC channel closed, gets to exit before it is killed.
  */
 class ProverLimits(
     val connectDeadline: Duration = 30.seconds,
@@ -56,7 +56,8 @@ class ProverLimits(
  * ([NotaryUpgradeSigner]) and the headers go back the same way; the child answers a presentation or a
  * [ProofFailure]. A child that does not ask within [ProverLimits.connectDeadline], or does not answer within
  * [ProverLimits.sessionDeadline] of asking, is killed: [KillCause.CONNECT_DEADLINE] / [KillCause.SESSION_DEADLINE].
- * One killed by a signal the SDK did not send died for memory ([KillCause.OUT_OF_MEMORY]).
+ * One killed by a signal the SDK did not send died for memory ([KillCause.OUT_OF_MEMORY]). One whose IPC channel
+ * closed and that has not exited within [ProverLimits.exitGrace] is killed by the SDK ([KillCause.EXITED]).
  *
  * The child is forked with [env] only (no secret, no config path), no inherited `execArgv`, and nothing secret in
  * its argv. Its stdout and stderr go to [onLine] line by line, redacted ([ProverOutput]), with the child's pid and
@@ -186,11 +187,12 @@ class ForkedProofHost(
         }
     }
 
-    private fun fork(): ForkedChild = forkProverChild(script, args, env, onLine = onLine, onNotice = onNotice, onExit = ::gone)
-        .also {
-            forks++
-            live += it
-        }
+    private fun fork(): ForkedChild =
+        forkProverChild(script, args, env, onLine = onLine, onNotice = onNotice, onExit = ::gone, exitGrace = limits.exitGrace)
+            .also {
+                forks++
+                live += it
+            }
 
     /** A child that ended leaves the table at once, idle or not: it is never kept or counted. */
     private fun gone(child: ForkedChild) {
@@ -202,7 +204,8 @@ class ForkedProofHost(
 /**
  * Forks one prover process: [script] with [args] and [env] only (no secret, no config path), no inherited
  * `execArgv` but [execArgv], stdout and stderr piped to [onLine], IPC as JSON. [onExit] hears when it is gone;
- * [onMessage] hears every IPC message it sends (tests only: never wired to a log).
+ * [onMessage] hears every IPC message it sends (tests only: never wired to a log). A child whose IPC channel closes
+ * and that is still there after [exitGrace] is killed.
  */
 internal fun forkProverChild(
     script: String,
@@ -212,6 +215,7 @@ internal fun forkProverChild(
     onLine: (pid: String, stream: String, line: String) -> Unit,
     onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit,
     onExit: (ForkedChild) -> Unit = {},
+    exitGrace: Duration = ProverLimits().exitGrace,
     onMessage: (pid: String, text: String) -> Unit = { _, _ -> },
 ): ForkedChild {
     val options: dynamic = js("({})")
@@ -220,7 +224,7 @@ internal fun forkProverChild(
     options.stdio = arrayOf("ignore", "pipe", "pipe", "ipc")
     options.serialization = "json"
     val process = nodeChildProcess.fork(script, args.toTypedArray(), options)
-    return ForkedChild(process, onLine, onNotice, onExit, onMessage)
+    return ForkedChild(process, onLine, onNotice, onExit, onMessage, exitGrace = exitGrace)
 }
 
 /**
@@ -348,6 +352,7 @@ internal class ForkedChild(
     private val onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit,
     private val onExit: (ForkedChild) -> Unit = {},
     private val onMessage: (pid: String, text: String) -> Unit = { _, _ -> },
+    private val exitGrace: Duration = ProverLimits().exitGrace,
 ) {
     val events = Channel<ChildEvent>(Channel.UNLIMITED)
 
@@ -368,6 +373,7 @@ internal class ForkedChild(
     var cutForProxy = false
     private var killedBySdk = false
     private var failedToStart = false
+    private var killScheduled = false
 
     /**
      * Whether the SDK, not the child, ended it: it killed the child (after an `error`, a closed channel, a stop or a
@@ -400,6 +406,11 @@ internal class ForkedChild(
                 killedBySdk = true
                 runCatching { process.kill("SIGKILL") }
             }
+        }
+        process.on("disconnect") {
+            // A closed channel can neither carry the SDK's answer nor the child's: a child still there after the grace
+            // is killed by the SDK. One that exits within it (a crash closes its channel too) ends on its own.
+            if (!gone && !killedBySdk) killAfter(exitGrace)
         }
         pipe(process.stdout, "stdout")
         pipe(process.stderr, "stderr")
@@ -447,6 +458,13 @@ internal class ForkedChild(
     fun end(grace: Duration) {
         if (gone) return
         runCatching { if (process.connected == true) process.disconnect() }
+        killAfter(grace)
+    }
+
+    /** Kills the child if it is still there after [grace]; once, whoever asks first. */
+    private fun killAfter(grace: Duration) {
+        if (killScheduled) return
+        killScheduled = true
         val timer = js("setTimeout")(
             {
                 if (!gone) kill()

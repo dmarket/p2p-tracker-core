@@ -304,7 +304,7 @@ class ProverPoolHost(
     private fun spawn(waiter: Waiter): PoolChild? {
         val entry = if (confineChildren) realPath(script) else script
         val process = try {
-            forkProverChild(entry, args, env, execArgv, onLine, onNotice, onExit = ::exited) { pid, text ->
+            forkProverChild(entry, args, env, execArgv, onLine, onNotice, onExit = ::exited, exitGrace = limits.exitGrace) { pid, text ->
                 onChildMessage(pid, text)
             }
         } catch (e: Throwable) {

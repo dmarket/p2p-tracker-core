@@ -39,7 +39,7 @@ GitHub Release.
 
 - Headless: `maxClockSkewMs()` now returns 120 000 (two minutes, was 60 000), and `clockSkewed`, the `CLOCK_SKEWED` push refusal reason and sdk-node's `CLOCK_SKEW` health state all use that two-minute threshold (DMA-1263).
 - Headless: no cycle runs before `start`, whatever is pushed (a push before it only marks the first cycle due); `cycle(handle)` keeps its 1.x meaning before `start` (one cycle now), and after `start` it waits for the first-cycle slot (DMA-1263).
-- Headless: a prover process the library killed itself (after an `error`, on `stop`, on a cancel) backs nothing off; only an exit the library did not cause starts the pool's backoff (DMA-1258).
+- Headless: a prover process the library killed itself (after an `error`, on `stop`, on a cancel, or when its IPC channel closed and it did not exit) backs nothing off; only an exit the library did not cause starts the pool's backoff (DMA-1258).
 
 ### Fixed
 
