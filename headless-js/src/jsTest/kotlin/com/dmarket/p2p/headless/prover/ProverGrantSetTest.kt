@@ -1,19 +1,35 @@
 package com.dmarket.p2p.headless.prover
 
+import com.dmarket.p2p.headless.STEAM_ID
+import com.dmarket.p2p.headless.TestClock
 import com.dmarket.p2p.headless.distributedDir
+import com.dmarket.p2p.headless.golden
 import com.dmarket.p2p.headless.node.join
 import com.dmarket.p2p.headless.node.nodeChildProcess
 import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeModule
 import com.dmarket.p2p.headless.node.nodePath
-import com.dmarket.p2p.headless.node.nodeProcess
 import com.dmarket.p2p.headless.node.tempDir
+import com.dmarket.p2p.headless.steamToken
+import com.dmarket.p2p.tracker.notary.HostedProofRequest
+import com.dmarket.p2p.tracker.notary.NotaryProofRequest
+import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.js.Promise
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
 
 @JsModule("node:net")
 @JsNonModule
@@ -110,45 +126,133 @@ class ProverGrantSetTest {
     }
 
     @Test
-    fun a_confined_child_connects_to_a_loopback_server_in_both_layouts() = runTest {
+    fun the_real_child_under_the_production_flags_connects_to_the_notary_in_both_layouts() = runTest {
         for (symlinked in listOf(false, true)) {
             val layout = layout(symlinked)
-            assertEquals("connected", connectConfined(proverPermissionArgs(layout.script, layout.assets)), "symlinked=$symlinked")
+            val flags = proverPermissionArgs(layout.script, distributedDir())
+            val run = runRealChild(layout, flags)
+            assertEquals(1, run.connections, "symlinked=$symlinked flags=$flags answer=${run.answer}")
         }
     }
 
     @Test
-    fun the_network_grant_is_passed_exactly_where_the_node_has_a_network_scope() = runTest {
+    fun the_real_pool_child_reaches_the_loopback_notary() = runTest {
+        val layout = layout(symlinked = false)
+        val notary = LoopbackNotary.start()
+        val pool = ProverPoolHost(
+            layout.script,
+            emptyList(),
+            ProverSettings(notaryUrl = notary.url, threadCount = 1, assetsDir = distributedDir()),
+            TestClock(),
+            size = 1,
+        )
+        try {
+            val proof = HostedProofRequest(
+                NotaryProofRequest(dealId = "deal-1", subjectSteamId = STEAM_ID, steamOfferId = "555", kind = "TRADE_OFFER"),
+                steamAccessToken = steamToken(exp = Clock.System.now() + 2.hours),
+                steamSessionId = "acct-a",
+            )
+            // A refused connection is retried by the pool, so the proof is not awaited: the connection is what is awaited.
+            val outcome = CoroutineScope(Dispatchers.Default).async {
+                pool.prove("acct-a", null, proof, { NotaryUpgradeHeaders(mapOf("X-Api-Key" to "k")) })
+            }
+            val reached = withContext(Dispatchers.Default) {
+                withTimeoutOrNull(20.seconds) {
+                    while (notary.connections == 0 && !outcome.isCompleted) delay(50)
+                    notary.connections
+                }
+            }
+            assertEquals(
+                1,
+                reached,
+                "the pool's child must open the notary connection: ${if (outcome.isCompleted) outcome.getCompleted() else "no answer"}",
+            )
+        } finally {
+            pool.close()
+            notary.stop()
+        }
+    }
+
+    @Test
+    fun without_the_network_grant_the_real_child_opens_no_connection_and_answers_notary_unreachable() = runTest {
+        val layout = layout(symlinked = false)
+        val flags = proverPermissionArgs(layout.script, distributedDir())
+        if ("--allow-net" !in flags) {
+            println("skipped: this Node has no network permission scope, so the child is not confined on the network")
+            return@runTest
+        }
+        val run = runRealChild(layout, flags - "--allow-net")
+        assertEquals(0, run.connections, "without --allow-net the child must not reach the notary: ${run.answer}")
+        val failure = (run.answer as? FromChild.Failed)?.failure
+        assertTrue(failure is ProofFailure.NotaryUnreachable, "expected notary_unreachable, got ${run.answer}")
+    }
+
+    @Test
+    fun the_network_grant_is_never_accompanied_by_a_write_or_child_process_grant() = runTest {
         val layout = layout(symlinked = false)
         val flags = proverPermissionArgs(layout.script, layout.assets)
-        val scoped = nodeProcess.allowedNodeEnvironmentFlags?.has("--allow-net") == true
-        assertEquals(scoped, "--allow-net" in flags)
         assertTrue(flags.none { it.startsWith("--allow-child-process") || it.startsWith("--allow-fs-write") })
     }
 
-    /** A real confined process under [flags] opens a TCP connection to a server this test runs; what it printed. */
-    private suspend fun connectConfined(flags: List<String>): String {
-        val server = nodeNet.createServer { socket: dynamic -> socket.end() }
-        val port = Promise<Int> { resolve, _ ->
-            server.listen(0, "127.0.0.1") { resolve(server.address().port as Int) }
-        }.await()
-        try {
-            val code = "const s = require('node:net').connect(Number(process.argv[1]), '127.0.0.1');" +
-                "s.on('connect', () => { console.log('connected'); s.destroy(); });" +
-                "s.on('error', (e) => { console.log(e.code + ' ' + e.message); });"
-            val options: dynamic = js("({stdio: ['ignore', 'pipe', 'pipe']})")
-            val child = nodeChildProcess.spawn(nodeProcess.execPath, flags.toTypedArray() + arrayOf("-e", code, port.toString()), options)
-            val output = StringBuilder()
-            child.stdout.on("data") { data: dynamic -> output.append(js("String")(data) as String) }
-            child.stderr.on("data") { data: dynamic ->
-                val text = js("String")(data) as String
-                if (!text.contains("Warning")) output.append(text)
-            }
-            return Promise<String> { resolve, _ ->
-                child.on("close") { _: dynamic -> resolve(output.toString().trim()) }
-            }.await()
-        } finally {
+    private class LoopbackNotary(private val server: dynamic, val url: String) {
+        var connections = 0
+
+        fun stop() {
             server.close()
+        }
+
+        companion object {
+            /** A TCP server posing as the notary: counts connections and drops them. */
+            suspend fun start(): LoopbackNotary {
+                var self: LoopbackNotary? = null
+                val server = nodeNet.createServer { socket: dynamic ->
+                    self?.let { it.connections++ }
+                    socket.on("error") { _: dynamic -> }
+                    socket.destroy()
+                }
+                val port = Promise<Int> { resolve, _ ->
+                    server.listen(0, "127.0.0.1") { resolve(server.address().port as Int) }
+                }.await()
+                return LoopbackNotary(server, "ws://127.0.0.1:$port/provenance/v1/").also { self = it }
+            }
+        }
+    }
+
+    private class RealRun(val connections: Int, val answer: FromChild?)
+
+    /** The real packed child forked under [flags]: sent a proof, it asks for headers, gets them, and answers. */
+    private suspend fun runRealChild(layout: Layout, flags: List<String>): RealRun {
+        val notary = LoopbackNotary.start()
+        try {
+            val env: dynamic = js("({})")
+            minimalProverEnv().forEach { (key, value) -> env[key] = value }
+            val options: dynamic = js("({stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'json'})")
+            options.execArgv = flags.toTypedArray()
+            options.env = env
+            val child = nodeChildProcess.fork(realPath(layout.script), emptyArray<String>(), options)
+            val output = StringBuilder()
+            child.stdout.on("data") { data: dynamic -> output.append(data.toString() as String) }
+            child.stderr.on("data") { data: dynamic -> output.append(data.toString() as String) }
+            val prove = JSON.parse<dynamic>(golden("prover-ipc-prove.json"))
+            prove.settings.assetsDir = realPath(distributedDir())
+            prove.settings.notaryUrl = notary.url
+            val answer = Promise<FromChild?> { resolve, _ ->
+                child.on("exit") { _: dynamic, _: dynamic -> resolve(null) }
+                child.on("message") { raw: dynamic ->
+                    val message = ProverIpc.fromChild(raw as String)
+                    if (message is FromChild.HeadersWanted) {
+                        child.send(ProverIpc.encode(ToChild.Headers(message.id, mapOf("X-Api-Key" to "k"))))
+                    } else {
+                        resolve(message)
+                    }
+                }
+                child.send(JSON.stringify(prove))
+            }.await()
+            child.removeAllListeners("exit")
+            child.kill("SIGKILL")
+            return RealRun(notary.connections, answer)
+        } finally {
+            notary.stop()
         }
     }
 }

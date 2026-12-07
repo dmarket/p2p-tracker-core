@@ -171,6 +171,40 @@ jobs:
             - core/build/dist/js/productionLibrary
             - release.env
 
+  # The prover child runs under the Node permission model, and the network grant (--allow-net) exists only on a Node
+  # that has a network permission scope (>= 26). The image's Node (and the one Gradle downloads by default) has none,
+  # so build_and_test cannot tell whether the grant is still passed: with it gone, every proof on a newer Node fails
+  # as notary_unreachable. This job runs the two real-child grant suites on Node 26, where the test that reruns the
+  # child without the grant and asserts it cannot connect runs instead of being skipped.
+  node_network_scope_tests:
+    executor: android-node
+    steps:
+      - checkout
+      - restore_gradle_cache
+      - run:
+          name: Real-child grant tests on a Node with a network permission scope (26)
+          # --rerun: a cached result from a Node without the scope must not stand in for this run.
+          command: |
+            NODE_TEST_VERSION=26.13.0 ./gradlew \
+              :headless-js:jsNodeTest --rerun --tests '*ProverGrantSetTest*' \
+              :sdk-node:jsNodeTest --rerun --tests '*ProverChildGrantTest*' \
+              -I .circleci/node-network-scope.init.gradle --max-workers=2 --no-daemon --stacktrace
+      - run:
+          name: Fail if the Node the tests ran on has no network permission scope
+          # Otherwise the without-the-grant test would have been skipped and this job would prove nothing.
+          command: |
+            node26="$(ls -d ~/.gradle/nodejs/node-v26.*/bin/node | head -n1)"
+            "$node26" -v
+            "$node26" -e 'process.exit(process.allowedNodeEnvironmentFlags.has("--allow-net") ? 0 : 1)'
+      - run:
+          name: Collect test results
+          when: always
+          command: |
+            mkdir -p ~/test-results
+            find . -path '*/build/test-results/*/*.xml' -exec cp {} ~/test-results/ \; 2>/dev/null || true
+      - store_test_results:
+          path: ~/test-results
+
   publish_npm:
     executor: node-publish
     steps:
@@ -370,6 +404,7 @@ workflows:
   ci:
     jobs:
       - build_and_test
+      - node_network_scope_tests
       # Releasing is a manual act. Nothing is published, tagged or released until someone approves
       # this, so a push to a release branch is a proposal rather than a publication — and a proposal
       # that is never approved leaves no trace on npm.
@@ -382,6 +417,7 @@ workflows:
           type: approval
           requires:
             - build_and_test
+            - node_network_scope_tests
           filters: &release_branches
             branches:
               # `release/v1.0.1`, with an optional prerelease suffix (`release/v1.0.1-SNAPSHOT`,

@@ -1,0 +1,19 @@
+// Runs the Kotlin/JS Node tests on a Node that has a network permission scope (>= 26) instead of the Node the
+// Kotlin Gradle plugin downloads by default. Pass `-I .circleci/node-network-scope.init.gradle`; NODE_TEST_VERSION
+// names the release (default below).
+gradle.projectsEvaluated {
+    // Included builds (build-logic) run this too; only the main build has JS tests.
+    if (gradle.parent != null) return
+    def version = System.getenv("NODE_TEST_VERSION") ?: "26.13.0"
+    def selected = 0
+    rootProject.allprojects.each { p ->
+        def spec = p.extensions.findByName("kotlinNodeJsSpec")
+        if (spec != null) {
+            spec.version.set(version)
+            selected++
+        }
+    }
+    if (selected == 0) {
+        throw new GradleException("no kotlinNodeJsSpec found: cannot select the Node used by the JS tests")
+    }
+}

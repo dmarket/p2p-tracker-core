@@ -12,10 +12,17 @@ import com.dmarket.p2p.tracker.notary.HostedProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.js.Promise
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -35,12 +42,21 @@ class ProverChildGrantTest {
         val env: dynamic = NodeModules.process.env
         val script = env.SDK_NODE_EXECUTABLE as? String
         assertNotNull(script, "SDK_NODE_EXECUTABLE must name the built production executable")
+        var connections = 0
+        val server = js("require('node:net')").createServer { socket: dynamic ->
+            connections++
+            socket.on("error") { _: dynamic -> }
+            socket.destroy()
+        }
+        val port = Promise<Int> { resolve, _ -> server.listen(0, "127.0.0.1") { resolve(server.address().port as Int) } }.await()
+        val notaryUrl = "ws://127.0.0.1:$port/provenance/v1/"
         val output = StringBuilder()
-        val assets = NodeModules.path.join(js("require('node:os')").tmpdir() as String, "no-such-assets")
+        val assets = env.SDK_NODE_PROVER_ASSETS as? String
+        assertNotNull(assets, "SDK_NODE_PROVER_ASSETS must name the built prover package")
         val pool = ProverPoolHost(
             script,
             listOf(PROVER_CHILD_ARG),
-            ProverSettings(notaryUrl = "ws://127.0.0.1:9/", threadCount = 1, assetsDir = assets),
+            ProverSettings(notaryUrl = notaryUrl, threadCount = 1, assetsDir = assets),
             SystemClock(),
             size = 1,
             onLine = { _, _, line -> output.appendLine(line) },
@@ -51,12 +67,23 @@ class ProverChildGrantTest {
                 steamAccessToken = steamToken(exp = Clock.System.now() + 2.hours),
                 steamSessionId = "0123456789abcdef01234567",
             )
-            val outcome = withContext(Dispatchers.Default) { pool.prove("sdk", null, proof, { NotaryUpgradeHeaders(emptyMap()) }) }
+            // A refused connection is retried by the pool, so the proof is not awaited: the connection is what is awaited.
+            val outcome = CoroutineScope(Dispatchers.Default).async {
+                pool.prove("sdk", null, proof, { NotaryUpgradeHeaders(emptyMap()) })
+            }
+            val reached = withContext(Dispatchers.Default) {
+                withTimeoutOrNull(20.seconds) {
+                    while (connections == 0 && !outcome.isCompleted) delay(50)
+                    connections
+                }
+            }
             assertTrue(!output.contains("ERR_ACCESS_DENIED"), "the confined executable was denied a read: $output")
-            val failure = (outcome as? HostedProofOutcome.Failed)?.failure
+            val failure = if (outcome.isCompleted) (outcome.getCompleted() as? HostedProofOutcome.Failed)?.failure else null
             assertTrue(failure !is ProofFailure.ProverKilled, "the child died instead of answering: $failure $output")
+            assertEquals(1, reached, "the confined executable must open its notary connection: $failure $output")
         } finally {
             pool.close()
+            server.close()
         }
     }
 }

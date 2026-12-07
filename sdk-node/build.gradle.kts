@@ -72,7 +72,9 @@ val proverChildLayout =
     }
 
 tasks.named<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>("jsNodeTest") {
-    dependsOn(proverChildLayout)
+    dependsOn(proverChildLayout, ":headless-js:headlessDistUnderTest")
+    // The prover's `pkg/` and `transport/`: the confined child opens its notary connection only after loading them.
+    environment("SDK_NODE_PROVER_ASSETS", rootProject.layout.buildDirectory.dir("js/headless-dist-under-test").get().asFile.absolutePath)
     environment(
         "SDK_NODE_EXECUTABLE",
         layout.buildDirectory
