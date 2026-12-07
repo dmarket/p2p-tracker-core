@@ -28,7 +28,7 @@ GitHub Release.
 - Headless: `createProverPool`, `closeProverPool` and `proverPoolState` for the process-wide prover pool (queue in memory only, one notary backoff per pool, a request that keeps failing stays queued as `failing` until its deal leaves tracking, deadline-ordered backlog prediction with `atRisk`) (DMA-1083).
 - Headless: `createHeadlessTracker({accountLabel})` names a tracker in pool state, events and lines (1 to 64 of `[A-Za-z0-9._-]`, `"default"` when unset), and `createHeadlessTracker({startDelayMs})` delays the first cycle after `start` (0 by default), and `start(handle, {startDelayMs})` replaces it, counted from that call; no cycle runs before `start`, whatever is pushed, and a push before it only marks the first cycle due (DMA-1083).
 - Headless: `setSteamWrites(handle, enabled)` switches Steam writes (create and cancel offers) of a running tracker on or off without stopping it (DMA-1083).
-- Headless: each proof's Steam leg goes through the requesting tracker's own Steam proxy only, never another tracker's or a process-wide proxy variable, and a proxy whose host resolves to a loopback, link-local or cloud-metadata address is refused as `STEAM_PROXY_UNREACHABLE`; the prover child runs with file reads limited to the package, `assetsDir` and the package root of each runtime dependency it imports (`ws`), wherever the installer put it, and still no file writes and no child processes (DMA-1083, DMA-1257).
+- Headless: each proof's Steam leg goes through the requesting tracker's own Steam proxy only, never another tracker's or a process-wide proxy variable, and a proxy whose host resolves to a loopback, link-local or cloud-metadata address is refused as `STEAM_PROXY_UNREACHABLE`; the prover child runs with file reads limited to the package, `assetsDir` and the package root of each runtime dependency it imports (`ws`), wherever the installer put it, and still no file writes and no child processes; on a Node with a network permission scope the child is also granted network access, which its notary and Steam connections need (DMA-1083, DMA-1257, DMA-1267).
 - Headless: `checkTradingApiKey` checks a DMarket trading key without holding it, and `pushTradingApiKey` takes `options.checked` to hold a key that was checked that way without a second DMarket check (without it, unchanged from 1.x) (DMA-1083).
 - Headless: `pushSteamProxy(handle, proxy)` replaces the Steam proxy of a tracker that holds a token, keeping the token; with no token held it resolves `invalid` and changes nothing (DMA-1083).
 - Headless: the edge rate guard: `createRateGuard` builds the process's rate guard, `rateGuardState` reads it, and `createHeadlessTracker({rateGuard})` hands it to a tracker (`RateGuardHandle`, `RateGuardState`); it keeps `answers + inFlight` at 40 or less at every moment (DMA-1083).
@@ -39,10 +39,11 @@ GitHub Release.
 
 - Headless: `maxClockSkewMs()` now returns 120 000 (two minutes, was 60 000), and `clockSkewed`, the `CLOCK_SKEWED` push refusal reason and sdk-node's `CLOCK_SKEW` health state all use that two-minute threshold (DMA-1263).
 - Headless: no cycle runs before `start`, whatever is pushed (a push before it only marks the first cycle due); `cycle(handle)` keeps its 1.x meaning before `start` (one cycle now), and after `start` it waits for the first-cycle slot (DMA-1263).
+- Headless: a prover process the library killed itself (after an `error`, on `stop`, on a cancel) backs nothing off; only an exit the library did not cause starts the pool's backoff (DMA-1258).
 
 ### Fixed
 
-- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once none of the deals tracked at the first heartbeat after the restart is tracked any more (DMA-1083, DMA-1259).
+- `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once its time window has passed, so time settles it and not the deals tracked at load (DMA-1083, DMA-1259, DMA-1268).
 
 ## [1.6.0-beta] - 2026-12-03
 

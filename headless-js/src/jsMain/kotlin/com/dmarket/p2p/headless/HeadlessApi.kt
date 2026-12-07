@@ -224,7 +224,10 @@ private fun startDelayOption(options: dynamic): Duration? {
     return ms.toLong().milliseconds
 }
 
-/** Runs one cycle now, behind any cycle in flight. */
+/**
+ * Runs one cycle for the host's explicit call; the SDK never calls it. Called before `start`, it runs one cycle now;
+ * called after `start`, it waits for the first-cycle slot, then runs behind the cycle in flight.
+ */
 @Suppress("NON_EXPORTABLE_TYPE")
 @JsExport
 fun cycle(handle: Any): Promise<Unit> = call(handle) { tracker.cycle() }

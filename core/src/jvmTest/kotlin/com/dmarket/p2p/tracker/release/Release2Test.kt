@@ -165,4 +165,64 @@ class Release2Test {
         assertTrue(doc.contains("first-cycle slot") || doc.contains("first cycle slot"), "after start it waits for the first-cycle slot")
         assertTrue(doc.contains("never calls", ignoreCase = true), "the SDK never calls it")
     }
+
+    @Test
+    fun the_2_0_0_entry_says_a_prover_the_library_killed_backs_nothing_off() {
+        val s = section("2.0.0")
+        val line = s.lines().firstOrNull { it.startsWith("- ") && it.contains("DMA-1258") }
+        assertTrue(line != null, "2.0.0 has no line for the prover the library killed itself")
+        assertTrue(
+            line!!.contains("backs nothing off", ignoreCase = true) || line.contains("no backoff", ignoreCase = true),
+            "the line says nothing is backed off: $line",
+        )
+        for (cause in listOf("error", "stop", "cancel")) {
+            assertTrue(line.contains(cause), "the line names the kill by `$cause`")
+        }
+    }
+
+    @Test
+    fun the_confinement_line_names_the_network_grant_on_nodes_with_a_network_scope() {
+        val line = section("2.0.0").lines().first { it.contains("file reads limited to the package") }
+        assertTrue(line.contains("network", ignoreCase = true), "the confinement line names the network grant")
+        assertTrue(line.contains("DMA-1267"), "the confinement line carries the network grant ticket")
+    }
+
+    @Test
+    fun the_pruning_line_says_a_stale_handled_directive_id_is_settled_by_time() {
+        val line = section("2.0.0").lines().first {
+            it.startsWith("- ") &&
+                it.contains("tracker_handled_directives") &&
+                it.contains("pruned")
+        }
+        assertTrue(line.contains("DMA-1268"), "the pruning line carries the time-window ticket: $line")
+        assertTrue(
+            !line.contains("none of the deals tracked at the first heartbeat"),
+            "the pruning line keeps the old tracked-at-load wording",
+        )
+        assertTrue(
+            line.contains("time", ignoreCase = true) || line.contains("window", ignoreCase = true),
+            "the pruning line says time settles it: $line",
+        )
+    }
+
+    @Test
+    fun every_fix_ticket_of_the_review_rounds_has_a_line_in_the_2_0_0_entry() {
+        val s = section("2.0.0")
+        val missing = listOf("DMA-1258", "DMA-1267", "DMA-1268").filterNot { id ->
+            s.lines().any { it.startsWith("- ") && it.contains(id) }
+        }
+        assertTrue(missing.isEmpty(), "2.0.0 has no line for: $missing")
+    }
+
+    @Test
+    fun the_cycle_doc_comment_in_the_source_matches_the_declaration() {
+        val root = repoFile("CHANGELOG.md").parentFile
+        val src = File(root, "headless-js/src/jsMain/kotlin/com/dmarket/p2p/headless/HeadlessApi.kt").readLines()
+        val at = src.indexOfFirst { it.startsWith("fun cycle(handle: Any)") }
+        assertTrue(at > 0, "HeadlessApi.kt has no `fun cycle(handle: Any)`")
+        val doc = src.subList(0, at).takeLastWhile { !it.startsWith("fun ") && it.isNotBlank() }.joinToString("\n")
+        assertTrue(!doc.contains("behind any cycle in flight"), "cycle doc keeps the old wording: $doc")
+        assertTrue(doc.contains("before `start`"), "cycle doc covers before start: $doc")
+        assertTrue(doc.contains("first-cycle slot"), "after start it waits for the first-cycle slot: $doc")
+    }
 }
