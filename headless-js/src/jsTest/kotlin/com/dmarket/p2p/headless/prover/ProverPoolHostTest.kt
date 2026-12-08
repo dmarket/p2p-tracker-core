@@ -63,6 +63,7 @@ class ProverPoolHostTest {
         sessionMs: Long = 5_000,
         assetsDir: String = "/nowhere",
         dir: String? = null,
+        pacing: UpgradePacing = UpgradePacing.NONE,
     ): ProverPoolHost {
         val dir = dir ?: tempDir()
         val script = join(dir, "fake-prover.js")
@@ -79,6 +80,7 @@ class ProverPoolHostTest {
                 proofsPerChild = proofsPerChild,
                 exitGrace = 300.milliseconds,
             ),
+            pacing = pacing,
         ).also {
             it.onChildMessage = ::collect
             pools += it
@@ -322,6 +324,66 @@ class ProverPoolHostTest {
         assertTrue(refused.exceptionOrNull()?.message == "unknown prover pool", "got $refused")
     }
 
+    /** A signer that numbers each account's signatures (`X-Sign-Date`) and records when each was made. */
+    private class RecordingSigner {
+        val signedAtMs = mutableListOf<Pair<String, Double>>()
+
+        fun forAccount(account: String) = NotaryUpgradeSigner {
+            signedAtMs += account to (js("performance.now()") as Double)
+            val count = signedAtMs.count { it.first == account }
+            NotaryUpgradeHeaders(mapOf("X-Api-Key" to account, "X-Sign-Date" to count.toString(), "X-Request-Sign" to "s"))
+        }
+
+        fun of(account: String): List<Double> = signedAtMs.filter { it.first == account }.map { it.second }
+    }
+
+    @Test
+    fun one_account_with_four_slots_signs_its_upgrades_at_least_2_1_s_apart_and_another_account_is_not_held_by_it() = runTest {
+        val pool = pool(size = 4, pacing = UpgradePacing())
+        val signer = RecordingSigner()
+        val outcomes = withContext(Dispatchers.Default) {
+            val a = (1..4).map { n -> async { pool.prove("acct-a", 1_000L + n, proof("deal-$n", "acct-a"), signer.forAccount("acct-a")) } }
+            delay(300)
+            val b = async { pool.prove("acct-b", 1_000L, proof("deal-b", "acct-b"), signer.forAccount("acct-b")) }
+            withTimeout(20_000) { (a + b).map { it.await() } }
+        }
+        outcomes.forEach { assertIs<HostedProofOutcome.Proved>(it) }
+        val a = signer.of("acct-a")
+        assertEquals(4, a.size)
+        a.zipWithNext().forEach { (x, y) -> assertTrue(y - x >= 2_050, "acct-a's upgrades ${a.map { it.toLong() }} are under 2.1 s apart") }
+        // Kong's windows: at most 3 in any second, at most 30 in any minute.
+        for (start in a) {
+            assertTrue(a.count { it >= start && it < start + 1_000 } <= 3)
+            assertTrue(a.count { it >= start && it < start + 60_000 } <= 30)
+        }
+        val b = signer.of("acct-b").single()
+        assertTrue(b < a.last(), "acct-b signed without waiting behind acct-a's pacing")
+    }
+
+    @Test
+    fun an_upgrade_refused_429_waits_for_its_account_then_longer_when_repeated_and_never_backs_the_pool_off() = runTest {
+        val pacing = UpgradePacing(spacing = 0.milliseconds, refusedWait = 1_000.milliseconds, repeatedRefusedWait = 3_000.milliseconds)
+        val pool = pool(mode = "refuse-429-twice", size = 2, pacing = pacing)
+        val signer = RecordingSigner()
+        val outcome = withContext(Dispatchers.Default) {
+            val a = async { pool.prove("acct-a", 1_000L, proof("deal-a", "acct-a"), signer.forAccount("acct-a")) }
+            until("the first 429") { signer.of("acct-a").size >= 1 && reported("asked").size >= 1 }
+            delay(200)
+            assertEquals(null, pool.notaryBackoffUntilMs(), "a 429 is the account's wait, not the pool's")
+            assertEquals(1, reported("asked").size, "the slot was not granted again at once")
+            // Another account is not held by acct-a's wait.
+            val b = async { pool.prove("acct-b", 2_000L, proof("deal-b", "acct-b"), signer.forAccount("acct-b")) }
+            assertIs<HostedProofOutcome.Proved>(withTimeout(5_000) { b.await() })
+            withTimeout(15_000) { a.await() }
+        }
+        // Retried by the pool, not answered as a failure: the tracker's notary breaker never hears of it.
+        assertIs<HostedProofOutcome.Proved>(outcome)
+        val a = signer.of("acct-a")
+        assertEquals(3, a.size, "two refused, the third proved: ${a.map { it.toLong() }}")
+        assertTrue(a[1] - a[0] >= 950, "the first 429 waits 1 s: ${a.map { it.toLong() }}")
+        assertTrue(a[2] - a[1] >= 2_950, "a 429 again within a minute waits longer: ${a.map { it.toLong() }}")
+    }
+
     private companion object {
         const val FAKE_CHILD = """
             const fs = require('fs');
@@ -340,6 +402,7 @@ class ProverPoolHostTest {
                 const deal = msg.request.dealId;
                 observe('assets', attempt(() => fs.readFileSync(path.join(msg.settings.assetsDir, 'glue.js'))) === 'done' ? 'read' : 'refused');
                 observe('served', deal + ' ' + msg.steamSessionId);
+                if (mode === 'refuse-429-twice') observe('asked', deal);
                 if (mode === 'refuse-503') {
                   process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 503 } }));
                   return;
@@ -348,6 +411,11 @@ class ProverPoolHostTest {
                 const delay = deal.startsWith('mid-') ? 400 : 50;
                 setTimeout(() => process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id })), delay);
               } else if (msg.type === 'headers') {
+                // The signer numbers each account's signatures: Kong answers acct-a's first two upgrades 429.
+                if (mode === 'refuse-429-twice' && msg.headers['X-Api-Key'] === 'acct-a' && Number(msg.headers['X-Sign-Date']) <= 2) {
+                  process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 429 } }));
+                  return;
+                }
                 process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=:' + process.pid }));
               }
             });

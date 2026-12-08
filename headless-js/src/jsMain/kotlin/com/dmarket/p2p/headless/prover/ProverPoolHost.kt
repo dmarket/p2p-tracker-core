@@ -91,6 +91,7 @@ class ProverPoolHost(
     private val onLine: (pid: String, stream: String, line: String) -> Unit = { _, _, _ -> },
     private val onNotice: (message: String, warning: Boolean, fields: List<Pair<String, String?>>) -> Unit = { _, _, _ -> },
     private val onEvent: (PoolEvent) -> Unit = {},
+    private val pacing: UpgradePacing = UpgradePacing(),
 ) {
     init {
         require(size in 1..MAX_SIZE) { "the prover pool size must be 1..$MAX_SIZE, was $size" }
@@ -131,6 +132,8 @@ class ProverPoolHost(
     private val waiters = mutableMapOf<Triple<String, String, ProofKind>, Waiter>()
     private val children = mutableListOf<PoolChild>()
     private val backoff = ProverBackoff()
+    private val started = TimeSource.Monotonic.markNow()
+    private val pacer = UpgradePacer(pacing) { started.elapsedNow() }
 
     /** A Steam proxy's own wait is one account's: another account's proxy is not at fault. */
     private val proxyBackoffs = mutableMapOf<String, ProverBackoff>()
@@ -227,6 +230,7 @@ class ProverPoolHost(
         }
         children.filter { it.label == accountLabel && it.running == null }.forEach { killed += stop(it) }
         queue.requests().filter { it.accountLabel == accountLabel }.forEach { queue.remove(it.accountLabel, it.dealId) }
+        pacer.forget(accountLabel)
         pump()
         return killed
     }
@@ -275,7 +279,12 @@ class ProverPoolHost(
     private fun pump() {
         if (closed) return
         while (true) {
-            val next = queue.nextToGrant() ?: return
+            // An account waiting out a 429 is passed over; the others are not held back by it.
+            val next = queue.nextToGrant { label -> pacer.refusedFor(label) != null }
+            if (next == null) {
+                if (queue.nextToGrant() != null) scheduleRetry()
+                return
+            }
             if (backoff.blocked(clock.now()) != null) {
                 scheduleRetry()
                 return
@@ -354,6 +363,7 @@ class ProverPoolHost(
                 childSettings,
                 limits,
                 START_ALLOWANCE,
+                beforeSign = { awaitUpgradeTurn(waiter.label) },
             ).scrubbed(proof.steamProxy)
         } catch (e: CancellationException) {
             child.process.kill()
@@ -363,6 +373,7 @@ class ProverPoolHost(
         waiter.child = null
         child.process.provingDirect = false
         val failure = (outcome as? HostedProofOutcome.Failed)?.failure
+        if (failure.isRateLimited()) pacer.refused(waiter.label)
         if (failure is ProofFailure.ProverKilled || child.process.gone || child.process.served >= limits.proofsPerChild) retire(child)
         // Cancelled meanwhile: its waiter is already answered and out of the tables.
         if (closed || waiters[waiter.key] !== waiter) {
@@ -418,7 +429,13 @@ class ProverPoolHost(
      * A failure the notary's or the machine's trouble caused, not this proof's: the request waits and runs again. A
      * prover killed for memory is one; a wedged one (a deadline passed) or one cut for a proxy answers its tracker.
      */
-    private fun retryable(failure: ProofFailure): Boolean = when (failure) {
+    private fun retryable(failure: ProofFailure): Boolean = when {
+        // Kong's per-account limit, not the notary's trouble: the request waits for its account and runs again.
+        failure.isRateLimited() -> true
+        else -> retryableOtherwise(failure)
+    }
+
+    private fun retryableOtherwise(failure: ProofFailure): Boolean = when (failure) {
         is ProofFailure.ProverKilled -> failure.cause == KillCause.OUT_OF_MEMORY
         is ProofFailure.UpgradeRefused, is ProofFailure.SessionClosed, is ProofFailure.NotaryUnreachable ->
             ProverBackoff.waitAfter(failure, 0).let { it != null && it != Duration.INFINITE }
@@ -458,10 +475,17 @@ class ProverPoolHost(
         child.process.end(limits.exitGrace)
     }
 
+    /** Waits until [label] may sign an upgrade: its spacing since the last, and any 429 it is waiting out. */
+    private suspend fun awaitUpgradeTurn(label: String) {
+        while (true) delay(pacer.take(label) ?: return)
+    }
+
     private fun scheduleRetry() {
         if (retryTimer?.isActive == true) return
         retryTimer = scope.launch {
             delay(RETRY_POLL_MS)
+            // Done waiting: a pump that finds the wait still on must be able to arm the next poll.
+            retryTimer = null
             pump()
         }
     }
@@ -522,3 +546,8 @@ class PooledProofHost(
         if (ownsPool) pool.close() else pool.cancelAccountNow(accountLabel)
     }
 }
+
+/** An upgrade Kong refused for the account's rate (`429`): the account waits, the pool and the breaker do not. */
+private fun ProofFailure?.isRateLimited(): Boolean = this is ProofFailure.UpgradeRefused && status == TOO_MANY_REQUESTS
+
+private const val TOO_MANY_REQUESTS = 429

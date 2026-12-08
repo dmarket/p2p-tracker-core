@@ -72,6 +72,10 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
     /** The request a free slot goes to next, without removing it: a failing one is retried like a queued one. */
     fun nextToGrant(): ProofRequest? = grantable().firstOrNull()?.let(::snapshot)
 
+    /** [nextToGrant] among the accounts [skip] does not hold back. */
+    fun nextToGrant(skip: (accountLabel: String) -> Boolean): ProofRequest? =
+        grantable().firstOrNull { !skip(it.accountLabel) }?.let(::snapshot)
+
     private fun snapshot(entry: Entry) = requests().first {
         it.accountLabel == entry.accountLabel &&
             it.dealId == entry.dealId &&

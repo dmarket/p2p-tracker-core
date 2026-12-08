@@ -164,6 +164,9 @@ data class TickOutcome(val directivesExecuted: Int = 0, val reportsSent: Int = 0
  */
 private const val RESTART_SETTLE_LEASE_TTLS = 3
 
+/** The notary upgrade's status when Kong refuses it for the account's rate: not counted by the notary breaker. */
+private const val UPGRADE_RATE_LIMITED = 429
+
 /** Reported outcome error for a create blocked by the wrong-account guard (releases the backend lease). */
 private const val ACCOUNT_MISMATCH_ERROR =
     "steam account mismatch: the DMarket-linked Steam account differs from the authenticated Steam session"
@@ -4352,7 +4355,10 @@ class TradeTrackerLoop(
             // A request that never started waited, it did not prove: refused at the grant or dropped at close, its clock
             // began at the wait. Waiting never counts toward the breaker.
             val neverStarted = hosted is ProofFailure.NotStarted
-            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut && !neverStarted) {
+            // An upgrade refused for the account's rate (Kong's 429) never reached the notary or engaged the prover:
+            // the host paces it and runs it again, and a park it armed would hold every deal of the account for it.
+            val rateLimited = hosted is ProofFailure.UpgradeRefused && hosted.status == UPGRADE_RATE_LIMITED
+            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut && !neverStarted && !rateLimited) {
                 notaryThrottle.onResult(generated = false, now = clock.now())
             }
             // A refusal that names the online budget it needed is the one failure on this path that teaches

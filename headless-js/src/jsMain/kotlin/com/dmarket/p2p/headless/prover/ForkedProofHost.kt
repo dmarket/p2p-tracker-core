@@ -27,7 +27,8 @@ import kotlin.time.TimeSource
  *
  * @property connectDeadline from the proof's start (the fork, for a fresh child) to the child asking for its upgrade
  *   headers: catches a child that wedges before it connects.
- * @property sessionDeadline from that ask to the answer: the notary's queue wait plus the session.
+ * @property sessionDeadline from that ask to the answer: the notary's queue wait plus the session. A wait for the
+ *   account's turn to sign (the prover pool's upgrade pacing) comes before it.
  * @property proofsPerChild proofs one child serves before it is ended; 1 means a fresh process per proof.
  * @property exitGrace how long an ended child, or one whose IPC channel closed, gets to exit before it is killed.
  */
@@ -242,6 +243,7 @@ internal suspend fun runProofOnChild(
     settings: ProverSettings,
     limits: ProverLimits,
     startAllowance: Duration = Duration.ZERO,
+    beforeSign: suspend () -> Unit = {},
 ): HostedProofOutcome {
     val started = TimeSource.Monotonic.markNow()
     // A fresh child is still starting when the proof reaches it: that time is the allowance, not the notary's.
@@ -278,6 +280,9 @@ internal suspend fun runProofOnChild(
                 val message = runCatching { ProverIpc.fromChild(event.text) }.getOrNull()?.takeIf { it.id == id } ?: continue
                 when (message) {
                     is FromChild.HeadersWanted -> {
+                        // The account's turn to open a notary session (the pool's pacing); the slot is held meanwhile,
+                        // and the session deadline counts from the turn, not from the ask.
+                        beforeSign()
                         if (connected == null) connected = TimeSource.Monotonic.markNow()
                         val reply = try {
                             ToChild.Headers(id, headers = upgrade.sign().values)

@@ -3810,6 +3810,39 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun upgrades_refused_429_for_the_accounts_rate_do_not_arm_the_breaker() = runTest {
+        // Kong's notary-wss row refuses an account's upgrades past 3 a second or 30 a minute with 429. The notary was
+        // never reached and the prover did nothing: past `countedFailureMinMs` (a fresh prover's boot), only the
+        // rate carve-out keeps them from parking every deal of the account.
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.UpgradeRefused(429))
+            onProve = { clock.advance(2.seconds) }
+        }
+        val events = RecordingEventObserver()
+
+        threeProofLoop(notary, clock, events = events).runOnce()
+
+        assertEquals(3, notary.proven.size, "429s must not park the deals behind them")
+        assertTrue(parkedSuppressions(events).isEmpty(), "nothing should have been parked")
+    }
+
+    @Test
+    fun slow_upgrade_refusals_other_than_429_still_arm_the_breaker() = runTest {
+        // The carve-out is the rate's alone: a 503 from a busy notary still counts.
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.UpgradeRefused(503))
+            onProve = { clock.advance(2.seconds) }
+        }
+        val events = RecordingEventObserver()
+
+        threeProofLoop(notary, clock, events = events).runOnce()
+
+        assertTrue(notary.proven.size < 3, "a busy notary's refusals park the deals behind them")
+    }
+
+    @Test
     fun proofs_cut_because_the_first_steam_proxy_was_pushed_do_not_arm_the_breaker() = runTest {
         // Headless: a proof running without a proxy when the account's first one is pushed is killed so its Steam leg
         // never goes direct. Not the prover's fault, and it must run again at once through the proxy.
