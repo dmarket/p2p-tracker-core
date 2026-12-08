@@ -16,7 +16,7 @@ GitHub Release.
 
 ### Changed
 
-- On a deal where this device is the buyer, a decisive status the backend asks a proof for is now proven like the seller's, on every cycle and wake and for every site, `offer_confirmed` included (DMA-1303).
+- On a deal where this device is the buyer, a decisive status the backend asks a proof for is now proven like the seller's, on every cycle and wake and for every site, `offer_confirmed` included. When DMarket refuses the buyer's proof, its status report still goes once, so a transition the seller proved first is not left pending (DMA-1303).
 - Android: a proof DMarket refused is not proven again by a later wake or cold start for `NotaryConfig.acceptedProofTtlMs`. `TrackerProgressStore` gains `loadRefusedProofs`, `recordRefusedProof` and `clearRefusedProofs` with no-op defaults, read only with the new `LoopConfig.persistRefusedProofs` (DMA-1303).
 
 ### Removed

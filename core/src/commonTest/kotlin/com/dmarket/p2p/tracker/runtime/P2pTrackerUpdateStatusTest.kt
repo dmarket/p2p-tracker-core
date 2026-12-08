@@ -507,6 +507,25 @@ class P2pTrackerUpdateStatusTest {
     }
 
     @Test
+    fun the_buyers_refused_proof_whose_report_dmarket_took_is_no_refusal() = runTest {
+        // The seller proved offer 2 first: p2p refuses the buyer's second proof and takes its report.
+        val setup = buyer(code = 2).apply { marketplace.proofVerified = false }
+        val tracker = tracker(setup)
+
+        assertNull(tracker.updateStatus(deal).failure)
+    }
+
+    @Test
+    fun the_buyers_refused_proof_whose_report_dmarket_refused_too_is_a_refusal() = runTest {
+        val setup = buyer(code = 2).apply {
+            marketplace.proofVerified = false
+            marketplace.tradeStatusAccepted = false
+        }
+
+        assertEquals(UpdateFailure.PROOF_REFUSED, tracker(setup).updateStatus(deal).failure)
+    }
+
+    @Test
     fun a_wake_proves_the_buyers_transition() = runTest {
         // The backend decides through proofRequired and proofSites; the buyer's role holds no proof back.
         val setup = buyer()
@@ -671,6 +690,7 @@ class P2pTrackerUpdateStatusTest {
     fun a_refusal_under_a_permit_still_latches() = runTest {
         val setup = buyer()
         setup.marketplace.proofVerified = false
+        setup.marketplace.tradeStatusAccepted = false
         val tracker = tracker(setup)
         assertEquals(UpdateFailure.PROOF_REFUSED, tracker.updateStatus(deal, retries = 1).failure)
 

@@ -1342,19 +1342,6 @@ class TradeTrackerLoop(
     var proofsOutOfBudget: Boolean = false
 
     /**
-     * The deal whose buyer started this cycle by their own action (`P2pTracker.updateStatus`), or `null`; read only with
-     * [buyerProofWithoutPermit]. Set by `P2pTracker` before each cycle.
-     */
-    var buyerProofsFor: DealId? = null
-
-    /**
-     * The buyer's proof of [buyerProofsFor] runs without the deal's update permit (`P2pTracker.updateStatus` after the
-     * return from Steam). Its refusal is a late proof (the deal moved on: `verified: false`, a 404): the event is
-     * emitted and the transition latched like any refusal, but its report goes once without a proof instead of waiting.
-     */
-    var buyerProofWithoutPermit: Boolean = false
-
-    /**
      * Hears each notary session a proof attempt ran for a deal, once it ends: a proof, a failure after the notary's
      * `101`, a cut after it (the user's Cancel on T-14 or the cycle's deadline, said by the prover as a
      * [NotarySessionCutException]), or the prover's own cancel. Not an attempt the notary never took
@@ -3679,8 +3666,10 @@ class TradeTrackerLoop(
                 recordAcceptedProof(intent)
                 clearRefusedProofs(setOf(intent))
             } else {
-                // A late proof of the buyer's return from Steam: latched like any refusal, but its report is not held.
-                if (buyerProofWithoutPermit && role == DealRole.BUYER && intent.dealId == buyerProofsFor) proofUnprovable += intent
+                // The buyer's refusal: latched like any, but its report is not held. The seller's tracker may have proven
+                // the transition first, and p2p then refuses the second proof (the deal moved on) but takes the report
+                // of a proven transition; else the report goes once unproven, like the late proof of a return from Steam.
+                if (role == DealRole.BUYER) proofUnprovable += intent
                 proofRejected += intent
                 recordRefusedProof(intent)
                 // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
