@@ -25,6 +25,7 @@ GitHub Release.
 
 ### Added
 
+- Headless: each stable release of `@dmarket/p2p-tracker-headless` is attested keyless with cosign (`attest-blob`, a SLSA v1 provenance statement over the tarball npm serves, signed by the CircleCI release job); the bundle and a ready `cosign verify-blob-attestation` command come with the GitHub Release (README, "Verify the headless package").
 - Headless: `createProverPool`, `closeProverPool` and `proverPoolState` for the process-wide prover pool (queue in memory only, one notary backoff per pool, a request that keeps failing stays queued as `failing` until its deal leaves tracking, deadline-ordered backlog prediction with `atRisk`) (DMA-1083).
 - Headless: `createHeadlessTracker({accountLabel})` names a tracker in pool state, events and lines (1 to 64 of `[A-Za-z0-9._-]`, `"default"` when unset), and `createHeadlessTracker({startDelayMs})` delays the first cycle after `start` (0 by default), and `start(handle, {startDelayMs})` replaces it, counted from that call; no cycle runs before `start`, whatever is pushed, and a push before it only marks the first cycle due (DMA-1083).
 - Headless: `setSteamWrites(handle, enabled)` switches Steam writes (create and cancel offers) of a running tracker on or off without stopping it (DMA-1083).
