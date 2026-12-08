@@ -519,6 +519,25 @@ exception living in a dev module.
   (`trade-tracker-domain` too) — *planned; Maven Central publishing is not wired yet.*
 - **iOS:** XCFramework via a SwiftPM binary target — *once the iOS target is enabled.*
 
+### Verify the headless package
+
+From 2.0, each stable release of `@dmarket/p2p-tracker-headless` is attested keyless with
+[Sigstore](https://www.sigstore.dev/) (cosign 3 or later): a SLSA v1 provenance statement over the exact tarball npm
+serves, signed by this repository's CircleCI project and logged in Rekor. The bundle is attached to the version's
+[GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases) as `<tarball>.sigstore.json`, and the
+Release's **Verify** section prints these commands with the signer filled in:
+
+```bash
+npm pack @dmarket/p2p-tracker-headless@<version>
+cosign verify-blob-attestation dmarket-p2p-tracker-headless-<version>.tgz \
+  --bundle dmarket-p2p-tracker-headless-<version>.tgz.sigstore.json --type slsaprovenance1 \
+  --certificate-identity https://circleci.com/api/v2/projects/<project-id>/pipeline-definitions/<pipeline-definition-id> \
+  --certificate-oidc-issuer https://oidc.circleci.com/org/<organization-id>
+```
+
+`npm pack` checks the tarball against the registry's integrity; the attestation ties that tarball to this repository's
+release pipeline. A tarball that fails the check is not the one that was released: do not install it.
+
 ---
 
 ## Usage

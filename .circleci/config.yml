@@ -345,6 +345,16 @@ jobs:
               echo "Created GitHub Release v$VERSION."
             fi
           NATIVE_RELEASE_COMMAND
+
+          # --- The headless tarball npm serves, attested keyless (cosign attest-blob, CircleCI OIDC). ---
+          # npm trusted publishing records no provenance for a CircleCI build; this attestation stands in for it.
+          # After the Release exists: the bundle and the Verify section go to it. A re-run attests again (one
+          # more Rekor entry) and attaches nothing twice.
+          bash scripts/ci/install-cosign.sh "$HOME/bin"
+          export PATH="$HOME/bin:$PATH"
+          HEADLESS_NAME="$(node -p "require('./headless-js/build/dist/js/productionLibrary/package.json').name")"
+          bash scripts/ci/attest-tarball.sh "$HEADLESS_NAME" "$VERSION" /tmp/attestation
+          bash .circleci/release-writer.sh -- bash scripts/ci/publish-attestation.sh /tmp/attestation
           fi
 
   delete_release_branch:
