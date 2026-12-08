@@ -1036,7 +1036,10 @@ class P2pTracker(
                     in BLOCKED_PROOF_REASONS -> probe.proofBlocked = true
                 }
                 // The same bytes' refusal stands: a manual run that meets the latch says so, not success.
-                if (event.reason == ProofSkipReason.ALREADY_REFUSED.message) probe.proofRefused += event.dealId
+                if (event.reason == ProofSkipReason.ALREADY_REFUSED.message) {
+                    probe.proofRefused += event.dealId
+                    probe.refusedAxes += event.dealId to event.source
+                }
                 deal(event.dealId) { it.copy(proofState = ProofState.PENDING) }
             }
             is LifecycleEvent.ProofFailed -> {

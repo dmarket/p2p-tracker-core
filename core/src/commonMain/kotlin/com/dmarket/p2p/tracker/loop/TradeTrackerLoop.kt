@@ -3856,7 +3856,8 @@ class TradeTrackerLoop(
         val acceptedIntents = accepted.map { ProofIntent(it.dealId, it.source, it.steamStatusCode) }.toSet()
         clearAcceptedProofs(acceptedIntents)
         // An unproven report leaves the transition open (no baseline), so its refusal stands; a buyer's settled one does not.
-        clearRefusedProofs(acceptedIntents - stillOpen)
+        // A 12 still waiting on its attribution is reported again, so a new process must still see its refusal.
+        clearRefusedProofs((acceptedIntents - stillOpen).filterNotTo(HashSet()) { (it.dealId to it.source) in attributionPending })
         // The unproven claims are released on the same event, MINUS the ones that were just claimed: those
         // transitions are still open by the paragraph above, so releasing their claim would re-send the same
         // unproven report on the next cycle, and every cycle after it. A claim is released when the

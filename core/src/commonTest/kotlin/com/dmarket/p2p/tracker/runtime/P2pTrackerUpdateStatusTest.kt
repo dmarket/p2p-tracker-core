@@ -519,6 +519,21 @@ class P2pTrackerUpdateStatusTest {
     }
 
     @Test
+    fun the_buyers_report_lost_after_a_refusal_settles_on_the_next_update() = runTest {
+        val setup = buyer(code = 2).apply {
+            marketplace.proofVerified = false
+            marketplace.reportTradeStatusThrows = true
+        }
+        val tracker = tracker(setup)
+        tracker.updateStatus(deal)
+        setup.marketplace.reportTradeStatusThrows = false
+        clock.advance(10.minutes)
+
+        assertNull(tracker.updateStatus(deal).failure, "the latched refusal's report went and DMarket took it")
+        assertEquals(1, setup.notary.proven.size)
+    }
+
+    @Test
     fun the_buyers_refused_proof_whose_report_dmarket_refused_too_is_a_refusal() = runTest {
         val setup = buyer(code = 2).apply {
             marketplace.proofVerified = false
