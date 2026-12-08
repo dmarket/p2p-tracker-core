@@ -38,6 +38,7 @@ private data class StoredReportedStatus(
     val lastHistoryCode: Int? = null,
     val historyInitiatorReported: Boolean = false,
     val historySettlementReported: Boolean = false,
+    val offerId: String? = null,
 )
 
 /**
@@ -168,13 +169,25 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         val json = storage.get(DeviceVaultKeys.TRACKER_REPORTED) ?: return emptyMap()
         val stored = runCatching { TrackerJson.decodeFromString(reportedSerializer, json) }.getOrNull() ?: return emptyMap()
         return stored.entries.associate { (id, s) ->
-            DealId(id) to ReportedStatus(s.lastOfferCode, s.lastHistoryCode, s.historyInitiatorReported, s.historySettlementReported)
+            DealId(id) to ReportedStatus(
+                s.lastOfferCode,
+                s.lastHistoryCode,
+                s.historyInitiatorReported,
+                s.historySettlementReported,
+                s.offerId?.takeIf { it.isNotBlank() }?.let(::OfferId),
+            )
         }
     }
 
     override suspend fun recordReported(updates: Map<DealId, ReportedStatus>) = reportedMutex.withLock {
         val merged = (loadReported() + updates).entries.associate { (id, s) ->
-            id.value to StoredReportedStatus(s.lastOfferCode, s.lastHistoryCode, s.historyInitiatorReported, s.historySettlementReported)
+            id.value to StoredReportedStatus(
+                s.lastOfferCode,
+                s.lastHistoryCode,
+                s.historyInitiatorReported,
+                s.historySettlementReported,
+                s.offerId?.value,
+            )
         }
         storage.set(DeviceVaultKeys.TRACKER_REPORTED, TrackerJson.encodeToString(reportedSerializer, merged))
     }

@@ -2046,7 +2046,9 @@ class TradeTrackerLoopTest {
 
         val sent = mp.tradeStatusReports
         assertEquals(2, sent.size, "both axes were sent")
-        assertNull(progress.loadReported()[DealId("deal-1")], "one deal-level result cannot answer either axis")
+        val stored = progress.loadReported()[DealId("deal-1")]
+        assertNull(stored?.lastOfferCode, "one deal-level result cannot answer either axis")
+        assertNull(stored?.lastHistoryCode, "one deal-level result cannot answer either axis")
         val failures = events.events.filterIsInstance<LifecycleEvent.TradeStatusReportFailed>()
         assertEquals(setOf("offer", "history"), failures.mapTo(mutableSetOf()) { it.source })
         assertTrue(failures.any { it.steamStatusCode == ROLLBACK_CODE })
@@ -2326,7 +2328,15 @@ class TradeTrackerLoopTest {
         val events = RecordingEventObserver()
         val progress = InMemoryTrackerProgressStore()
         progress.recordReported(
-            mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = ROLLBACK_CODE, historyInitiatorReported = true)),
+            mapOf(
+                DealId("deal-1") to
+                    ReportedStatus(
+                        lastOfferCode = 3,
+                        lastHistoryCode = ROLLBACK_CODE,
+                        historyInitiatorReported = true,
+                        offerId = OfferId("offer-1"),
+                    ),
+            ),
         )
         val mp = FakeMarketplaceClient(
             heartbeatResponse = HeartbeatResponse(
@@ -3117,6 +3127,72 @@ class TradeTrackerLoopTest {
         assertEquals(1, mp.proofsSubmitted.size, "proof must be submitted for decisive + proof_required")
         assertEquals(DealId("d1"), mp.proofsSubmitted[0].dealId)
         assertEquals(1, outcome.proofsSubmitted)
+    }
+
+    @Test
+    fun a_new_offer_under_the_same_deal_id_closing_on_the_same_code_is_proven_again() = runTest {
+        // DMA-1299: the same buyer and listing get the same deal id. Offer A was declined and proven, the deal left
+        // tracking, and offer B of the "new" deal was declined before this device first saw it. Keyed by deal only,
+        // the baseline already held 7, so B's decline was deduped and the deal stayed Active.
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val mp = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-A", proofRequired = true)), ttlSeconds = 60),
+        )
+        val l = loop(marketplace = mp, reader = reader)
+        l.runOnce()
+        assertEquals(1, mp.proofsSubmitted.size)
+
+        mp.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        reader.offers = mapOf(OfferId("offer-B") to 7)
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-B", proofRequired = true)), ttlSeconds = 60)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        assertEquals(2, mp.proofsSubmitted.size, "offer B's decline is another transition and needs its own proof")
+        assertEquals(listOf(7, 7), mp.tradeStatusReports.map { it.steamStatusCode })
+    }
+
+    @Test
+    fun a_replacement_offer_under_a_tracked_deal_does_not_inherit_the_old_offers_proof() = runTest {
+        // The old offer's proof was verified but its report refused, so the accepted-proof ledger still holds
+        // (d1, offer, 7). A replacement offer closing on 7 must mint its own proof, not ride the old verdict.
+        val progress = InMemoryTrackerProgressStore()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val mp = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-A", proofRequired = true)), ttlSeconds = 60),
+        ).apply { tradeStatusAccepted = false }
+        val l = loop(marketplace = mp, reader = reader, progress = progress)
+        l.runOnce()
+        assertEquals(setOf(ProofIntent(DealId("d1"), TradeStatusSource.OFFER, 7)), progress.loadAcceptedProofs().keys)
+
+        reader.offers = mapOf(OfferId("offer-B") to 7)
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-B", proofRequired = true)), ttlSeconds = 60)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        assertEquals(2, mp.proofsSubmitted.size)
+        assertEquals(OfferId("offer-B"), progress.loadReported()[DealId("d1")]?.offerId)
+    }
+
+    @Test
+    fun a_baseline_from_an_earlier_build_without_an_offer_id_is_started_over() = runTest {
+        // Owner's call (DMA-1299): an entry with no offer id may belong to an older offer, so it costs one re-report.
+        val progress = InMemoryTrackerProgressStore()
+        progress.recordReported(mapOf(DealId("d1") to ReportedStatus(lastOfferCode = 7)))
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 7))
+        val mp = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-1", proofRequired = true)), ttlSeconds = 60),
+        )
+        val l = loop(marketplace = mp, reader = reader, progress = progress)
+        l.runOnce()
+        l.runOnce()
+
+        assertEquals(1, mp.proofsSubmitted.size, "proven once, then the stamped baseline dedups it")
+        assertEquals(1, mp.tradeStatusReports.size)
+        assertEquals(ReportedStatus(lastOfferCode = 7, offerId = OfferId("offer-1")), progress.loadReported()[DealId("d1")])
     }
 
     @Test
@@ -4473,7 +4549,10 @@ class TradeTrackerLoopTest {
         val clock = FakeClock()
         val progress = InMemoryTrackerProgressStore()
         progress.recordReported(
-            mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3, historyInitiatorReported = true)),
+            mapOf(
+                DealId("deal-1") to
+                    ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3, historyInitiatorReported = true, offerId = OfferId("offer-1")),
+            ),
         )
         val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3))
         val loopState = InMemoryLoopStateStore().apply { setRevertWatchAt(clock.now()) }
@@ -4663,7 +4742,11 @@ class TradeTrackerLoopTest {
     fun the_watch_summary_counts_a_demanded_cycle_so_it_does_not_read_as_nothing_changed() = runTest {
         val clock = FakeClock()
         val progress = InMemoryTrackerProgressStore()
-        progress.recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3)))
+        progress.recordReported(
+            mapOf(
+                DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3, offerId = OfferId("offer-1")),
+            ),
+        )
         val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3))
         val events = RecordingEventObserver()
 

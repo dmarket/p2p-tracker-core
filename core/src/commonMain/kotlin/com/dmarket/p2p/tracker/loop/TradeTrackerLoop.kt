@@ -3512,7 +3512,7 @@ class TradeTrackerLoop(
             emit(LifecycleEvent.ProgressStoreFailed("loadReported", it.redactedSummary()))
             // Whatever the demand half above already submitted survives: it never used this read.
             return 0 to proofsSubmitted
-        }
+        }.let { startOverForNewOffers(tracking, it) }
         // Fold in what the BACKEND already holds before deciding what changed. [reportedBaseline] is this
         // device's own record, so a fresh install or a second device would otherwise re-detect — and re-prove —
         // transitions the backend closed long ago. Merged in memory only, never persisted: the heartbeat
@@ -4217,6 +4217,42 @@ class TradeTrackerLoop(
             .onFailure { emit(LifecycleEvent.ProgressStoreFailed("recordAcceptedProof", it.redactedSummary())) }
     }
 
+    /**
+     * Starts a deal's record over when its tracked offer is not the one [stored] belongs to (DMA-1299), and returns
+     * the baseline with those deals reset.
+     *
+     * A deal id outlives its offer: the same buyer and listing get the same deal id again, and a dead offer is
+     * replaced under a deal still tracked. Everything keyed by the deal and a Steam code (the dedup baseline, the
+     * accepted-proof ledger, the unproven claims, the refusal latch, kept proof bytes) then describes the old offer,
+     * and the new one closing on the same code (a buyer declining twice) was deduped and never proved, so the
+     * deal stayed open. The online budget and the freshness standing are not reset.
+     */
+    private suspend fun startOverForNewOffers(
+        tracking: List<TrackedDeal>,
+        stored: Map<DealId, ReportedStatus>,
+    ): Map<DealId, ReportedStatus> {
+        val fresh = tracking.mapNotNull { deal ->
+            deal.steamOfferId?.takeIf { it != stored[deal.dealId]?.offerId }?.let { deal.dealId to ReportedStatus(offerId = it) }
+        }.toMap()
+        if (fresh.isEmpty()) return stored
+        // Written first: a ledger wiped under a baseline that did not stick would be wiped again every pass.
+        runCatching { progress.recordReported(fresh) }.onFailure {
+            emit(LifecycleEvent.ProgressStoreFailed("recordReported", it.redactedSummary()))
+            return stored
+        }
+        val dealIds = fresh.keys
+        proofRejected.removeAll { it.dealId in dealIds }
+        dropUndeliveredProofs { slot, dealId -> slot is ProofIntent && dealId in dealIds }
+        runCatching { progress.loadAcceptedProofs() }.getOrNull()
+            ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
+            ?.let { clearAcceptedProofs(it) }
+        runCatching { unprovenClaims.load() }.getOrNull()
+            ?.filterTo(HashSet()) { it.dealId in dealIds }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { unprovenClaims.release(it) } }
+        return stored + fresh
+    }
+
     private suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) {
         if (intents.isEmpty()) return
         runCatching { progress.clearAcceptedProofs(intents) }
@@ -4592,8 +4628,11 @@ class TradeTrackerLoop(
     private suspend fun persistReported(reports: List<TradeStatusReport>, base: Map<DealId, ReportedStatus>) {
         if (reports.isEmpty()) return
         val updates = mutableMapOf<DealId, ReportedStatus>()
+        val offers = trackedDeals.associate { it.dealId to it.steamOfferId }
         for (report in reports) {
-            val current = updates[report.dealId] ?: base[report.dealId] ?: ReportedStatus()
+            val stored = updates[report.dealId] ?: base[report.dealId] ?: ReportedStatus()
+            // Filled only when missing: an entry that names another offer is reset by [startOverForNewOffers], not here.
+            val current = if (stored.offerId == null) stored.copy(offerId = offers[report.dealId]) else stored
             updates[report.dealId] = when (report.source) {
                 TradeStatusSource.OFFER -> current.copy(lastOfferCode = report.steamStatusCode)
                 TradeStatusSource.HISTORY -> current.copy(

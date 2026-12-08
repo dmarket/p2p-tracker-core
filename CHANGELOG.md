@@ -14,6 +14,10 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Fixed
+
+- A new Steam offer under a deal id the device already tracked (the same buyer and listing again, or a replacement offer) is now reported and proven on its own, so a decline on the same code as the previous offer no longer leaves the deal open. A host with its own `TrackerProgressStore` must persist `ReportedStatus.offerId` (DMA-1299).
+
 ## [1.6.0-beta] - 2026-12-03
 
 ### Added

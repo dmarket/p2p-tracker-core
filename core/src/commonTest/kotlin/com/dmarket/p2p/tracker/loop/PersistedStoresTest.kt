@@ -57,12 +57,15 @@ class PersistedStoresTest {
     fun tracker_progress_survives_a_new_instance() = runTest {
         val storage = InMemoryDeviceKeyValueStore()
         PersistedTrackerProgressStore(storage).apply {
-            recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12)))
+            recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12, offerId = OfferId("offer-1"))))
             recordHandledDirectives(setOf(DirectiveId("dir-1")))
         }
 
         val reread = PersistedTrackerProgressStore(storage)
-        assertEquals(ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12), reread.loadReported()[DealId("deal-1")])
+        assertEquals(
+            ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12, offerId = OfferId("offer-1")),
+            reread.loadReported()[DealId("deal-1")],
+        )
         assertEquals(setOf(DirectiveId("dir-1")), reread.loadHandledDirectives())
     }
 
