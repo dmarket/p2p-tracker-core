@@ -299,8 +299,11 @@ internal suspend fun runProofOnChild(
 /** A child whose channel is gone can neither hear nor answer: the SDK ends it, so this failure backs nothing off. */
 private fun channelClosed(child: ForkedChild): HostedProofOutcome {
     child.kill()
-    return killed(KillCause.EXITED, "the prover's channel was closed")
+    return killed(KillCause.EXITED, PROVER_CHANNEL_CLOSED)
 }
+
+/** Why the SDK killed a prover whose IPC channel closed: the failure's detail, in place of the signal it sent. */
+internal const val PROVER_CHANNEL_CLOSED: String = "the prover's channel was closed"
 
 private fun killed(cause: KillCause, detail: String?) = HostedProofOutcome.Failed(ProofFailure.ProverKilled(cause, detail))
 
@@ -333,11 +336,18 @@ private fun Map<String, String>.toJsObject(): dynamic {
 internal sealed interface ChildEvent {
     data class Message(val text: String) : ChildEvent
 
-    data class Exited(val code: Int?, val signal: String?, val error: String? = null, val killedBySdk: Boolean = false) : ChildEvent {
+    /** [reason]: why the SDK killed it, when it says more than the signal it sent. */
+    data class Exited(
+        val code: Int?,
+        val signal: String?,
+        val error: String? = null,
+        val killedBySdk: Boolean = false,
+        val reason: String? = null,
+    ) : ChildEvent {
         /** A `SIGKILL` the SDK did not send is the kernel's out-of-memory kill; anything else ended it otherwise. */
         fun cause(): KillCause = if (signal == "SIGKILL" && !killedBySdk) KillCause.OUT_OF_MEMORY else KillCause.EXITED
 
-        fun detail(): String = error ?: signal?.let { "signal $it" } ?: "exit code $code"
+        fun detail(): String = error ?: reason ?: signal?.let { "signal $it" } ?: "exit code $code"
     }
 }
 
@@ -374,6 +384,7 @@ internal class ForkedChild(
     private var killedBySdk = false
     private var failedToStart = false
     private var killScheduled = false
+    private var killReason: String? = null
 
     /**
      * Whether the SDK, not the child, ended it: it killed the child (after an `error`, a closed channel, a stop or a
@@ -410,7 +421,7 @@ internal class ForkedChild(
         process.on("disconnect") {
             // A closed channel can neither carry the SDK's answer nor the child's: a child still there after the grace
             // is killed by the SDK. One that exits within it (a crash closes its channel too) ends on its own.
-            if (!gone && !killedBySdk) killAfter(exitGrace)
+            if (!gone && !killedBySdk) killAfter(exitGrace, PROVER_CHANNEL_CLOSED)
         }
         pipe(process.stdout, "stdout")
         pipe(process.stderr, "stderr")
@@ -420,7 +431,7 @@ internal class ForkedChild(
     private fun finish(code: Int?, signal: String?, error: String?) {
         if (gone) return
         gone = true
-        val exit = ChildEvent.Exited(code, signal, error, killedBySdk)
+        val exit = ChildEvent.Exited(code, signal, error, killedBySdk, killReason)
         onNotice(
             "prover exited",
             false,
@@ -461,13 +472,16 @@ internal class ForkedChild(
         killAfter(grace)
     }
 
-    /** Kills the child if it is still there after [grace]; once, whoever asks first. */
-    private fun killAfter(grace: Duration) {
+    /** Kills the child if it is still there after [grace], for [reason] when given; once, whoever asks first. */
+    private fun killAfter(grace: Duration, reason: String? = null) {
         if (killScheduled) return
         killScheduled = true
         val timer = js("setTimeout")(
             {
-                if (!gone) kill()
+                if (!gone) {
+                    killReason = reason
+                    kill()
+                }
             },
             grace.inWholeMilliseconds.toDouble(),
         )

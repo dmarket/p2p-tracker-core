@@ -150,6 +150,7 @@ class ForkedChildRealProcessTest {
             val exited = assertIs<ChildEvent.Exited>(withTimeoutOrNull(5_000) { child.events.receive() })
             assertEquals("SIGKILL", exited.signal)
             assertEquals(KillCause.EXITED, exited.cause(), "a SIGKILL the SDK sent for a closed channel is not out of memory")
+            assertEquals("the prover's channel was closed", exited.detail(), "the reason names the closed channel, not the signal")
             assertTrue(child.endedBySdk, "a child killed for its closed channel is ended by the SDK")
             delay(400)
             assertTrue(child.events.tryReceive().isFailure, "one end, one event")
