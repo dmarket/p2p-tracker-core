@@ -23,20 +23,20 @@ import kotlin.js.Promise
  * directly. Each tunnel opened, or not, is told to [route], and so is every answer that came back through the proxy,
  * a pooled keep-alive tunnel's included.
  *
- * `undici` is imported on the first call through a proxy, never when the package loads: importing it installs its own
- * `Agent` as Node's global dispatcher when none is set yet, which would move every `fetch` of the host's process — its
- * own, DMarket's — onto this package's `undici`. Whatever global dispatcher the import installs is put back
+ * `undici` is imported on the first request through a proxy or direct ([directFetch]), never when the package loads:
+ * importing it installs its own `Agent` as Node's global dispatcher when none is set yet, which would move every
+ * `fetch` of the host's process onto this package's `undici`. Whatever global dispatcher the import installs is put back
  * ([undiciModule]). An import that failed, or an `Agent` that could not be made, is not kept: the next request
  * tries again, and the proxy is not reported unreachable for it, since nothing was asked of the proxy.
  *
  * One `Agent` per transport, so per tracker: two trackers never share a connection, a pool or a proxy. When the host
  * pushes another proxy, or none, the old `Agent` is closed (its requests in flight let finish) before the next request
- * goes out. Without a proxy the request goes out on the global `fetch`, as before, aborted if a first proxy is pushed
+ * goes out. Without a proxy the request goes out directly on the library's own `Agent` ([directFetch]), never on Node's
+ * global `fetch` (which `NODE_USE_ENV_PROXY` sends through the process-wide proxy), aborted if a first proxy is pushed
  * while it is in flight ([SteamRoute.onProxyMoved]) — unless the route requires one
  * ([SteamRoute.proxyRequired]): then the request is not sent at all, it fails coded `STEAM_PROXY_UNREACHABLE` with
- * [STEAM_PROXY_MISSING_DETAIL] (so a write it held back is deferred, never failed), and the global `fetch` is never
- * called. [close] ends the `Agent` and its sockets at once,
- * and refuses every request after it.
+ * [STEAM_PROXY_MISSING_DETAIL] (so a write it held back is deferred, never failed), and nothing is sent directly.
+ * [close] ends the `Agent` and its sockets at once, and refuses every request after it.
  *
  * Every request is `cache: "no-store"` and `credentials: "include"`, the Steam engine's options on every platform.
  */
@@ -107,8 +107,9 @@ internal class SteamHttpTransport(private val route: SteamRoute, private val loa
     }
 
     /**
-     * A request on the global `fetch`, abortable by [abortDirect]. The abort is not coded as the proxy's: the request
-     * may have reached Steam, so a write is settled as one Steam did not answer, never re-sent as one never sent.
+     * A request on the library's own direct dispatcher ([directFetch]), never the global `fetch`, abortable by
+     * [abortDirect]. The abort is not coded as the proxy's: the request may have reached Steam, so a write is settled as
+     * one Steam did not answer, never re-sent as one never sent.
      */
     private fun direct(input: String, init: RequestInit?): Promise<Response> {
         val controller: dynamic = js("new AbortController()")
@@ -116,7 +117,7 @@ internal class SteamHttpTransport(private val route: SteamRoute, private val loa
         val own: dynamic = init?.asDynamic()?.signal
         options.signal = if (own != null && own != undefined) js("AbortSignal").any(arrayOf(own, controller.signal)) else controller.signal
         directInFlight.add(controller)
-        return globalFetch(input, options.unsafeCast<RequestInit>()).then(
+        return directFetch(input, options.unsafeCast<RequestInit>()).then(
             { response: Response ->
                 directInFlight.remove(controller)
                 response
@@ -211,9 +212,6 @@ internal fun undiciLoader(importModule: () -> Promise<dynamic>): () -> Promise<d
 
 /** The Steam engine of [SteamHttpTransport], for a caller that never stops it. */
 internal fun steamHttpEngine(route: SteamRoute): HttpClientEngine = SteamHttpTransport(route).engine
-
-private fun globalFetch(input: String, init: RequestInit?): Promise<Response> =
-    js("globalThis.fetch")(input, init).unsafeCast<Promise<Response>>()
 
 /**
  * An `undici` `Agent` whose connector opens a tunnel ([open]) for every connection and, for `https:`, runs `undici`'s

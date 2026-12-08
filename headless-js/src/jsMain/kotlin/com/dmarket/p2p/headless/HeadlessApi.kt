@@ -20,6 +20,7 @@ import com.dmarket.p2p.headless.prover.heardSteamPush
 import com.dmarket.p2p.headless.prover.hearingSteamProxyRecovery
 import com.dmarket.p2p.headless.prover.runProverChild
 import com.dmarket.p2p.headless.proxy.SteamHttpTransport
+import com.dmarket.p2p.headless.proxy.directHttpEngine
 import com.dmarket.p2p.tracker.adapter.host.NoOpEventObserver
 import com.dmarket.p2p.tracker.adapter.host.SystemClock
 import com.dmarket.p2p.tracker.client.createMarketplaceHttpClient
@@ -289,7 +290,8 @@ fun checkTradingApiKey(publicKey: String, secretKey: String, options: dynamic = 
         return refused(e)
     }
     return CoroutineScope(Dispatchers.Default).promise {
-        val client = createMarketplaceHttpClient(describeTransportCauses = true)
+        // DMarket directly, on the library's own dispatcher: no process-wide proxy setting carries it.
+        val client = createMarketplaceHttpClient(directHttpEngine, describeTransportCauses = true)
         try {
             checkKeyWithDmarket(publicKey, secretKey, client, baseUrl, SystemClock(), guard).toJs()
         } finally {
@@ -551,7 +553,8 @@ private fun create(options: HeadlessOptions, httpEngine: HttpClientEngine?, back
         eventObserver = (options.eventObserver(label) ?: NoOpEventObserver).let { observer ->
             proofHost?.hearingSteamProxyRecovery(observer) ?: observer
         },
-        httpEngine = httpEngine,
+        // DMarket directly, on the library's own dispatcher, never Node's global `fetch`.
+        httpEngine = httpEngine ?: directHttpEngine,
         proving = proofHost?.let { HeadlessProving(it, maxConcurrency = 1, gated = false) },
         // Steam's calls alone: DMarket's stay on the platform's engine, and never go through the account's proxy.
         steamHttpEngine = if (httpEngine == null || realSteam) {

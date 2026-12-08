@@ -5,6 +5,7 @@ import com.dmarket.p2p.headless.node.LoopbackServer
 import com.dmarket.p2p.headless.node.tempDir
 import com.dmarket.p2p.headless.proxy.STEAM_PROXY_UNREACHABLE_MESSAGE
 import com.dmarket.p2p.headless.proxy.allowLoopbackSteamProxy
+import com.dmarket.p2p.headless.proxy.directFetchHook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
 import kotlinx.coroutines.delay
@@ -214,12 +215,10 @@ class SteamProxyFacadeTest {
 
     @Test
     fun with_require_steam_proxy_no_token_is_held_without_one_and_steam_never_goes_direct() = runTest {
-        val global: dynamic = js("globalThis")
-        val realFetch = global.fetch
         val directFetches = mutableListOf<String>()
-        global.fetch = { input: dynamic, init: dynamic ->
-            directFetches += input.toString()
-            realFetch(input, init)
+        directFetchHook = { input, init, send ->
+            directFetches += input
+            send(input, init)
         }
         try {
             val host = TestHost().apply { backend.heartbeatBody = createLease }
@@ -250,12 +249,12 @@ class SteamProxyFacadeTest {
             assertEquals(steamProxyLockedCode(), cleared.asDynamic().code as String?, cleared?.message)
             withContext(Dispatchers.Default) { cycle(handle).await() }
             assertTrue(proxy.connects.size > tunnelled, "the refused null left the proxy in place")
-            assertEquals(emptyList(), directFetches, "the global fetch was never called")
+            assertEquals(emptyList(), directFetches, "nothing was sent directly")
             assertTrue(host.backend.steamRequests().isEmpty())
             assertEquals(1, host.named("SteamProxyMissing").size)
             assertNoProxyIn(host.events, "s3cret", "trader")
         } finally {
-            global.fetch = realFetch
+            directFetchHook = null
         }
     }
 

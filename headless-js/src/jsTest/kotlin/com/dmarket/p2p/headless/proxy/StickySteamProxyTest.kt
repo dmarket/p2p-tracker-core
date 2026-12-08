@@ -49,7 +49,7 @@ import kotlin.test.assertTrue
 
 /**
  * A route that requires the Steam proxy (the host's `requireSteamProxy`, or a proxy held once), at its two Steam legs:
- * the HTTP engine and the proof's target leg. Node's global `fetch` (the engine's direct path) and the transport's
+ * the HTTP engine and the proof's target leg. The library's direct sender (the engine's direct path) and the transport's
  * direct connector are both spied on, and neither may be reached; nor may Steam, around the proxy. A prover package
  * that cannot take the tunnel is refused before it dials.
  */
@@ -59,26 +59,22 @@ class StickySteamProxyTest {
     private val sockets = mutableListOf<dynamic>()
     private val clients = mutableListOf<HttpClient>()
 
-    /** Every URL that reached Node's global `fetch`: the engine's direct path. */
+    /** Every URL the library sent directly ([directFetch]): the engine's direct path. */
     private val directFetches = mutableListOf<String>()
-    private var realFetch: dynamic = null
 
     @BeforeTest
-    fun spyOnGlobalFetch() {
+    fun spyOnDirectFetch() {
         allowLoopbackSteamProxy = true
-        val global: dynamic = js("globalThis")
-        realFetch = global.fetch
-        val real = realFetch
-        global.fetch = { input: dynamic, init: dynamic ->
-            directFetches += input.toString()
-            real(input, init)
+        directFetchHook = { input, init, send ->
+            directFetches += input
+            send(input, init)
         }
     }
 
     @AfterTest
     fun closeAll() {
         allowLoopbackSteamProxy = false
-        js("globalThis").fetch = realFetch
+        directFetchHook = null
         clients.forEach { it.close() }
         proxies.forEach { it.close() }
         servers.forEach { it.close() }
@@ -98,7 +94,7 @@ class StickySteamProxyTest {
     // ---- the HTTP engine ------------------------------------------------------------------------------
 
     @Test
-    fun with_no_proxy_held_a_steam_call_is_not_sent_at_all_and_never_reaches_the_global_fetch() = runTest {
+    fun with_no_proxy_held_a_steam_call_is_not_sent_at_all_and_never_goes_direct() = runTest {
         withContext(Dispatchers.Default) {
             val steam = steamServer()
             val route = SteamRoute(TestClock(), required = { true }) { null }
@@ -106,7 +102,7 @@ class StickySteamProxyTest {
             val failure = assertFailsWith<SteamProxyUnreachableException> { client(route).get("${steam.base}/tradeoffer/new/send") }
 
             assertEquals(STEAM_PROXY_MISSING_DETAIL, failure.detail, "coded as the proxy's, so a write is deferred")
-            assertEquals(emptyList(), directFetches, "the global fetch was never called")
+            assertEquals(emptyList(), directFetches, "nothing was sent directly")
             assertEquals(0, steam.seen.size, "nothing reached Steam")
             assertTrue(route.isProxyMissing)
             assertFalse(route.isUnreachable, "no proxy was asked, so none is unreachable")

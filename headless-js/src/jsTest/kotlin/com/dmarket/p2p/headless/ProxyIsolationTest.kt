@@ -8,6 +8,7 @@ import com.dmarket.p2p.headless.node.tempDir
 import com.dmarket.p2p.headless.prover.ProverPoolHost
 import com.dmarket.p2p.headless.prover.ProverSettings
 import com.dmarket.p2p.headless.proxy.allowLoopbackSteamProxy
+import com.dmarket.p2p.headless.proxy.directFetchHook
 import com.dmarket.p2p.headless.proxy.openSteamTunnel
 import com.dmarket.p2p.tracker.adapter.host.SystemClock
 import com.dmarket.p2p.tracker.net.STEAM_PROXY_UNREACHABLE_CODE
@@ -43,9 +44,11 @@ private external val nodeHttp: dynamic
  * process-wide proxy variable moves a Steam byte. Three CONNECT stubs record each tunnel (target and the account's
  * `Proxy-Authorization`, which stands for its Steam identity: a TLS-wrapped cookie is not visible to a proxy): A, B and
  * an «env» stub that `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NODE_USE_ENV_PROXY` name for the whole test.
+ * Node reads `NODE_USE_ENV_PROXY` only at start-up, so setting it here moves no `fetch`: [EnvProxyProcessTest] runs a
+ * Node started with it.
  *
- * Steam reads run on the production Steam transport with `globalThis.fetch` replaced by a recorder that refuses (so a
- * direct request is seen and never leaves the machine); proofs run in a fake prover child that tunnels its Steam leg
+ * Steam reads run on the production Steam transport with the library's direct sender ([directFetchHook]) replaced by
+ * a recorder that refuses (so a direct request is seen and never leaves the machine); proofs run in a fake prover child that tunnels its Steam leg
  * through the proxy the host handed it and reports what it was given.
  *
  * Mutation check (run by hand, not in CI): make `SteamHttpTransport` or the prover child use an engine that honours
@@ -62,24 +65,22 @@ class ProxyIsolationTest {
     private val sockets = mutableListOf<dynamic>()
     private val savedEnv = mutableMapOf<String, String?>()
     private val directFetches: dynamic = js("[]")
-    private var realFetch: dynamic = null
 
     private val steamHosts = setOf("steamcommunity.com:443", "api.steampowered.com:443")
 
     @BeforeTest
     fun isolate() {
         for (name in ENV_PROXY_VARIABLES) savedEnv[name] = nodeProcess.env[name] as String?
-        realFetch = js("globalThis.fetch")
         val seen = directFetches
-        js("globalThis").fetch = { input: dynamic, _: dynamic ->
-            seen.push(input.toString())
+        directFetchHook = { input, _, _ ->
+            seen.push(input)
             Promise.reject(js("new TypeError('no direct Steam request in a test')"))
         }
     }
 
     @AfterTest
     fun restore() {
-        js("globalThis").fetch = realFetch
+        directFetchHook = null
         allowLoopbackSteamProxy = false
         for ((name, value) in savedEnv) if (value == null) js("delete process.env[name]") else nodeProcess.env[name] = value
         handles.forEach { runCatching { stop(it) } }
