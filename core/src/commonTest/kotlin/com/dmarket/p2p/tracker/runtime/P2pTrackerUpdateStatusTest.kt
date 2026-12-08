@@ -513,6 +513,9 @@ class P2pTrackerUpdateStatusTest {
         val tracker = tracker(setup)
 
         assertNull(tracker.updateStatus(deal).failure)
+        clock.advance(10.minutes)
+        assertNull(tracker.updateStatus(deal).failure, "settled, not latched")
+        assertEquals(1, setup.notary.proven.size)
     }
 
     @Test

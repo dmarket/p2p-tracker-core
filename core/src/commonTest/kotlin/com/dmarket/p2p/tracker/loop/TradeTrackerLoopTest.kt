@@ -1149,13 +1149,15 @@ class TradeTrackerLoopTest {
     }
 
     @Test
-    fun a_proof_the_return_from_steam_got_refused_is_not_made_again_by_a_later_cycle() = runTest {
+    fun a_refused_proof_is_not_made_again_by_a_later_process() = runTest {
+        // DMarket refuses the unproven report too, so the transition stays open.
         val clock = FakeClock()
         val notary = FakeNotaryProver()
-        val process = mobileProcesses(clock, notary, verified = false)
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { tradeStatusAccepted = false }
+        val process = mobileProcesses(clock, notary, verified = false, mp = mp)
         val first = process()
         first.runOnce()
-        assertEquals(1, notary.proven.size, "the return from Steam proves once")
+        assertEquals(1, notary.proven.size, "the first cycle proves")
 
         clock.advance(61.seconds)
         first.runOnce()
@@ -1192,13 +1194,45 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun the_buyers_report_dmarket_took_after_a_refusal_settles_the_transition() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER))
+        val process = mobileProcesses(clock, notary, verified = false, mp = mp)
+        process().runOnce()
+
+        clock.advance(2.hours)
+        process().runOnce()
+
+        assertEquals(1, notary.proven.size, "no proof after the refusal expires")
+        assertEquals(1, mp.tradeStatusReports.size, "settled: no report either")
+    }
+
+    @Test
+    fun the_buyers_report_lost_after_a_refusal_goes_on_a_later_cycle() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { reportTradeStatusThrows = true }
+        val l = mobileProcesses(clock, notary, verified = false, mp = mp)()
+        l.runOnce()
+
+        mp.reportTradeStatusThrows = false
+        clock.advance(61.seconds)
+        l.runOnce()
+
+        assertEquals(1, notary.proven.size)
+        assertEquals(listOf(3, 3), mp.tradeStatusReports.map { it.steamStatusCode })
+    }
+
+    @Test
     fun without_persisted_refusals_a_new_process_proves_again() = runTest {
         val clock = FakeClock()
         val notary = FakeNotaryProver()
         val progress = InMemoryTrackerProgressStore()
         // Written by a mobile build, read by one without the flag: it does not count.
         progress.recordRefusedProof(ProofIntent(DealId("deal-1"), TradeStatusSource.OFFER, 3), clock.now())
-        val process = mobileProcesses(clock, notary, verified = false, persist = false, progress = progress)
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { tradeStatusAccepted = false }
+        val process = mobileProcesses(clock, notary, verified = false, persist = false, mp = mp, progress = progress)
         process().runOnce()
         clock.advance(61.seconds)
 
@@ -1227,7 +1261,7 @@ class TradeTrackerLoopTest {
     }
 
     @Test
-    fun a_proof_the_return_from_steam_got_accepted_is_not_made_again_by_a_later_cycle() = runTest {
+    fun an_accepted_proof_is_not_made_again_by_a_later_process() = runTest {
         val clock = FakeClock()
         val notary = FakeNotaryProver()
         val process = mobileProcesses(clock, notary, verified = true)

@@ -3550,6 +3550,9 @@ class TradeTrackerLoop(
         // waiting for one. Kept apart from `proofFailed` because they answer different questions: that set
         // is about not advancing a baseline, this one is about whether the backend hears anything at all.
         val proofUnprovable = mutableSetOf<ProofIntent>()
+        // The buyer's refused transitions, a subset of `proofUnprovable`: their report goes once unproven, and DMarket
+        // taking it settles them (the seller's proof was there first), unlike any other unproven report.
+        val buyerRefused = mutableSetOf<ProofIntent>()
         val acceptedProofs = loadAcceptedProofs(tracking)
         val refusedProofs = loadRefusedProofs(tracking)
         val claimSpent = loadUnprovenClaims(tracking)
@@ -3626,6 +3629,10 @@ class TradeTrackerLoop(
                 // report goes out unproven instead of waiting for one that will never arrive. Also read off
                 // the reason, for the same reason: the gate and the decision share one source.
                 if (verdict.reason.unprovable) proofUnprovable += intent
+                if (verdict.reason == ProofSkipReason.ALREADY_REFUSED && role == DealRole.BUYER) {
+                    proofUnprovable += intent
+                    buyerRefused += intent
+                }
                 emitProofSkip(intent.dealId, intent.source.wireName, verdict)
                 continue
             }
@@ -3669,7 +3676,10 @@ class TradeTrackerLoop(
                 // The buyer's refusal: latched like any, but its report is not held. The seller's tracker may have proven
                 // the transition first, and p2p then refuses the second proof (the deal moved on) but takes the report
                 // of a proven transition; else the report goes once unproven, like the late proof of a return from Steam.
-                if (role == DealRole.BUYER) proofUnprovable += intent
+                if (role == DealRole.BUYER) {
+                    proofUnprovable += intent
+                    buyerRefused += intent
+                }
                 proofRejected += intent
                 recordRefusedProof(intent)
                 // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
@@ -3828,8 +3838,9 @@ class TradeTrackerLoop(
         // acceptance says only that the closure was heard, not that it was corroborated or acted on. So the
         // code stays re-detectable, the proof keeps being attempted, and it is the CLAIM (not the baseline)
         // that stops the report itself from repeating.
+        val stillOpen = proofUnprovable - buyerRefused
         val unprovenReported = plan.reports
-            .filter { ProofIntent(it.dealId, it.source, it.steamStatusCode) in proofUnprovable }
+            .filter { ProofIntent(it.dealId, it.source, it.steamStatusCode) in stillOpen }
             .mapTo(HashSet()) { it.dealId to it.source }
         persistReported(
             accepted.filterNot {
@@ -3844,13 +3855,13 @@ class TradeTrackerLoop(
         // Pruned here rather than left to expire so the ledger tracks live work only.
         val acceptedIntents = accepted.map { ProofIntent(it.dealId, it.source, it.steamStatusCode) }.toSet()
         clearAcceptedProofs(acceptedIntents)
-        // An unproven report leaves the transition open (no baseline), so its refusal stands.
-        clearRefusedProofs(acceptedIntents - proofUnprovable)
+        // An unproven report leaves the transition open (no baseline), so its refusal stands; a buyer's settled one does not.
+        clearRefusedProofs(acceptedIntents - stillOpen)
         // The unproven claims are released on the same event, MINUS the ones that were just claimed: those
         // transitions are still open by the paragraph above, so releasing their claim would re-send the same
         // unproven report on the next cycle, and every cycle after it. A claim is released when the
         // transition genuinely settles — its report accepted with a proof behind it.
-        val settled = acceptedIntents.filterNotTo(HashSet()) { it in proofUnprovable }
+        val settled = acceptedIntents.filterNotTo(HashSet()) { it in stillOpen }
         if (settled.isNotEmpty()) runCatching { unprovenClaims.release(settled) }
         return accepted.size to proofsSubmitted
     }

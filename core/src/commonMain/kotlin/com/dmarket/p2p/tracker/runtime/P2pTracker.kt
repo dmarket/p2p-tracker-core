@@ -1049,7 +1049,7 @@ class P2pTracker(
                     probe.proofLanded += event.dealId
                 } else if (event.dealId != probe.withoutPermitFor?.value) {
                     probe.proofRefused += event.dealId
-                    probe.refusedAxes += event.dealId to event.source
+                    if (!event.demanded) probe.refusedAxes += event.dealId to event.source
                 }
                 deal(event.dealId) { it.copy(proofState = ProofState.NONE) }
             }
