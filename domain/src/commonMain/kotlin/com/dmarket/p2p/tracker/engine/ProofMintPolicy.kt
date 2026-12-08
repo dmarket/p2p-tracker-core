@@ -149,7 +149,8 @@ sealed interface ProofMintVerdict {
  */
 object ProofMintPolicy {
     /**
-     * @param refused transitions the backend has answered `verified = false` for (the loop's in-memory latch).
+     * @param refused transitions the backend has answered `verified = false` for (the loop's refusal latch: per process,
+     *   or kept in the progress store with `LoopConfig.persistRefusedProofs`).
      * @param accepted transitions the backend has answered `verified = true` for, and when — narrowed to the
      *   tracked deals by the caller.
      * @param acceptedTtlMs how long an acceptance may be reused (`NotaryConfig.acceptedProofTtlMs`); `0`

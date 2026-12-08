@@ -1121,13 +1121,19 @@ class TradeTrackerLoopTest {
         }
     }
 
-    /** Each call of the result is a new process of the mobile tracker over the same stores: the buyer's deal on offer 3. */
-    private fun mobileProcesses(clock: FakeClock, notary: FakeNotaryProver, verified: Boolean): () -> TradeTrackerLoop {
-        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { proofVerified = verified }
+    /** Each call of the result is a new process of the tracker over the same stores: the buyer's deal on offer 3. */
+    private fun mobileProcesses(
+        clock: FakeClock,
+        notary: FakeNotaryProver,
+        verified: Boolean,
+        persist: Boolean = true,
+        mp: FakeMarketplaceClient = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)),
+        reader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
+    ): () -> TradeTrackerLoop {
+        mp.proofVerified = verified
         val progress = InMemoryTrackerProgressStore()
         val unprovenClaims = PersistedUnprovenClaimStore()
         val loopState = InMemoryLoopStateStore()
-        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3))
         return {
             loop(
                 marketplace = mp,
@@ -1137,7 +1143,7 @@ class TradeTrackerLoopTest {
                 unprovenClaims = unprovenClaims,
                 loopState = loopState,
                 clock = clock,
-                persistRefusedProofs = true,
+                persistRefusedProofs = persist,
             )
         }
     }
@@ -1166,6 +1172,38 @@ class TradeTrackerLoopTest {
         clock.advance(1.hours)
         process().runOnce()
         assertEquals(2, notary.proven.size, "the refusal expires with acceptedProofTtlMs")
+    }
+
+    @Test
+    fun without_persisted_refusals_a_new_process_proves_again() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val process = mobileProcesses(clock, notary, verified = false, persist = false)
+        process().runOnce()
+        clock.advance(61.seconds)
+
+        process().runOnce()
+
+        assertEquals(2, notary.proven.size)
+    }
+
+    @Test
+    fun a_new_offer_on_the_deal_drops_its_persisted_refusal() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER))
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3))
+        val process = mobileProcesses(clock, notary, verified = false, mp = mp, reader = reader)
+        process().runOnce()
+
+        mp.heartbeatResponse = mp.heartbeatResponse.copy(
+            activeTracking = listOf(tracked(offerId = "offer-2", proofRequired = true, role = DealRole.BUYER)),
+        )
+        reader.offers = mapOf(OfferId("offer-2") to 3)
+        clock.advance(61.seconds)
+        process().runOnce()
+
+        assertEquals(2, notary.proven.size)
     }
 
     @Test
