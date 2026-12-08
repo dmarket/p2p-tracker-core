@@ -14,6 +14,15 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Changed
+
+- On a deal where this device is the buyer, a decisive status the backend asks a proof for is now proven like the seller's, on every cycle and wake and for every site, `offer_confirmed` included (DMA-1303).
+- Android: a proof DMarket refused is not proven again by a later wake or cold start for `NotaryConfig.acceptedProofTtlMs`. `TrackerProgressStore` gains `loadRefusedProofs`, `recordRefusedProof` and `clearRefusedProofs` with no-op defaults, read only with the new `LoopConfig.persistRefusedProofs` (DMA-1303).
+
+### Removed
+
+- `ProofSkipReason.SELLER_PROVES`: the buyer's role no longer holds a proof back (DMA-1303).
+
 ### Fixed
 
 - A new Steam offer under a deal id the device already tracked (the same buyer and listing again, or a replacement offer) is now reported and proven on its own, so a decline on the same code as the previous offer no longer leaves the deal open. A host with its own `TrackerProgressStore` must persist `ReportedStatus.offerId` (DMA-1299).

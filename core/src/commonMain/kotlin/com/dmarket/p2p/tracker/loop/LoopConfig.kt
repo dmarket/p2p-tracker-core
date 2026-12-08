@@ -93,6 +93,10 @@ import kotlin.time.Duration.Companion.seconds
  *   (`leaseDuration`): the backend's `DefaultLeaseTTL`, 2 min. Read only by a loop given a lease clock (mobile).
  * @param leaseRenewBefore With less than this left of a directive's lease, the loop heartbeats before the Steam write,
  *   and writes only if that heartbeat leaves at least this much. 30 s by default.
+ * @param persistRefusedProofs The refused-proof latch is kept in the progress store, so a process started after the
+ *   refusal does not prove that transition again for `NotaryConfig.acceptedProofTtlMs` (mobile: a wake or a cold start
+ *   is often a new process, and the buyer's return from Steam proves outside the permit). `false` (web, headless): the
+ *   latch is per process, and a respawned worker tries once more.
  */
 data class LoopConfig(
     val clientVersion: String,
@@ -114,4 +118,5 @@ data class LoopConfig(
     val hostLinkedSteamId: SteamId? = null,
     val leaseTtl: Duration = 2.minutes,
     val leaseRenewBefore: Duration = 30.seconds,
+    val persistRefusedProofs: Boolean = false,
 )

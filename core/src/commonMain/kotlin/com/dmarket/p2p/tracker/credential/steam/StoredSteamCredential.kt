@@ -84,6 +84,13 @@ object DeviceVaultKeys {
     const val TRACKER_ACCEPTED_PROOFS = "tracker_accepted_proofs"
 
     /**
+     * Stores when the backend last answered `verified = false` for each transition, so a process started after the
+     * refusal does not spend another notary session on it (`LoopConfig.persistRefusedProofs`, mobile). Same shape and
+     * prunes as [TRACKER_ACCEPTED_PROOFS], plus an expiry of `NotaryConfig.acceptedProofTtlMs`.
+     */
+    const val TRACKER_REFUSED_PROOFS = "tracker_refused_proofs"
+
+    /**
      * Stores the JSON-encoded per-deal online-decryption budgets learned from a refused proof, so the MPC
      * session that bought each lesson is spent once rather than on every wake — a worker respawns between
      * most cycles, so an in-memory-only value would be re-learned almost every time. Pruned when the deal

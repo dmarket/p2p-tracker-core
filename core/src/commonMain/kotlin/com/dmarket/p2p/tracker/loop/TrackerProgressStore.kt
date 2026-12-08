@@ -92,6 +92,23 @@ interface TrackerProgressStore {
     }
 
     /**
+     * When the backend last answered `verified = false` for each transition, read only with
+     * `LoopConfig.persistRefusedProofs`: the loop's refused-proof latch then outlives the process. Defaulted like
+     * the accepted-proof ledger; a store that does not override these keeps the latch per process.
+     */
+    suspend fun loadRefusedProofs(): Map<ProofIntent, Instant> = emptyMap()
+
+    /** Record that the backend refused a proof for [intent] at [at]. */
+    suspend fun recordRefusedProof(intent: ProofIntent, at: Instant) {
+        // no-op default
+    }
+
+    /** Drop the records for [intents]: their reports were accepted, their deal took a new offer or left tracking. */
+    suspend fun clearRefusedProofs(intents: Set<ProofIntent>) {
+        // no-op default
+    }
+
+    /**
      * Per-deal online-decryption budgets learned from a refused proof — see
      * [com.dmarket.p2p.tracker.notary.OnlineBudgetLesson].
      *
@@ -156,6 +173,7 @@ class InMemoryTrackerProgressStore : TrackerProgressStore {
     private val handled = mutableSetOf<DirectiveId>()
     private val outcomes = mutableMapOf<DirectiveId, DirectiveOutcome>()
     private val acceptedProofs = mutableMapOf<ProofIntent, Instant>()
+    private val refusedProofs = mutableMapOf<ProofIntent, Instant>()
     private val onlineBudgets = mutableMapOf<DealId, Int>()
     private val freshProofProgress = mutableMapOf<DealId, FreshProofProgress>()
 
@@ -189,6 +207,16 @@ class InMemoryTrackerProgressStore : TrackerProgressStore {
 
     override suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) {
         mutex.withLock { intents.forEach(acceptedProofs::remove) }
+    }
+
+    override suspend fun loadRefusedProofs(): Map<ProofIntent, Instant> = mutex.withLock { refusedProofs.toMap() }
+
+    override suspend fun recordRefusedProof(intent: ProofIntent, at: Instant) {
+        mutex.withLock { refusedProofs[intent] = at }
+    }
+
+    override suspend fun clearRefusedProofs(intents: Set<ProofIntent>) {
+        mutex.withLock { intents.forEach(refusedProofs::remove) }
     }
 
     override suspend fun loadOnlineBudgets(): Map<DealId, Int> = mutex.withLock { onlineBudgets.toMap() }

@@ -1342,9 +1342,8 @@ class TradeTrackerLoop(
     var proofsOutOfBudget: Boolean = false
 
     /**
-     * The deal whose buyer started this cycle by their own action (`P2pTracker.updateStatus`), or `null`: on it a buyer
-     * proves its transitions at once ([ProofMintPolicy.decide]'s `buyerMayProve`), elsewhere the seller's tracker does.
-     * Set by `P2pTracker` before each cycle.
+     * The deal whose buyer started this cycle by their own action (`P2pTracker.updateStatus`), or `null`; read only with
+     * [buyerProofWithoutPermit]. Set by `P2pTracker` before each cycle.
      */
     var buyerProofsFor: DealId? = null
 
@@ -3565,6 +3564,7 @@ class TradeTrackerLoop(
         // is about not advancing a baseline, this one is about whether the backend hears anything at all.
         val proofUnprovable = mutableSetOf<ProofIntent>()
         val acceptedProofs = loadAcceptedProofs(tracking)
+        val refusedProofs = loadRefusedProofs(tracking)
         val claimSpent = loadUnprovenClaims(tracking)
         // What earlier refusals taught about each deal's online-decryption budget.
         //
@@ -3620,7 +3620,7 @@ class TradeTrackerLoop(
                 ProofMintPolicy.decide(
                     intent = intent,
                     now = now,
-                    refused = proofRejected,
+                    refused = proofRejected + refusedProofs,
                     accepted = acceptedProofs,
                     acceptedTtlMs = config.tunables.notary.acceptedProofTtlMs,
                     proverAvailable = proverAvailable,
@@ -3629,8 +3629,6 @@ class TradeTrackerLoop(
                     cycleDeadline = proofDeadline,
                     networkDeferred = proofsDeferred,
                     wakeBudget = proofsOutOfBudget,
-                    role = role,
-                    buyerMayProve = intent.dealId == buyerProofsFor,
                 )
             }
             if (verdict is ProofMintVerdict.Skip) {
@@ -3679,10 +3677,12 @@ class TradeTrackerLoop(
                 // Remember the verdict so a report the backend refuses anyway does not buy another MPC
                 // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
                 recordAcceptedProof(intent)
+                clearRefusedProofs(setOf(intent))
             } else {
                 // A late proof of the buyer's return from Steam: latched like any refusal, but its report is not held.
                 if (buyerProofWithoutPermit && role == DealRole.BUYER && intent.dealId == buyerProofsFor) proofUnprovable += intent
                 proofRejected += intent
+                recordRefusedProof(intent)
                 // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
                 // longer the backend's position — drop it rather than let a respawn (which clears the
                 // in-memory latch above) reuse a verdict that has since been overturned.
@@ -3855,6 +3855,8 @@ class TradeTrackerLoop(
         // Pruned here rather than left to expire so the ledger tracks live work only.
         val acceptedIntents = accepted.map { ProofIntent(it.dealId, it.source, it.steamStatusCode) }.toSet()
         clearAcceptedProofs(acceptedIntents)
+        // An unproven report leaves the transition open (no baseline), so its refusal stands.
+        clearRefusedProofs(acceptedIntents - proofUnprovable)
         // The unproven claims are released on the same event, MINUS the ones that were just claimed: those
         // transitions are still open by the paragraph above, so releasing their claim would re-send the same
         // unproven report on the next cycle, and every cycle after it. A claim is released when the
@@ -4246,11 +4248,52 @@ class TradeTrackerLoop(
         runCatching { progress.loadAcceptedProofs() }.getOrNull()
             ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
             ?.let { clearAcceptedProofs(it) }
+        if (config.persistRefusedProofs) {
+            runCatching { progress.loadRefusedProofs() }.getOrNull()
+                ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
+                ?.let { clearRefusedProofs(it) }
+        }
         runCatching { unprovenClaims.load() }.getOrNull()
             ?.filterTo(HashSet()) { it.dealId in dealIds }
             ?.takeIf { it.isNotEmpty() }
             ?.let { runCatching { unprovenClaims.release(it) } }
         return stored + fresh
+    }
+
+    /**
+     * The refusals an earlier process recorded ([LoopConfig.persistRefusedProofs]; empty without it), narrowed to the
+     * tracked deals and to `acceptedProofTtlMs`; the rest are released. Fail-open: an unreadable ledger costs one
+     * notary session, never a transition that can no longer be proven.
+     */
+    private suspend fun loadRefusedProofs(tracking: List<TrackedDeal>): Set<ProofIntent> {
+        if (!config.persistRefusedProofs) return emptySet()
+        val stored = runCatching { progress.loadRefusedProofs() }.getOrElse {
+            emit(LifecycleEvent.ProgressStoreFailed("loadRefusedProofs", it.redactedSummary()))
+            return emptySet()
+        }
+        if (stored.isEmpty()) return emptySet()
+        val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
+        val now = clock.now()
+        val ttlMs = config.tunables.notary.acceptedProofTtlMs
+        // A clock that moved back reads as expired, like an acceptance: a bad clock costs a proof, never a deal.
+        val stale = stored.filter { (intent, at) ->
+            val age = now - at
+            intent.dealId !in trackedIds || age.isNegative() || age.inWholeMilliseconds >= ttlMs
+        }.keys
+        clearRefusedProofs(stale)
+        return stored.keys - stale
+    }
+
+    private suspend fun recordRefusedProof(intent: ProofIntent) {
+        if (!config.persistRefusedProofs) return
+        runCatching { progress.recordRefusedProof(intent, clock.now()) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("recordRefusedProof", it.redactedSummary())) }
+    }
+
+    private suspend fun clearRefusedProofs(intents: Set<ProofIntent>) {
+        if (!config.persistRefusedProofs || intents.isEmpty()) return
+        runCatching { progress.clearRefusedProofs(intents) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("clearRefusedProofs", it.redactedSummary())) }
     }
 
     private suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) {
@@ -4312,7 +4355,8 @@ class TradeTrackerLoop(
      * In-memory and pruned alongside [assetIdCache], exactly like [assetIdRefetched] and its siblings: a
      * respawned worker granting one more attempt is correct here, because a respawn is also when a newly
      * published notary URL takes effect — the one thing that CAN change the answer. A debug endpoint switch
-     * restarts the loop, so it clears this too.
+     * restarts the loop, so it clears this too. With [LoopConfig.persistRefusedProofs] (mobile) a refusal is also kept
+     * in the progress store for `acceptedProofTtlMs`, so a wake or a cold start in a new process does not prove it again.
      *
      * Deliberately **not** re-armed by [forceHeartbeatNow], unlike the two Steam-session latches it does clear.
      * That is called on every Steam session-cookie change, and a Steam session rotating says nothing about a

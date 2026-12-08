@@ -209,6 +209,7 @@ class TradeTrackerLoopTest {
         createDirectiveRetryDelays: List<Duration>? = null,
         proofArchive: ProofArchiveStore = NoProofArchive,
         leaseClock: ElapsedClock? = null,
+        persistRefusedProofs: Boolean = false,
     ): TradeTrackerLoop {
         val vault = FakeCredentialVault(steamCredential = if (credential) vaultCredential else null)
         val provider = SteamCredentialProvider(
@@ -230,6 +231,7 @@ class TradeTrackerLoopTest {
                 unansweredCreateGrace = unansweredCreateGrace,
                 checkFailedCancels = checkFailedCancels,
                 reportNotActionable = reportNotActionable,
+                persistRefusedProofs = persistRefusedProofs,
             ).let { cfg -> createDirectiveRetryDelays?.let { cfg.copy(createDirectiveRetryDelays = it) } ?: cfg },
             marketplace = marketplace,
             steamReader = reader,
@@ -1105,55 +1107,85 @@ class TradeTrackerLoopTest {
     }
 
     @Test
-    fun a_buyer_sends_a_decisive_code_once_without_a_proof_and_spends_no_session() = runTest {
-        val clock = FakeClock()
-        val notary = FakeNotaryProver()
-        val events = RecordingEventObserver()
-        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { tradeStatusAccepted = false }
-        val l = loop(
-            marketplace = mp,
-            reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
-            notary = notary,
-            eventObserver = events,
-            clock = clock,
-        )
-
-        repeat(3) {
-            l.runOnce()
-            clock.advance(61.seconds)
-        }
-
-        assertTrue(notary.proven.isEmpty(), "the seller's tracker proves the transition")
-        assertEquals(1, mp.tradeStatusReports.size, "one report without a proof, then the spent claim holds it")
-        assertEquals(
-            ProofSkipReason.SELLER_PROVES.message,
-            events.events.filterIsInstance<LifecycleEvent.ProofSuppressed>().first().reason,
-        )
-        assertEquals(1, events.events.count { it is LifecycleEvent.TradeStatusClaimedUnproven })
-    }
-
-    @Test
-    fun a_transition_both_sides_see_costs_one_session_and_it_is_the_sellers() = runTest {
-        // The exit criterion of DMA-664's proof policy: the same accepted offer, read by both parties' trackers.
-        suspend fun side(role: DealRole): FakeNotaryProver {
+    fun either_side_proves_a_transition_on_a_poll() = runTest {
+        // DMA-1303: the backend decides which transitions need a proof (proofRequired, proofSites); the role does not.
+        for (role in listOf(DealRole.SELLER, DealRole.BUYER)) {
             val notary = FakeNotaryProver()
             loop(
                 marketplace = buyerHeartbeat(tracked(proofRequired = true, role = role)),
-                reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
+                reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 2)),
                 notary = notary,
             ).runOnce()
-            return notary
-        }
-        val seller = side(DealRole.SELLER)
-        val buyer = side(DealRole.BUYER)
 
-        assertEquals(listOf(DealId("deal-1") to TradeStatusSource.OFFER), seller.proven)
-        assertTrue(buyer.proven.isEmpty())
+            assertEquals(listOf(DealId("deal-1") to TradeStatusSource.OFFER), notary.proven, "$role")
+        }
+    }
+
+    /** Each call of the result is a new process of the mobile tracker over the same stores: the buyer's deal on offer 3. */
+    private fun mobileProcesses(clock: FakeClock, notary: FakeNotaryProver, verified: Boolean): () -> TradeTrackerLoop {
+        val mp = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.BUYER)).apply { proofVerified = verified }
+        val progress = InMemoryTrackerProgressStore()
+        val unprovenClaims = PersistedUnprovenClaimStore()
+        val loopState = InMemoryLoopStateStore()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3))
+        return {
+            loop(
+                marketplace = mp,
+                reader = reader,
+                notary = notary,
+                progress = progress,
+                unprovenClaims = unprovenClaims,
+                loopState = loopState,
+                clock = clock,
+                persistRefusedProofs = true,
+            )
+        }
+    }
+
+    @Test
+    fun a_proof_the_return_from_steam_got_refused_is_not_made_again_by_a_later_cycle() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val process = mobileProcesses(clock, notary, verified = false)
+        val first = process()
+        first.buyerProofsFor = DealId("deal-1")
+        first.buyerProofWithoutPermit = true
+        first.runOnce()
+        assertEquals(1, notary.proven.size, "the return from Steam proves once")
+
+        first.buyerProofsFor = null
+        first.buyerProofWithoutPermit = false
+        clock.advance(61.seconds)
+        first.runOnce()
+        assertEquals(1, notary.proven.size, "a heartbeat of the same process")
+
+        clock.advance(61.seconds)
+        process().runOnce()
+        assertEquals(1, notary.proven.size, "a heartbeat of the next process")
+
+        clock.advance(1.hours)
+        process().runOnce()
+        assertEquals(2, notary.proven.size, "the refusal expires with acceptedProofTtlMs")
+    }
+
+    @Test
+    fun a_proof_the_return_from_steam_got_accepted_is_not_made_again_by_a_later_cycle() = runTest {
+        val clock = FakeClock()
+        val notary = FakeNotaryProver()
+        val process = mobileProcesses(clock, notary, verified = true)
+        val first = process()
+        first.buyerProofsFor = DealId("deal-1")
+        first.buyerProofWithoutPermit = true
+        first.runOnce()
+        clock.advance(61.seconds)
+
+        process().runOnce()
+
+        assertEquals(1, notary.proven.size)
     }
 
     @Test
     fun a_mark_on_a_proof_required_buyer_deal_is_still_answered() = runTest {
-        // The role gate is on changed transitions only: a freshness mark reads no role.
         val clock = FakeClock()
         val progress = InMemoryTrackerProgressStore()
         progress.recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3)))

@@ -219,14 +219,28 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         storage.set(DeviceVaultKeys.TRACKER_DIRECTIVE_OUTCOMES, TrackerJson.encodeToString(outcomesSerializer, remaining))
     }
 
-    override suspend fun loadAcceptedProofs(): Map<ProofIntent, Instant> = loadStoredAcceptedProofs().mapNotNull { stored ->
+    override suspend fun loadAcceptedProofs(): Map<ProofIntent, Instant> = loadVerdicts(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS)
+
+    override suspend fun recordAcceptedProof(intent: ProofIntent, at: Instant) =
+        recordVerdict(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, intent, at)
+
+    override suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) = clearVerdicts(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, intents)
+
+    override suspend fun loadRefusedProofs(): Map<ProofIntent, Instant> = loadVerdicts(DeviceVaultKeys.TRACKER_REFUSED_PROOFS)
+
+    override suspend fun recordRefusedProof(intent: ProofIntent, at: Instant) =
+        recordVerdict(DeviceVaultKeys.TRACKER_REFUSED_PROOFS, intent, at)
+
+    override suspend fun clearRefusedProofs(intents: Set<ProofIntent>) = clearVerdicts(DeviceVaultKeys.TRACKER_REFUSED_PROOFS, intents)
+
+    private suspend fun loadVerdicts(key: String): Map<ProofIntent, Instant> = loadStoredVerdicts(key).mapNotNull { stored ->
         // An entry whose axis no longer parses is dropped rather than fatal — same policy as a stored
         // directive outcome. Dropping one only costs a re-proof; failing the read would abort the pass.
         val source = TradeStatusSource.entries.firstOrNull { it.wireName == stored.source } ?: return@mapNotNull null
         ProofIntent(DealId(stored.dealId), source, stored.steamStatusCode) to Instant.fromEpochMilliseconds(stored.atMs)
     }.toMap()
 
-    override suspend fun recordAcceptedProof(intent: ProofIntent, at: Instant) = acceptedProofsMutex.withLock {
+    private suspend fun recordVerdict(key: String, intent: ProofIntent, at: Instant) = acceptedProofsMutex.withLock {
         val entry = StoredAcceptedProof(
             dealId = intent.dealId.value,
             source = intent.source.wireName,
@@ -235,13 +249,13 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         )
         // Replace any earlier verdict for the same transition rather than appending beside it: this is a map
         // keyed by the intent, stored as a list, so the identity has to be enforced on write.
-        val merged = loadStoredAcceptedProofs().filterNot { it.identifies(intent) } + entry
-        storage.set(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, TrackerJson.encodeToString(acceptedProofsSerializer, merged))
+        val merged = loadStoredVerdicts(key).filterNot { it.identifies(intent) } + entry
+        storage.set(key, TrackerJson.encodeToString(acceptedProofsSerializer, merged))
     }
 
-    override suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) = acceptedProofsMutex.withLock {
-        val remaining = loadStoredAcceptedProofs().filterNot { stored -> intents.any { stored.identifies(it) } }
-        storage.set(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS, TrackerJson.encodeToString(acceptedProofsSerializer, remaining))
+    private suspend fun clearVerdicts(key: String, intents: Set<ProofIntent>) = acceptedProofsMutex.withLock {
+        val remaining = loadStoredVerdicts(key).filterNot { stored -> intents.any { stored.identifies(it) } }
+        storage.set(key, TrackerJson.encodeToString(acceptedProofsSerializer, remaining))
     }
 
     override suspend fun loadOnlineBudgets(): Map<DealId, Int> = loadStoredOnlineBudgets().mapKeys { (dealId, _) -> DealId(dealId) }
@@ -286,8 +300,8 @@ class PersistedTrackerProgressStore(private val storage: DeviceKeyValueStore = I
         return runCatching { TrackerJson.decodeFromString(outcomesSerializer, json) }.getOrNull() ?: emptyMap()
     }
 
-    private suspend fun loadStoredAcceptedProofs(): List<StoredAcceptedProof> {
-        val json = storage.get(DeviceVaultKeys.TRACKER_ACCEPTED_PROOFS) ?: return emptyList()
+    private suspend fun loadStoredVerdicts(key: String): List<StoredAcceptedProof> {
+        val json = storage.get(key) ?: return emptyList()
         return runCatching { TrackerJson.decodeFromString(acceptedProofsSerializer, json) }.getOrNull() ?: emptyList()
     }
 }
