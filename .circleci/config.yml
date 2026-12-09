@@ -356,6 +356,37 @@ jobs:
           bash scripts/ci/attest-tarball.sh "$HEADLESS_NAME" "$VERSION" /tmp/attestation
           bash .circleci/release-writer.sh -- bash scripts/ci/publish-attestation.sh /tmp/attestation
           fi
+    # Dry run of the attestation above, before a stable release exists to exercise it: only on the branch snapshot
+    # labelled `attest-dryrun` (`release/v<x.y.z>-SNAPSHOT-attest-dryrun`). The snapshot npm now serves is signed and
+    # verified the same way; the bundle and verify.md are kept as this job's artifacts. No tag, no GitHub Release.
+    # Every other branch gets neither step.
+    - when:
+        condition:
+          matches:
+            pattern: "^release/v[0-9.]+-SNAPSHOT-attest-dryrun$"
+            value: << pipeline.git.branch >>
+        steps:
+          - run:
+              name: Dry run - attest the headless snapshot npm serves (cosign attest-blob, CircleCI OIDC)
+              command: |
+                set -euo pipefail
+                if [ "${SKIP_PUBLISH:-false}" = "true" ]; then
+                  echo "Skipping: [skip publish] published nothing to attest."
+                  exit 0
+                fi
+                bash scripts/ci/install-cosign.sh "$HOME/bin"
+                export PATH="$HOME/bin:$PATH"
+                HEADLESS_NAME="$(node -p "require('./headless-js/build/dist/js/productionLibrary/package.json').name")"
+                # A version just published may take a few seconds to be served.
+                for i in $(seq 1 20); do
+                  if npm view "$HEADLESS_NAME@$VERSION" version >/dev/null 2>&1; then break; fi
+                  if [ "$i" = 20 ]; then echo "ERROR: $HEADLESS_NAME@$VERSION is not served by npm." >&2; exit 1; fi
+                  sleep 6
+                done
+                bash scripts/ci/attest-tarball.sh "$HEADLESS_NAME" "$VERSION" /tmp/attestation
+          - store_artifacts:
+              path: /tmp/attestation
+              destination: attestation
 
   delete_release_branch:
     executor: node-publish
