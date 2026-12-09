@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 /** The detail of the [ProofFailure.NotStarted] a cancelled request ends with: its account was removed, its deal dropped, or the pool closed. */
@@ -137,6 +138,16 @@ class ProverPoolHost(
 
     /** A Steam proxy's own wait is one account's: another account's proxy is not at fault. */
     private val proxyBackoffs = mutableMapOf<String, ProverBackoff>()
+
+    /**
+     * Per account, the wait after the notary refused its signature (`401`): its key, revoked or rotated, is the likely
+     * cause, so the other accounts go on. A `401` on a second account before any proof comes back is the pool's
+     * instead ([unauthorizedSinceSuccess]): a skewed host clock fails every account's signature alike.
+     */
+    private val keyBackoffs = mutableMapOf<String, ProverBackoff>()
+
+    /** The accounts refused `401` since the last proof that came back. */
+    private val unauthorizedSinceSuccess = mutableSetOf<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var retryTimer: Job? = null
     private var nextProofId = 1
@@ -231,6 +242,8 @@ class ProverPoolHost(
         children.filter { it.label == accountLabel && it.running == null }.forEach { killed += stop(it) }
         queue.requests().filter { it.accountLabel == accountLabel }.forEach { queue.remove(it.accountLabel, it.dealId) }
         pacer.forget(accountLabel)
+        keyBackoffs.remove(accountLabel)
+        unauthorizedSinceSuccess.remove(accountLabel)
         pump()
         return killed
     }
@@ -245,7 +258,13 @@ class ProverPoolHost(
     }
 
     /** A new key may answer the notary's 401: the next proof may try it. */
-    fun keyChanged() = backoff.keyChanged()
+    /** [accountLabel] holds a new key: its own `401` wait ends, and so does a pool-wide one a refused key may explain. */
+    fun keyChanged(accountLabel: String) {
+        keyBackoffs.remove(accountLabel)
+        unauthorizedSinceSuccess.remove(accountLabel)
+        backoff.keyChanged()
+        pump()
+    }
 
     /**
      * [accountLabel] has another Steam proxy, or none: its next proof need not wait for the old one's backoff. A proof
@@ -280,7 +299,8 @@ class ProverPoolHost(
         if (closed) return
         while (true) {
             // An account waiting out a 429 is passed over; the others are not held back by it.
-            val next = queue.nextToGrant { label -> pacer.refusedFor(label) != null }
+            val now = clock.now()
+            val next = queue.nextToGrant { label -> pacer.refusedFor(label) != null || keyBackoffs[label]?.blocked(now) != null }
             if (next == null) {
                 if (queue.nextToGrant() != null) scheduleRetry()
                 return
@@ -382,6 +402,8 @@ class ProverPoolHost(
         }
         if (failure == null) {
             backoff.succeeded()
+            keyBackoffs.remove(waiter.label)
+            unauthorizedSinceSuccess.clear()
             proxyBackoffs[waiter.label]?.succeeded()
             queue.complete(waiter.label, waiter.dealId, waiter.kind, started.elapsedNow().inWholeMilliseconds)
             onNotice("proof made", false, listOf("dealId" to waiter.dealId, "pid" to pid))
@@ -418,11 +440,24 @@ class ProverPoolHost(
         val now = clock.now()
         when {
             failure is ProofFailure.ProxyUnreachable -> proxyBackoffs.getOrPut(label) { ProverBackoff() }.failed(failure, now)
+            failure.isUnauthorized() -> unauthorized(label, failure, now)
             backoff.blocked(now) != null -> Unit
             failure is ProofFailure.ProverKilled && failure.cause == KillCause.EXITED && sdkEnded -> Unit
             failure is ProofFailure.ProverKilled -> if (failure.cause != KillCause.PROXY_PINNED) backoff.proverKilled(failure, now)
             else -> backoff.failed(failure, now)
         }
+    }
+
+    /**
+     * A `401`: the notary refused the signature. The library has no reason beyond the status, so who it belongs to is
+     * told by its spread: on one account it is that account's key, and only that account waits (a request of its past
+     * its deadline keeps sorting first, so a pool-wide window would hold every account behind it); on a second account
+     * before any proof has come back it is the host's clock or the notary's, and the whole pool waits.
+     */
+    private fun unauthorized(label: String, failure: ProofFailure, now: Instant) {
+        keyBackoffs.getOrPut(label) { ProverBackoff() }.failed(failure, now)
+        unauthorizedSinceSuccess += label
+        if (unauthorizedSinceSuccess.size >= 2 && backoff.blocked(now) == null) backoff.failed(failure, now)
     }
 
     /**
@@ -536,7 +571,7 @@ class PooledProofHost(
         return outcome
     }
 
-    override fun keyChanged() = pool.keyChanged()
+    override fun keyChanged() = pool.keyChanged(accountLabel)
 
     override fun steamProxyChanged() = pool.steamProxyChanged(accountLabel)
 
@@ -551,3 +586,8 @@ class PooledProofHost(
 private fun ProofFailure?.isRateLimited(): Boolean = this is ProofFailure.UpgradeRefused && status == TOO_MANY_REQUESTS
 
 private const val TOO_MANY_REQUESTS = 429
+
+/** An upgrade the notary refused for its signature (`401`): an account's key, unless every account gets it. */
+private fun ProofFailure.isUnauthorized(): Boolean = this is ProofFailure.UpgradeRefused && status == UNAUTHORIZED
+
+private const val UNAUTHORIZED = 401

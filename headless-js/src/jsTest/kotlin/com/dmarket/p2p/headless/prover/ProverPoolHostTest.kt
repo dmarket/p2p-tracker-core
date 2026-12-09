@@ -384,6 +384,55 @@ class ProverPoolHostTest {
         assertTrue(a[2] - a[1] >= 2_950, "a 429 again within a minute waits longer: ${a.map { it.toLong() }}")
     }
 
+    /** A signer for one account whose key may be swapped, as a key push does; the key's name goes as `X-Api-Key`. */
+    private class SwappableKey(var key: String) {
+        var signed = 0
+        val signer = NotaryUpgradeSigner {
+            signed++
+            NotaryUpgradeHeaders(mapOf("X-Api-Key" to key, "X-Sign-Date" to "1", "X-Request-Sign" to "s"))
+        }
+    }
+
+    @Test
+    fun one_accounts_revoked_key_holds_back_only_that_account_and_a_new_key_lets_it_prove() = runTest {
+        val pool = pool(mode = "refuse-401-revoked", size = 1)
+        val a = SwappableKey("revoked-a")
+        val b = SwappableKey("key-b")
+        withContext(Dispatchers.Default) {
+            // A is overdue, so it sorts first every time; B's deal is due later.
+            val proofA = async { pool.prove("acct-a", 0L, proof("deal-a", "acct-a"), a.signer) }
+            until("A's first 401") { a.signed >= 1 }
+            val proofB = async { pool.prove("acct-b", 60_000L, proof("deal-b", "acct-b"), b.signer) }
+            assertIs<HostedProofOutcome.Proved>(withTimeout(5_000) { proofB.await() }, "B proves while A's key is refused")
+            assertEquals(null, pool.notaryBackoffUntilMs(), "one account's 401 is not the pool's backoff")
+            assertFalse(proofA.isCompleted, "A's request waits, it is not dropped")
+            delay(1_000)
+            assertEquals(1, a.signed, "A is not granted again inside its own wait")
+
+            // A new key for A: its wait is lifted and it proves.
+            a.key = "key-a"
+            pool.keyChanged("acct-a")
+            assertIs<HostedProofOutcome.Proved>(withTimeout(5_000) { proofA.await() })
+        }
+    }
+
+    @Test
+    fun a_401_on_two_accounts_before_any_proof_comes_back_is_the_pools_backoff() = runTest {
+        // A skewed host clock fails every account's signature alike: not one account's key, so the whole pool waits.
+        val pool = pool(mode = "refuse-401-revoked", size = 1)
+        val a = SwappableKey("revoked-a")
+        val b = SwappableKey("revoked-b")
+        withContext(Dispatchers.Default) {
+            val proofA = async { pool.prove("acct-a", 0L, proof("deal-a", "acct-a"), a.signer) }
+            val proofB = async { pool.prove("acct-b", 1L, proof("deal-b", "acct-b"), b.signer) }
+            until("both refused") { a.signed >= 1 && b.signed >= 1 }
+            delay(200)
+            assertTrue(pool.notaryBackoffUntilMs() != null, "a 401 on every account backs the pool off")
+            pool.close()
+            listOf(proofA, proofB).forEach { assertCancelled(withTimeout(5_000) { it.await() }) }
+        }
+    }
+
     private companion object {
         const val FAKE_CHILD = """
             const fs = require('fs');
@@ -411,6 +460,11 @@ class ProverPoolHostTest {
                 const delay = deal.startsWith('mid-') ? 400 : 50;
                 setTimeout(() => process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id })), delay);
               } else if (msg.type === 'headers') {
+                // A revoked key: the notary refuses every upgrade signed with the key named 'revoked'.
+                if (mode === 'refuse-401-revoked' && String(msg.headers['X-Api-Key']).startsWith('revoked')) {
+                  process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 401 } }));
+                  return;
+                }
                 // The signer numbers each account's signatures: Kong answers acct-a's first two upgrades 429.
                 if (mode === 'refuse-429-twice' && msg.headers['X-Api-Key'] === 'acct-a' && Number(msg.headers['X-Sign-Date']) <= 2) {
                   process.send(JSON.stringify({ type: 'failed', id: msg.id, failure: { type: 'upgrade_refused', status: 429 } }));
