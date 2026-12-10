@@ -5,8 +5,8 @@ import kotlin.test.Test
 import kotlin.test.assertTrue
 
 /**
- * DMA-1200 T8: the 2.0.0 release of the library is described in CHANGELOG. `VERSION_NAME=2.0.0` is set only on the
- * release branch the owner cuts, so it is not pinned here.
+ * DMA-1200 T8: the 2.0.0-beta release of the library is described in CHANGELOG. `VERSION_NAME` is not pinned here: the
+ * release branch and the publish job check it against the branch.
  */
 class Release2Test {
     private fun repoFile(name: String): File {
@@ -32,19 +32,19 @@ class Release2Test {
     fun unreleased_is_turned_into_the_2_0_0_entry() {
         val unreleased = section("Unreleased")
         assertTrue(unreleased.lines().drop(1).all { it.isBlank() }, "[Unreleased] must be empty after the release")
-        assertTrue(Regex("""## \[2\.0\.0] - \d{4}-\d{2}-\d{2}""").containsMatchIn(changelog), "dated 2.0.0 heading")
-        assertTrue(changelog.indexOf("## [2.0.0]") < changelog.indexOf("## [1.6.0-beta]"), "2.0.0 sits above 1.6.0-beta")
+        assertTrue(Regex("""## \[2\.0\.0-beta] - \d{4}-\d{2}-\d{2}""").containsMatchIn(changelog), "dated 2.0.0-beta heading")
+        assertTrue(changelog.indexOf("## [2.0.0-beta]") < changelog.indexOf("## [1.6.1-beta]"), "2.0.0-beta sits above 1.6.1-beta")
     }
 
     @Test
     fun the_2_0_0_entry_lists_every_breaking_change_added_and_fixed_item() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         for (heading in listOf("### Added", "### Changed", "### Fixed")) {
-            assertTrue(s.contains(heading), "2.0.0 lacks $heading")
+            assertTrue(s.contains(heading), "2.0.0-beta lacks $heading")
         }
         // The repository's rule: a breaking entry sits under Changed or Removed, marked, not in a section of its own.
-        assertTrue(!s.contains("### Breaking"), "2.0.0 has a Breaking section")
-        assertTrue(s.contains("- **BREAKING (headless): "), "2.0.0 marks its breaking entries")
+        assertTrue(!s.contains("### Breaking"), "2.0.0-beta has a Breaking section")
+        assertTrue(s.contains("- **BREAKING (headless): "), "2.0.0-beta marks its breaking entries")
         val required = listOf(
             "prover moved to createProverPool", // the 1.x consumer's error, named
             "createProverPool",
@@ -60,14 +60,14 @@ class Release2Test {
             "ProofCancelled",
         )
         val missing = required.filterNot { s.contains(it) }
-        assertTrue(missing.isEmpty(), "2.0.0 entry does not mention: $missing")
+        assertTrue(missing.isEmpty(), "2.0.0-beta entry does not mention: $missing")
         assertTrue(s.contains("off the cycle", ignoreCase = true), "proofs run off the cycle is listed")
         assertTrue(s.contains("cancel", ignoreCase = true), "stop cancels proofs is listed")
     }
 
     @Test
     fun the_2_0_0_entry_lists_the_review_fix_surface_and_the_ac_22_notes() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         val required = listOf(
             "checkTradingApiKey",
             "options.checked",
@@ -82,7 +82,7 @@ class Release2Test {
             "runtime dependenc", // the prover child's dependency read grant
         )
         val missing = required.filterNot { s.contains(it) }
-        assertTrue(missing.isEmpty(), "2.0.0 entry does not mention: $missing")
+        assertTrue(missing.isEmpty(), "2.0.0-beta entry does not mention: $missing")
         assertTrue(Regex("""accountLabel[^\n]*unique""", RegexOption.IGNORE_CASE).containsMatchIn(s), "accountLabel unique per pool")
         assertTrue(s.contains("Proxy pin", ignoreCase = true), "the 1.1.0-beta Proxy pin replacement is named")
     }
@@ -90,9 +90,9 @@ class Release2Test {
     /** What the SDK does (secret strength, container health) is the SDK's to announce; neither package built here does it. */
     @Test
     fun the_2_0_0_entry_lists_only_this_packages_behaviour() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         for (sdkOnly in listOf("256 bits", "openssl rand", "unhealthy", "Management secret")) {
-            assertTrue(!s.contains(sdkOnly, ignoreCase = true), "2.0.0 entry names SDK-only behaviour: $sdkOnly")
+            assertTrue(!s.contains(sdkOnly, ignoreCase = true), "2.0.0-beta entry names SDK-only behaviour: $sdkOnly")
         }
     }
 
@@ -129,9 +129,9 @@ class Release2Test {
 
     @Test
     fun the_2_0_0_entry_lists_the_changes_a_1x_host_sees_and_every_line_has_its_ticket() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         val changed = s.substringAfter("### Changed", "")
-        assertTrue(changed.isNotEmpty(), "2.0.0 has no Changed section for the 1.x-visible moves")
+        assertTrue(changed.isNotEmpty(), "2.0.0-beta has no Changed section for the 1.x-visible moves")
         val skew = changed.lines().firstOrNull { it.contains("maxClockSkewMs") }
         assertTrue(skew != null, "Changed names maxClockSkewMs")
         for (word in listOf("120", "clockSkewed", "CLOCK_SKEW")) {
@@ -143,7 +143,7 @@ class Release2Test {
         )
         val bullets = s.lines().filter { it.startsWith("- ") }
         val untagged = bullets.filterNot { Regex("""\(DMA-\d+(, DMA-\d+)*\)""").containsMatchIn(it) }
-        assertTrue(untagged.isEmpty(), "2.0.0 lines without a ticket id: ${untagged.map { it.take(60) }}")
+        assertTrue(untagged.isEmpty(), "2.0.0-beta lines without a ticket id: ${untagged.map { it.take(60) }}")
     }
 
     @Test
@@ -169,9 +169,9 @@ class Release2Test {
 
     @Test
     fun the_2_0_0_entry_says_a_prover_the_library_killed_backs_nothing_off() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         val line = s.lines().firstOrNull { it.startsWith("- ") && it.contains("DMA-1258") }
-        assertTrue(line != null, "2.0.0 has no line for the prover the library killed itself")
+        assertTrue(line != null, "2.0.0-beta has no line for the prover the library killed itself")
         assertTrue(
             line!!.contains("backs nothing off", ignoreCase = true) || line.contains("no backoff", ignoreCase = true),
             "the line says nothing is backed off: $line",
@@ -183,14 +183,14 @@ class Release2Test {
 
     @Test
     fun the_confinement_line_names_the_network_grant_on_nodes_with_a_network_scope() {
-        val line = section("2.0.0").lines().first { it.contains("file reads limited to the package") }
+        val line = section("2.0.0-beta").lines().first { it.contains("file reads limited to the package") }
         assertTrue(line.contains("network", ignoreCase = true), "the confinement line names the network grant")
         assertTrue(line.contains("DMA-1267"), "the confinement line carries the network grant ticket")
     }
 
     @Test
     fun the_pruning_line_says_a_stale_handled_directive_id_is_settled_by_time() {
-        val line = section("2.0.0").lines().first { it.startsWith("- ") && it.contains("handled directive") }
+        val line = section("2.0.0-beta").lines().first { it.startsWith("- ") && it.contains("handled directive") }
         assertTrue(line.contains("DMA-1268"), "the pruning line carries the time-window ticket: $line")
         assertTrue(
             !line.contains("none of the deals tracked at the first heartbeat"),
@@ -212,11 +212,11 @@ class Release2Test {
 
     @Test
     fun every_fix_ticket_of_the_review_rounds_has_a_line_in_the_2_0_0_entry() {
-        val s = section("2.0.0")
+        val s = section("2.0.0-beta")
         val missing = listOf("DMA-1258", "DMA-1267", "DMA-1268", "DMA-1283").filterNot { id ->
             s.lines().any { it.startsWith("- ") && it.contains(id) }
         }
-        assertTrue(missing.isEmpty(), "2.0.0 has no line for: $missing")
+        assertTrue(missing.isEmpty(), "2.0.0-beta has no line for: $missing")
     }
 
     @Test

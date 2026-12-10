@@ -14,7 +14,7 @@ GitHub Release.
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-10
+## [2.0.0-beta] - 2026-12-10
 
 ### Added
 
@@ -26,7 +26,7 @@ GitHub Release.
 - Headless: `pushSteamProxy(handle, proxy)` replaces a tracker's Steam proxy and keeps its token (DMA-1083).
 - Headless: `createRateGuard`, `rateGuardState` and `createHeadlessTracker({rateGuard})` share one rate guard that keeps `answers + inFlight` at 40 or less (DMA-1083).
 - Headless: the events `ProofQueued`, `ProofStarted`, `ProofFailing` and `ProofCancelled` report the pool's requests, and `TrackerState` gains `accountLabel`, `cycleStartedAtMs`, `lastCycleEndedAtMs`, `nextCycleDueAtMs` and `proofs` (DMA-1083, DMA-1196).
-- Headless: each stable release is attested keyless with cosign, and its GitHub Release carries the bundle and the verify command (README, "Verify the headless package") (DMA-1083).
+- Headless: each release that is not a snapshot, beta releases included, is attested keyless with cosign, and its GitHub Release carries the bundle and the verify command (README, "Verify the headless package") (DMA-1083).
 
 ### Changed
 
@@ -765,8 +765,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0...HEAD
-[2.0.0]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...HEAD
+[2.0.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0-beta
 [1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta

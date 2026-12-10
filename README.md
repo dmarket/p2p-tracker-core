@@ -521,12 +521,12 @@ exception living in a dev module.
 
 ### Verify the headless package
 
-From 2.0, each stable release of `@dmarket/p2p-tracker-headless` is attested keyless with
-[Sigstore](https://www.sigstore.dev/) (cosign 3 or later): a SLSA v1 provenance statement over the exact tarball npm
-serves, signed by this repository's CircleCI project and logged in Rekor. The bundle is attached to the version's
-[GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases) as `<tarball>.sigstore.json`, and the
-Release's **Verify** section prints the same commands for that version. The signer is the release pipeline of this
-repository's CircleCI project:
+From 2.0.0-beta, each release of `@dmarket/p2p-tracker-headless` that is not a snapshot, beta releases included, is
+attested keyless with [Sigstore](https://www.sigstore.dev/) (cosign 3 or later): a SLSA v1 provenance statement over the
+exact tarball npm serves, signed by this repository's CircleCI project and logged in Rekor. The bundle is attached to
+the version's [GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases) as `<tarball>.sigstore.json`, and
+the Release's **Verify** section prints the same commands for that version (`<version>` below, `2.0.0-beta` for
+instance). The signer is the release pipeline of this repository's CircleCI project:
 
 ```bash
 npm pack @dmarket/p2p-tracker-headless@<version>
