@@ -39,8 +39,7 @@ import kotlin.time.Duration.Companion.seconds
 class TrackerJournalPruningTest {
     private fun deal(id: String) = TrackedDeal(DealId(id), watch = setOf(WatchTarget.GET_TRADE_OFFER), proofRequired = false)
 
-    private fun loop(progress: TrackerProgressStore, tracking: List<TrackedDeal>): TradeTrackerLoop {
-        val clock = FakeClock()
+    private fun loop(progress: TrackerProgressStore, tracking: List<TrackedDeal>, clock: FakeClock = FakeClock()): TradeTrackerLoop {
         return TradeTrackerLoop(
             config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
             marketplace = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = tracking, ttlSeconds = 60)),
@@ -69,7 +68,14 @@ class TrackerJournalPruningTest {
             ),
         )
 
-        loop(progress, listOf(deal("kept"))).runOnce()
+        val clock = FakeClock()
+        val l = loop(progress, listOf(deal("kept")), clock)
+        l.runOnce()
+        assertEquals(3, progress.loadReported().size, "a deal missing from the tracked set keeps its row through the grace")
+
+        clock.advance(TradeTrackerLoop.REPORTED_ABSENCE_GRACE)
+        l.forceHeartbeatNow()
+        l.runOnce()
 
         assertEquals(setOf(DealId("kept")), progress.loadReported().keys, "only the tracked deal's report is left")
         assertEquals(3, progress.loadReported().getValue(DealId("kept")).lastOfferCode, "its entry is untouched")

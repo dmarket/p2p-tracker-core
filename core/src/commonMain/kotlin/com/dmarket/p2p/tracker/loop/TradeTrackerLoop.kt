@@ -3439,19 +3439,55 @@ class TradeTrackerLoop(
         return accepted
     }
 
+    companion object {
+        /**
+         * How long a deal may be missing from the backend's active tracking before its reported codes leave the
+         * journal. One heartbeat that lacks a deal is not the deal leaving: the backend serves no code to re-seed it
+         * from, so a row dropped at once costs that deal a repeated report and, on a deal that requires proofs, a
+         * second notary session when it is back.
+         */
+        val REPORTED_ABSENCE_GRACE: Duration = 24.hours
+    }
+
     /**
-     * Drops the reported codes of the deals that left the [tracking] set, once per cycle, at its start and with no
-     * early return in front of it (the last deal leaving is what empties the list). The journal is union-only
-     * otherwise, re-read every cycle and kept on disk, so a restart would not shrink it. Ahead of the directives on
-     * purpose: a cancel that settles an untracked deal's offer joins the baseline in its own cycle ([reportCancelledOfferCodes])
-     * and goes on the next one. Fail-open, like the ledgers beside it: a deal merely absent from one heartbeat is
-     * re-baselined from the backend's own state, at the price of one repeated report.
+     * Drops the reported codes of the deals that have been missing from the [tracking] set for [REPORTED_ABSENCE_GRACE],
+     * once per cycle, at its start and with no early return in front of it (the last deal leaving is what empties the
+     * list). The journal is union-only otherwise, re-read every cycle and kept on disk, so a restart would not shrink it.
+     * A deal missing from one heartbeat keeps its row: the backend sends no code to re-seed it, so without the row the
+     * deal's next cycle would report its code again and, when it requires proofs, open another notary session. When a
+     * deal went missing is held in memory, so after a restart a stored row of an untracked deal waits the whole grace
+     * from this instance's first cycle. Ahead of the directives on purpose: a cancel that settles an untracked deal's
+     * offer joins the baseline in its own cycle ([reportCancelledOfferCodes]) and goes on the next one. Fail-open, like
+     * the ledgers beside it: a failed read or write keeps the rows and is tried again next cycle.
      */
     private suspend fun pruneReported(tracking: List<TrackedDeal>) {
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
-        runCatching { progress.retainReported(trackedIds) }
-            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainReported", it.redactedSummary())) }
+        // A failed read is said once, by the watch pass of this cycle that reads the same key.
+        val stored = try {
+            progress.loadReported().keys
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return
+        }
+        val now = clock.now()
+        val absent = stored - trackedIds
+        reportedAbsentSince.keys.retainAll(absent)
+        absent.forEach { reportedAbsentSince.getOrPut(it) { now } }
+        val expired = reportedAbsentSince.filterValues { now - it >= REPORTED_ABSENCE_GRACE }.keys.toSet()
+        if (expired.isEmpty()) return
+        try {
+            progress.retainReported(stored + trackedIds - expired)
+            reportedAbsentSince.keys.removeAll(expired)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            emit(LifecycleEvent.ProgressStoreFailed("retainReported", e.redactedSummary()))
+        }
     }
+
+    /** When each deal with a stored reported row was first seen missing from the active tracking, by this instance. */
+    private val reportedAbsentSince = mutableMapOf<DealId, Instant>()
 
     /**
      * The deal each directive served to this instance was for, as far as this instance has seen it. The stored handled

@@ -3252,6 +3252,57 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_proof_required_deal_missing_from_one_heartbeat_is_neither_reported_nor_proven_again_when_it_comes_back() = runTest {
+        // One 200 heartbeat whose active tracking lacks a deal (the backend sends no `last_offer_code` to re-seed it)
+        // must not cost that deal a repeated report and a second notary session when it is back on the next one.
+        val clock = FakeClock()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val deal = tracked("d1", "offer-A", proofRequired = true)
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal), ttlSeconds = 60))
+        val l = loop(marketplace = mp, reader = reader, clock = clock)
+        l.runOnce()
+        assertEquals(1, mp.proofsSubmitted.size)
+        assertEquals(1, mp.tradeStatusReports.size)
+
+        mp.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal), ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        assertEquals(1, mp.proofsSubmitted.size, "the deal's transition was proven once and is not proven again")
+        assertEquals(1, mp.tradeStatusReports.size, "nor reported again")
+    }
+
+    @Test
+    fun a_deal_absent_past_the_grace_leaves_the_reported_journal() = runTest {
+        val clock = FakeClock()
+        val progress = InMemoryTrackerProgressStore()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val mp = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-A")), ttlSeconds = 60),
+        )
+        val l = loop(marketplace = mp, reader = reader, clock = clock, progress = progress)
+        l.runOnce()
+        assertEquals(setOf(DealId("d1")), progress.loadReported().keys)
+
+        mp.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+        assertEquals(setOf(DealId("d1")), progress.loadReported().keys, "kept through the grace")
+
+        clock.advance(TradeTrackerLoop.REPORTED_ABSENCE_GRACE)
+        l.forceHeartbeatNow()
+        l.runOnce()
+        assertTrue(progress.loadReported().isEmpty(), "dropped once absent for the whole grace")
+    }
+
+    @Test
     fun a_new_offer_under_the_same_deal_id_closing_on_the_same_code_is_proven_again() = runTest {
         // DMA-1299: the same buyer and listing get the same deal id. Offer A was declined and proven, the deal left
         // tracking, and offer B of the "new" deal was declined before this device first saw it. Keyed by deal only,
