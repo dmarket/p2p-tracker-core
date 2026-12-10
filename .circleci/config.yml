@@ -117,6 +117,13 @@ jobs:
     executor: android-node
     steps:
       - checkout
+      # The release scripts' own tests (stubbed npm, cosign, circleci): a broken release script fails here, on every
+      # push, not after a release was approved and published.
+      - run:
+          name: Test the CI scripts (scripts/ci/*.test.sh)
+          command: |
+            set -euo pipefail
+            for t in scripts/ci/*.test.sh; do echo "== $t"; bash "$t"; done
       # No separate prover step: the TLSN prover is a pinned npm dependency, and :core:verifyTlsnProver
       # checks it — integrity against the pin committed in build-logic/src/main/kotlin/TlsnProver.kt,
       # version, gitHead == GIT_SHA, SHA256SUMS, WASM_SHA256 — and fails the build on any miss. The JS
