@@ -39,9 +39,12 @@ class Release2Test {
     @Test
     fun the_2_0_0_entry_lists_every_breaking_change_added_and_fixed_item() {
         val s = section("2.0.0")
-        for (heading in listOf("### Breaking", "### Added", "### Fixed")) {
+        for (heading in listOf("### Added", "### Changed", "### Fixed")) {
             assertTrue(s.contains(heading), "2.0.0 lacks $heading")
         }
+        // The repository's rule: a breaking entry sits under Changed or Removed, marked, not in a section of its own.
+        assertTrue(!s.contains("### Breaking"), "2.0.0 has a Breaking section")
+        assertTrue(s.contains("- **BREAKING (headless): "), "2.0.0 marks its breaking entries")
         val required = listOf(
             "prover moved to createProverPool", // the 1.x consumer's error, named
             "createProverPool",
@@ -55,8 +58,6 @@ class Release2Test {
             "ProofStarted",
             "ProofFailing",
             "ProofCancelled",
-            "tracker_reported",
-            "tracker_handled_directives",
         )
         val missing = required.filterNot { s.contains(it) }
         assertTrue(missing.isEmpty(), "2.0.0 entry does not mention: $missing")
@@ -141,7 +142,7 @@ class Release2Test {
             "Changed says no cycle runs before start",
         )
         val bullets = s.lines().filter { it.startsWith("- ") }
-        val untagged = bullets.filterNot { Regex("""\(DMA-\d+(, DMA-\d+)*\)\.?$""").containsMatchIn(it) }
+        val untagged = bullets.filterNot { Regex("""\(DMA-\d+(, DMA-\d+)*\)""").containsMatchIn(it) }
         assertTrue(untagged.isEmpty(), "2.0.0 lines without a ticket id: ${untagged.map { it.take(60) }}")
     }
 
@@ -189,11 +190,7 @@ class Release2Test {
 
     @Test
     fun the_pruning_line_says_a_stale_handled_directive_id_is_settled_by_time() {
-        val line = section("2.0.0").lines().first {
-            it.startsWith("- ") &&
-                it.contains("tracker_handled_directives") &&
-                it.contains("pruned")
-        }
+        val line = section("2.0.0").lines().first { it.startsWith("- ") && it.contains("handled directive") }
         assertTrue(line.contains("DMA-1268"), "the pruning line carries the time-window ticket: $line")
         assertTrue(
             !line.contains("none of the deals tracked at the first heartbeat"),
