@@ -12,23 +12,66 @@
 # <out-dir>: the tarball, `<tarball>.sigstore.json` (the bundle, which goes to the GitHub Release) and `verify.md`
 # (the commands with this signer, for the Release notes). Verifies the bundle before it returns.
 #
+# A version just published is not served at once: npm itself says it "may take a few minutes to become available".
+# So the script waits until npm serves it — the version's integrity in the registry's metadata, and its tarball
+# fetched and matching that integrity — polling every ATTEST_NPM_POLL_SECONDS (15) for up to ATTEST_NPM_WAIT_SECONDS
+# (600), and fails if it never does. Both are read for the test; a release leaves them unset.
+#
 # Needs `cosign` on PATH (install-cosign.sh) and `circleci run oidc get`.
 set -euo pipefail
 
 NAME="${1:?usage: attest-tarball.sh <package-name> <version> <out-dir>}"
 VERSION="${2:?usage: attest-tarball.sh <package-name> <version> <out-dir>}"
 OUT="${3:?usage: attest-tarball.sh <package-name> <version> <out-dir>}"
+WAIT_SECONDS="${ATTEST_NPM_WAIT_SECONDS:-600}"
+POLL_SECONDS="${ATTEST_NPM_POLL_SECONDS:-15}"
 mkdir -p "$OUT"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 
-# --- The tarball npm serves. ---
-TGZ="$(cd "$OUT" && npm pack "$NAME@$VERSION" --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s)[0].filename))')"
+# --- The tarball npm serves, once it serves it. ---
+# --prefer-online: a metadata document cached before the publish must not hide the new version for its max-age.
+# `npm pack` checks the bytes against the integrity it resolved; comparing with `npm view`'s makes the agreement
+# between the metadata and the tarball this script signs explicit.
+fetch_served() {
+  local integrity packed
+  integrity="$(npm view "$NAME@$VERSION" dist.integrity --prefer-online 2>"$WORK/npm.err")" || return 1
+  if [ -z "$integrity" ]; then echo "no dist.integrity for $NAME@$VERSION" >"$WORK/npm.err"; return 1; fi
+  # With --json, npm reports a failure as {"error": {...}} on stdout, not stderr: that is the reason to log.
+  if ! packed="$(cd "$OUT" && npm pack "$NAME@$VERSION" --prefer-online --json 2>"$WORK/npm.err")"; then
+    PACKED="$packed" node -e '
+      try { const e = JSON.parse(process.env.PACKED).error; process.stdout.write(`${e.code}: ${e.summary}\n`); } catch {}' \
+      | cat - "$WORK/npm.err" >"$WORK/npm.reason" && mv "$WORK/npm.reason" "$WORK/npm.err"
+    return 1
+  fi
+  PACKED="$packed" INTEGRITY="$integrity" node -e '
+    const [p] = JSON.parse(process.env.PACKED);
+    if (p.integrity !== process.env.INTEGRITY) {
+      process.stderr.write(`tarball integrity ${p.integrity} is not the served ${process.env.INTEGRITY}`);
+      process.exit(1);
+    }
+    process.stdout.write(p.filename);' 2>"$WORK/npm.err"
+}
+
+attempt=0
+START=$SECONDS
+until TGZ="$(fetch_served)"; do
+  attempt=$((attempt + 1))
+  waited=$((SECONDS - START))
+  reason="$(grep -m1 -v '^[[:space:]]*$' "$WORK/npm.err" 2>/dev/null || true)"
+  if [ "$waited" -ge "$WAIT_SECONDS" ]; then
+    echo "npm: $NAME@$VERSION attempt $attempt failed after ${waited}s: ${reason:-no output}" >&2
+    echo "ERROR: $NAME@$VERSION is not served by npm." >&2
+    exit 1
+  fi
+  echo "npm: $NAME@$VERSION not served yet (attempt $attempt, ${waited}s of ${WAIT_SECONDS}s): ${reason:-no output}"
+  sleep "$POLL_SECONDS"
+done
 TGZ_PATH="$OUT/$TGZ"
 SHA256="$(sha256sum "$TGZ_PATH" | cut -d' ' -f1)"
 echo "Attesting $NAME@$VERSION: $TGZ, sha256 $SHA256"
 
 # --- The signer. Fulcio takes the token only with the audience "sigstore". ---
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 TOKEN_FILE="$WORK/oidc-token"
 (umask 077 && circleci run oidc get --claims '{"aud":"sigstore"}' >"$TOKEN_FILE")
 CLAIMS="$(node -e 'const t=require("fs").readFileSync(process.argv[1],"utf8").trim().split(".")[1];process.stdout.write(Buffer.from(t,"base64url").toString("utf8"))' "$TOKEN_FILE")"
