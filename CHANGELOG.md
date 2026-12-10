@@ -48,6 +48,21 @@ GitHub Release.
 
 - `tracker_reported` and `tracker_handled_directives` are pruned by the tracked set, so the journal no longer keeps entries of deals that left tracking; a handled directive id stored before a restart and never served again is dropped once its time window has passed, so time settles it and not the deals tracked at load. The window is about three directive lease TTLs (6 minutes by default, longer when the backend serves a longer lease), counted per instance from the first heartbeat after the restart, so the id is dropped by the first instance that runs that long; with a lease clock (mobile) it is measured on that clock, not the wall clock (DMA-1083, DMA-1259, DMA-1268, DMA-1283).
 
+## [1.6.1-beta] - 2026-12-10
+
+### Changed
+
+- On a deal where this device is the buyer, a decisive status the backend asks a proof for is now proven like the seller's, on every cycle and wake and for every site, `offer_confirmed` included. When DMarket refuses the buyer's proof, its status report still goes once, so a transition the seller proved first is not left pending (DMA-1303).
+- Android: a proof DMarket refused is not proven again by a later wake or cold start for `NotaryConfig.acceptedProofTtlMs`. `TrackerProgressStore` gains `loadRefusedProofs`, `recordRefusedProof` and `clearRefusedProofs` with no-op defaults, read only with the new `LoopConfig.persistRefusedProofs` (DMA-1303).
+
+### Removed
+
+- `ProofSkipReason.SELLER_PROVES`: the buyer's role no longer holds a proof back (DMA-1303).
+
+### Fixed
+
+- A new Steam offer under a deal id the device already tracked (the same buyer and listing again, or a replacement offer) is now reported and proven on its own, so a decline on the same code as the previous offer no longer leaves the deal open. A host with its own `TrackerProgressStore` must persist `ReportedStatus.offerId` (DMA-1299).
+
 ## [1.6.0-beta] - 2026-12-03
 
 ### Added
@@ -753,7 +768,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   problem", so redaction costs no diagnostic power.
 
 [Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0...HEAD
-[2.0.0]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v2.0.0
+[2.0.0]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0
+[1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta
 [1.4.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.3.0-beta...v1.4.0-beta

@@ -5,7 +5,7 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Serialises the read-modify-write folds into the report journal keys (`tracker_reported`,
- * `tracker_accepted_proofs`, `tracker_unproven_claims`).
+ * `tracker_accepted_proofs`, `tracker_refused_proofs`, `tracker_unproven_claims`).
  *
  * Each fold loads a key, merges its own update and writes the whole value back with a storage await in the
  * middle, so two writers sharing no lock would both read the pre-merge value and the second `set` would

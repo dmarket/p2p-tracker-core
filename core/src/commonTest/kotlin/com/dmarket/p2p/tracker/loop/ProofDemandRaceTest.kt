@@ -69,7 +69,9 @@ class ProofDemandRaceTest {
         )
         val marketplace = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal), ttlSeconds = 60))
         val store = SnapshotThenSettleStore(InMemoryTrackerProgressStore())
-        store.recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3)))
+        store.recordReported(
+            mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3, offerId = OfferId("offer-1"))),
+        )
         val held = HeldScheduler()
         val loop = TradeTrackerLoop(
             config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),

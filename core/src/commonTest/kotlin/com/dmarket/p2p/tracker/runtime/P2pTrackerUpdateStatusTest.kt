@@ -13,13 +13,11 @@ import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TrackerMode
-import com.dmarket.p2p.tracker.model.WakeOutcome
 import com.dmarket.p2p.tracker.model.marketplace.DealRole
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatRequest
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
-import com.dmarket.p2p.tracker.model.marketplace.TradeStatusResult
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
 import com.dmarket.p2p.tracker.model.steam.SteamCredential
@@ -460,61 +458,6 @@ class P2pTrackerUpdateStatusTest {
         assertEquals(UpdateFailure.NOTARY, tracker.updateStatus(deal).failure)
     }
 
-    // ---- the buyer's report without a proof (DMA-664) ----------------------------------------------
-
-    /**
-     * A buyer's tracker on a proof-required deal whose report DMarket refuses for want of a proof. Steam reads [code]:
-     * offer `2` (`offer_confirmed`) stays the seller's to prove even in the buyer's own update.
-     */
-    private fun buyerRefused(code: Int = 2) = Setup(
-        FakeMarketplaceClient(heartbeat(proofRequired = true, role = DealRole.BUYER)).apply {
-            tradeStatusResults = { reports ->
-                reports.map { TradeStatusResult(dealId = it.dealId, accepted = false, reason = "P2P_PROOF_REQUIRED", source = it.source) }
-            }
-        },
-        reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to code)),
-    )
-
-    @Test
-    fun a_buyers_report_refused_for_want_of_a_proof_is_no_update_failure() = runTest {
-        // The seller's tracker proves offer 2; the buyer's report goes once without a proof, and its refusal is
-        // nothing the buyer can act on.
-        val setup = buyerRefused()
-
-        val update = tracker(setup).updateStatus(deal)
-
-        assertNull(update.failure)
-        assertEquals(ProofState.NONE, update.proofState)
-        assertTrue(setup.notary.proven.isEmpty(), "no notary session on the buyer's side")
-        assertEquals(1, setup.marketplace.tradeStatusReports.size)
-    }
-
-    @Test
-    fun a_buyers_report_refused_for_want_of_a_proof_does_not_fail_the_wake() = runTest {
-        // A wake is no action of the buyer's: offer 3 too stays the seller's to prove there.
-        val setup = buyerRefused(code = 3)
-
-        val outcome = tracker(setup).onPush("""{"v":"1","type":"wake_all","wakeId":"w-1","reason":"frozen"}""")
-
-        assertEquals(WakeOutcome.DONE, outcome)
-        assertEquals(1, setup.marketplace.tradeStatusReports.size)
-    }
-
-    @Test
-    fun a_buyers_later_runs_hold_the_report_without_a_pending_proof() = runTest {
-        // After the one report, the spent claim withholds it; the deal shows no proof of its own pending.
-        val setup = buyerRefused()
-        val tracker = tracker(setup)
-        tracker.updateStatus(deal, retries = 0)
-        clock.advance(10.minutes)
-
-        val update = tracker.updateStatus(deal)
-
-        assertNull(update.failure)
-        assertEquals(ProofState.NONE, update.proofState)
-        assertEquals(1, setup.marketplace.tradeStatusReports.size)
-    }
-
     // ---- the buyer's own proof (DMA-664, owner's decision 2026-11-26) -----------------------------
 
     /** A buyer's tracker on a proof-required deal, Steam on offer [code], with a permit from the refresh. */
@@ -552,18 +495,61 @@ class P2pTrackerUpdateStatusTest {
     }
 
     @Test
-    fun a_buyers_update_proves_what_an_earlier_wake_left_to_the_seller() = runTest {
-        // The H1 run: the seller's proof waits on its phone; the buyer's wake reported offer 3 unproven and DMarket
-        // refused it, then the buyer came back from Steam.
-        val setup = buyerRefused(code = 3)
-        val tracker = tracker(setup)
-        tracker.onPush("""{"v":"1","type":"wake_all","wakeId":"w-1","reason":"frozen"}""")
-        assertTrue(setup.notary.proven.isEmpty(), "the wake leaves it to the seller")
-        setup.marketplace.tradeStatusResults = null
+    fun the_buyers_update_proves_offer_confirmed() = runTest {
+        // DMA-1303: the seller's extension is closed after sending, so only the buyer's phone can prove offer 2.
+        val setup = buyer(code = 2)
 
-        val update = tracker.updateStatus(deal)
+        val update = tracker(setup).updateStatus(deal)
 
         assertNull(update.failure)
+        assertEquals(1, setup.notary.proven.size)
+        assertEquals(1, setup.marketplace.proofsSubmitted.size)
+    }
+
+    @Test
+    fun the_buyers_refused_proof_whose_report_dmarket_took_is_no_refusal() = runTest {
+        // The seller proved offer 2 first: p2p refuses the buyer's second proof and takes its report.
+        val setup = buyer(code = 2).apply { marketplace.proofVerified = false }
+        val tracker = tracker(setup)
+
+        assertNull(tracker.updateStatus(deal).failure)
+        clock.advance(10.minutes)
+        assertNull(tracker.updateStatus(deal).failure, "settled, not latched")
+        assertEquals(1, setup.notary.proven.size)
+    }
+
+    @Test
+    fun the_buyers_report_lost_after_a_refusal_settles_on_the_next_update() = runTest {
+        val setup = buyer(code = 2).apply {
+            marketplace.proofVerified = false
+            marketplace.reportTradeStatusThrows = true
+        }
+        val tracker = tracker(setup)
+        tracker.updateStatus(deal)
+        setup.marketplace.reportTradeStatusThrows = false
+        clock.advance(10.minutes)
+
+        assertNull(tracker.updateStatus(deal).failure, "the latched refusal's report went and DMarket took it")
+        assertEquals(1, setup.notary.proven.size)
+    }
+
+    @Test
+    fun the_buyers_refused_proof_whose_report_dmarket_refused_too_is_a_refusal() = runTest {
+        val setup = buyer(code = 2).apply {
+            marketplace.proofVerified = false
+            marketplace.tradeStatusAccepted = false
+        }
+
+        assertEquals(UpdateFailure.PROOF_REFUSED, tracker(setup).updateStatus(deal).failure)
+    }
+
+    @Test
+    fun a_wake_proves_the_buyers_transition() = runTest {
+        // The backend decides through proofRequired and proofSites; the buyer's role holds no proof back.
+        val setup = buyer()
+
+        tracker(setup).onPush("""{"v":"1","type":"wake_all","wakeId":"w-1","reason":"frozen"}""")
+
         assertEquals(1, setup.notary.proven.size)
         assertEquals(1, setup.marketplace.proofsSubmitted.size)
     }
@@ -722,6 +708,7 @@ class P2pTrackerUpdateStatusTest {
     fun a_refusal_under_a_permit_still_latches() = runTest {
         val setup = buyer()
         setup.marketplace.proofVerified = false
+        setup.marketplace.tradeStatusAccepted = false
         val tracker = tracker(setup)
         assertEquals(UpdateFailure.PROOF_REFUSED, tracker.updateStatus(deal, retries = 1).failure)
 

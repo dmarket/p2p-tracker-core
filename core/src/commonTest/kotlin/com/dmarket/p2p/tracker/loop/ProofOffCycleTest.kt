@@ -81,10 +81,11 @@ class ProofOffCycleTest {
         events: RecordingEventObserver = RecordingEventObserver(),
         progress: TrackerProgressStore = InMemoryTrackerProgressStore(),
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
+        steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
     ) = TradeTrackerLoop(
         config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
         marketplace = marketplace,
-        steamReader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
+        steamReader = steamReader,
         credentials = SteamCredentialProvider(
             vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
             scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
@@ -218,10 +219,34 @@ class ProofOffCycleTest {
     }
 
     @Test
+    fun a_new_offer_withdraws_the_old_offers_request_and_its_late_verdict_settles_nothing() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val progress = InMemoryTrackerProgressStore()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3, OfferId("offer-2") to 3))
+        val loop = loop(mp, held, backgroundScope, clock, progress = progress, steamReader = reader)
+        loop.runOnce()
+        val old = held.requests.single()
+        // The old offer's proof was made and is on its way; the deal id now carries another offer at the same code.
+        val proof = old.session.prove()
+
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal().copy(steamOfferId = OfferId("offer-2"))), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertEquals(listOf(DealId("d1")), held.cancelled, "the old offer's request is withdrawn in the same pass")
+        assertEquals(2, held.requests.size, "the new offer's transition is asked for, not left waiting on the old verdict")
+        old.session.onOutcome(ProofOutcome.Proved(proof))
+        advanceUntilIdle()
+        assertTrue(mp.proofsSubmitted.isEmpty(), "the old offer's bytes are dropped")
+        assertTrue(progress.loadAcceptedProofs().isEmpty(), "no verdict of the old offer stands for the new one")
+    }
+
+    @Test
     fun a_hold_expiry_request_carries_the_deadline_of_the_deal_too() = runTest {
         val clock = FakeClock()
         val progress = InMemoryTrackerProgressStore()
-        progress.recordReported(mapOf(DealId("d1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3)))
+        progress.recordReported(mapOf(DealId("d1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 3, offerId = OfferId("offer-1"))))
         val marked = deal().copy(steamTradeId = TradeId("744935517744884653"), proveAfter = clock.now())
         val held = HeldScheduler()
 

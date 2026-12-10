@@ -1375,20 +1375,6 @@ class TradeTrackerLoop(
     var proofsOutOfBudget: Boolean = false
 
     /**
-     * The deal whose buyer started this cycle by their own action (`P2pTracker.updateStatus`), or `null`: on it a buyer
-     * proves its transitions at once ([ProofMintPolicy.decide]'s `buyerMayProve`), elsewhere the seller's tracker does.
-     * Set by `P2pTracker` before each cycle.
-     */
-    var buyerProofsFor: DealId? = null
-
-    /**
-     * The buyer's proof of [buyerProofsFor] runs without the deal's update permit (`P2pTracker.updateStatus` after the
-     * return from Steam). Its refusal is a late proof (the deal moved on: `verified: false`, a 404): the event is
-     * emitted and the transition latched like any refusal, but its report goes once without a proof instead of waiting.
-     */
-    var buyerProofWithoutPermit: Boolean = false
-
-    /**
      * Hears each notary session a proof attempt ran for a deal, once it ends: a proof, a failure after the notary's
      * `101`, a cut after it (the user's Cancel on T-14 or the cycle's deadline, said by the prover as a
      * [NotarySessionCutException]), or the prover's own cancel. Not an attempt the notary never took
@@ -3535,8 +3521,8 @@ class TradeTrackerLoop(
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
         // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
-        val left = pendingProofs.values.filterTo(LinkedHashSet()) { it !in trackedIds }
-        pendingProofs.values.removeAll { it !in trackedIds }
+        val left = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } }
+        pendingProofs.values.removeAll { it.dealId !in trackedIds }
         // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
         left.forEach { dealId -> proofScheduler?.cancel(dealId) }
         if (tracking.isEmpty()) return 0 to 0
@@ -3622,6 +3608,7 @@ class TradeTrackerLoop(
                     slot = demand,
                     kind = ProofRequestKind.HoldExpiry,
                     deadline = tracking.firstOrNull { it.dealId == demand.dealId }?.deadline,
+                    offerId = tracking.firstOrNull { it.dealId == demand.dealId }?.steamOfferId,
                     binding = binding,
                     source = FreshProofDemand.AXIS,
                     credential = credential,
@@ -3645,7 +3632,7 @@ class TradeTrackerLoop(
             emit(LifecycleEvent.ProgressStoreFailed("loadReported", it.redactedSummary()))
             // Whatever the demand half above already submitted survives: it never used this read.
             return 0 to proofsSubmitted
-        }
+        }.let { startOverForNewOffers(tracking, it) }
         // Fold in what the BACKEND already holds before deciding what changed. [reportedBaseline] is this
         // device's own record, so a fresh install or a second device would otherwise re-detect — and re-prove —
         // transitions the backend closed long ago. Merged in memory only, never persisted: the heartbeat
@@ -3700,7 +3687,11 @@ class TradeTrackerLoop(
         // Taken BEFORE the journal loads: a verdict that lands after them clears its slot from `pendingProofs`, but the
         // snapshots below still say "not accepted", so the check must also see the slot as it was when they were read.
         val pendingAtLoad = pendingProofs.keys.toSet()
+        // The buyer's refused transitions, a subset of `proofUnprovable`: their report goes once unproven, and DMarket
+        // taking it settles them (the seller's proof was there first), unlike any other unproven report.
+        val buyerRefused = mutableSetOf<ProofIntent>()
         val acceptedProofs = loadAcceptedProofs(tracking)
+        val refusedProofs = loadRefusedProofs(tracking)
         val claimSpent = loadUnprovenClaims(tracking)
         // What earlier refusals taught about each deal's online-decryption budget.
         //
@@ -3758,7 +3749,7 @@ class TradeTrackerLoop(
                 ProofMintPolicy.decide(
                     intent = intent,
                     now = now,
-                    refused = proofRejected,
+                    refused = proofRejected + refusedProofs,
                     accepted = acceptedProofs,
                     acceptedTtlMs = config.tunables.notary.acceptedProofTtlMs,
                     proverAvailable = proverAvailable,
@@ -3767,8 +3758,6 @@ class TradeTrackerLoop(
                     cycleDeadline = proofDeadline,
                     networkDeferred = proofsDeferred,
                     wakeBudget = proofsOutOfBudget,
-                    role = role,
-                    buyerMayProve = intent.dealId == buyerProofsFor,
                 )
             }
             if (verdict is ProofMintVerdict.Skip) {
@@ -3779,6 +3768,10 @@ class TradeTrackerLoop(
                 // report goes out unproven instead of waiting for one that will never arrive. Also read off
                 // the reason, for the same reason: the gate and the decision share one source.
                 if (verdict.reason.unprovable) proofUnprovable += intent
+                if (verdict.reason == ProofSkipReason.ALREADY_REFUSED && role == DealRole.BUYER) {
+                    proofUnprovable += intent
+                    buyerRefused += intent
+                }
                 emitProofSkip(intent.dealId, intent.source.wireName, verdict)
                 continue
             }
@@ -3801,6 +3794,7 @@ class TradeTrackerLoop(
                     slot = intent,
                     kind = ProofRequestKind.Status,
                     deadline = deal?.deadline,
+                    offerId = deal?.steamOfferId,
                     binding = binding,
                     source = intent.source,
                     credential = credential,
@@ -3829,9 +3823,14 @@ class TradeTrackerLoop(
             if (result.verified) {
                 proofsSubmitted++
                 proofVerified += intent
-            } else {
-                // A late proof of the buyer's return from Steam: latched like any refusal, but its report is not held.
-                if (buyerProofWithoutPermit && role == DealRole.BUYER && intent.dealId == buyerProofsFor) proofUnprovable += intent
+            } else if (role == DealRole.BUYER) {
+                // The buyer's refusal: latched like any (in [settleIntent]), but its report is not held. The seller's tracker
+                // may have proven the transition first, and p2p then refuses the second proof (the deal moved on) but takes
+                // the report of a proven transition; else the report goes once unproven, like the late proof of a return from
+                // Steam. A refusal that comes back through the proof scheduler is settled the same way on the next cycle, as
+                // an ALREADY_REFUSED skip.
+                proofUnprovable += intent
+                buyerRefused += intent
             }
             settleIntent(intent, result)
         }
@@ -3974,8 +3973,9 @@ class TradeTrackerLoop(
         // acceptance says only that the closure was heard, not that it was corroborated or acted on. So the
         // code stays re-detectable, the proof keeps being attempted, and it is the CLAIM (not the baseline)
         // that stops the report itself from repeating.
+        val stillOpen = proofUnprovable - buyerRefused
         val unprovenReported = plan.reports
-            .filter { ProofIntent(it.dealId, it.source, it.steamStatusCode) in proofUnprovable }
+            .filter { ProofIntent(it.dealId, it.source, it.steamStatusCode) in stillOpen }
             .mapTo(HashSet()) { it.dealId to it.source }
         persistReported(
             accepted.filterNot {
@@ -3990,11 +3990,14 @@ class TradeTrackerLoop(
         // Pruned here rather than left to expire so the ledger tracks live work only.
         val acceptedIntents = accepted.map { ProofIntent(it.dealId, it.source, it.steamStatusCode) }.toSet()
         clearAcceptedProofs(acceptedIntents)
+        // An unproven report leaves the transition open (no baseline), so its refusal stands; a buyer's settled one does not.
+        // A 12 still waiting on its attribution is reported again, so a new process must still see its refusal.
+        clearRefusedProofs((acceptedIntents - stillOpen).filterNotTo(HashSet()) { (it.dealId to it.source) in attributionPending })
         // The unproven claims are released on the same event, MINUS the ones that were just claimed: those
         // transitions are still open by the paragraph above, so releasing their claim would re-send the same
         // unproven report on the next cycle, and every cycle after it. A claim is released when the
         // transition genuinely settles — its report accepted with a proof behind it.
-        val settled = acceptedIntents.filterNotTo(HashSet()) { it in proofUnprovable }
+        val settled = acceptedIntents.filterNotTo(HashSet()) { it in stillOpen }
         if (settled.isNotEmpty()) runCatching { unprovenClaims.release(settled) }
         return accepted.size to proofsSubmitted
     }
@@ -4127,8 +4130,10 @@ class TradeTrackerLoop(
             // Remember the verdict so a report the backend refuses anyway does not buy another MPC
             // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
             recordAcceptedProof(intent)
+            clearRefusedProofs(setOf(intent))
         } else {
             proofRejected += intent
+            recordRefusedProof(intent)
             // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
             // longer the backend's position — drop it rather than let a respawn (which clears the
             // in-memory latch above) reuse a verdict that has since been overturned.
@@ -4177,7 +4182,7 @@ class TradeTrackerLoop(
      * for and the deal. A cycle that finds its slot here does not ask again (P4); the queue is not persisted, so after a
      * restart it is empty and the next cycle asks for what the journal still owes.
      */
-    private val pendingProofs = mutableMapOf<Any, DealId>()
+    private val pendingProofs = mutableMapOf<Any, OffCycleProof>()
 
     /**
      * Hands the proof for [slot] to the scheduler and returns: nothing here waits for it. Its bytes, when made, are
@@ -4189,6 +4194,7 @@ class TradeTrackerLoop(
         slot: Any,
         kind: ProofRequestKind,
         deadline: Instant?,
+        offerId: OfferId?,
         binding: ProvenReadBinding,
         source: TradeStatusSource,
         credential: SteamCredential,
@@ -4201,8 +4207,9 @@ class TradeTrackerLoop(
         val scheduler = checkNotNull(proofScheduler)
         val dealId = binding.dealId
         val deadlineMs = deadline?.toEpochMilliseconds()
-        val session = OffCycleProof(slot, dealId, deadlineMs, binding, source, credential, onlineBudgets, resend, demanded, archive, settle)
-        pendingProofs[slot] = dealId
+        val session =
+            OffCycleProof(slot, dealId, offerId, deadlineMs, binding, source, credential, onlineBudgets, resend, demanded, archive, settle)
+        pendingProofs[slot] = session
         if (resend != null) {
             session.deliverKept(resend)
             return
@@ -4210,7 +4217,7 @@ class TradeTrackerLoop(
         try {
             scheduler.request(dealId, kind, deadlineMs, session)
         } catch (e: Throwable) {
-            pendingProofs.remove(slot)
+            if (pendingProofs[slot] === session) pendingProofs.remove(slot)
             throw e
         }
     }
@@ -4218,7 +4225,9 @@ class TradeTrackerLoop(
     /** What the scheduler runs and tells: one proof of the loop, made when it is granted a slot, delivered by [reportScope]. */
     private inner class OffCycleProof(
         private val slot: Any,
-        private val dealId: DealId,
+        val dealId: DealId,
+        /** The Steam offer its deal had when the request was made: a demand's binding names none, so it is kept here. */
+        val offerId: OfferId?,
         private val deadlineMs: Long?,
         private val binding: ProvenReadBinding,
         private val source: TradeStatusSource,
@@ -4230,6 +4239,16 @@ class TradeTrackerLoop(
         private val settle: suspend (ProofResult) -> Unit,
     ) : ProofSession {
         private var startedAt: Instant = clock.now()
+
+        /**
+         * Whether this request still holds its slot. Asked of the request itself, not of the slot: a slot withdrawn for a new
+         * offer is asked again under the same key, and the old request must not take the new one's place.
+         */
+        private val pending: Boolean get() = pendingProofs[slot] === this
+
+        private fun release() {
+            if (pending) pendingProofs.remove(slot)
+        }
 
         /** The slot was granted: the breaker measures the prover's own run from here, not the wait for it (P13). */
         override fun onStarted() {
@@ -4246,17 +4265,11 @@ class TradeTrackerLoop(
 
         override fun onOutcome(outcome: ProofOutcome) {
             when (outcome) {
-                // Its deal left tracking while it ran: bytes for nobody are dropped.
-                is ProofOutcome.Proved -> if (slot !in
-                    pendingProofs
-                ) {
-                    Unit
-                } else {
-                    launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
-                }
+                // Withdrawn while it ran (its deal left tracking, or a new offer replaced the one it proves): its bytes are dropped.
+                is ProofOutcome.Proved -> if (pending) launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
                 // Held, still failing: stays pending until the deal leaves tracking, so no request storm.
                 ProofOutcome.Failing -> launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
-                ProofOutcome.Failed -> pendingProofs.remove(slot)
+                ProofOutcome.Failed -> release()
             }
         }
 
@@ -4265,6 +4278,9 @@ class TradeTrackerLoop(
 
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
             val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
+            // Withdrawn while it was on its way (the deal left tracking, or a new offer replaced the one it proves): the
+            // backend has ruled on another offer's transition, and nothing of this deal's standing follows from it.
+            if (!pending) return
             settle(result)
         }
 
@@ -4273,7 +4289,7 @@ class TradeTrackerLoop(
             try {
                 block()
             } finally {
-                pendingProofs.remove(slot)
+                release()
             }
         }
 
@@ -4553,6 +4569,94 @@ class TradeTrackerLoop(
             .onFailure { emit(LifecycleEvent.ProgressStoreFailed("recordAcceptedProof", it.redactedSummary())) }
     }
 
+    /**
+     * Starts a deal's record over when its tracked offer is not the one [stored] belongs to (DMA-1299), and returns
+     * the baseline with those deals reset.
+     *
+     * A deal id outlives its offer: the same buyer and listing get the same deal id again, and a dead offer is
+     * replaced under a deal still tracked. Everything keyed by the deal and a Steam code (the dedup baseline, the
+     * accepted-proof ledger, the unproven claims, the refusal latch, kept proof bytes) then describes the old offer,
+     * and the new one closing on the same code (a buyer declining twice) was deduped and never proved, so the
+     * deal stayed open. The online budget and the freshness standing are not reset.
+     */
+    private suspend fun startOverForNewOffers(
+        tracking: List<TrackedDeal>,
+        stored: Map<DealId, ReportedStatus>,
+    ): Map<DealId, ReportedStatus> {
+        val fresh = tracking.mapNotNull { deal ->
+            deal.steamOfferId?.takeIf { it != stored[deal.dealId]?.offerId }?.let { deal.dealId to ReportedStatus(offerId = it) }
+        }.toMap()
+        if (fresh.isEmpty()) return stored
+        // Written first: a ledger wiped under a baseline that did not stick would be wiped again every pass.
+        runCatching { progress.recordReported(fresh) }.onFailure {
+            emit(LifecycleEvent.ProgressStoreFailed("recordReported", it.redactedSummary()))
+            return stored
+        }
+        val dealIds = fresh.keys
+        proofRejected.removeAll { it.dealId in dealIds }
+        dropUndeliveredProofs { slot, dealId -> slot is ProofIntent && dealId in dealIds }
+        // A request still with the scheduler that was made for another offer proves that offer, and the pool would hand
+        // its proof to a new request of the same deal and kind. The deal's requests go as if it had left tracking, so the
+        // new offer's transitions are asked anew and a verdict for the old one settles nothing; a request of this pass
+        // among them (a freshness demand) is asked again on the next one, its standing kept. A deal first seen, whose
+        // requests were all made for the offer it has now, keeps them.
+        val offerOf = tracking.associate { it.dealId to it.steamOfferId }
+        val withdrawn = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
+            request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
+        }
+        pendingProofs.values.removeAll { it.dealId in withdrawn }
+        withdrawn.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        runCatching { progress.loadAcceptedProofs() }.getOrNull()
+            ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
+            ?.let { clearAcceptedProofs(it) }
+        if (config.persistRefusedProofs) {
+            runCatching { progress.loadRefusedProofs() }.getOrNull()
+                ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
+                ?.let { clearRefusedProofs(it) }
+        }
+        runCatching { unprovenClaims.load() }.getOrNull()
+            ?.filterTo(HashSet()) { it.dealId in dealIds }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { unprovenClaims.release(it) } }
+        return stored + fresh
+    }
+
+    /**
+     * The refusals an earlier process recorded ([LoopConfig.persistRefusedProofs]; empty without it), narrowed to the
+     * tracked deals and to `acceptedProofTtlMs`; the rest are released. Fail-open: an unreadable ledger costs one
+     * notary session, never a transition that can no longer be proven.
+     */
+    private suspend fun loadRefusedProofs(tracking: List<TrackedDeal>): Set<ProofIntent> {
+        if (!config.persistRefusedProofs) return emptySet()
+        val stored = runCatching { progress.loadRefusedProofs() }.getOrElse {
+            emit(LifecycleEvent.ProgressStoreFailed("loadRefusedProofs", it.redactedSummary()))
+            return emptySet()
+        }
+        if (stored.isEmpty()) return emptySet()
+        val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
+        val now = clock.now()
+        val ttlMs = config.tunables.notary.acceptedProofTtlMs
+        // A clock that moved back reads as expired, like an acceptance: a bad clock costs a proof, never a deal.
+        val stale = stored.filter { (intent, at) ->
+            val age = now - at
+            intent.dealId !in trackedIds || age.isNegative() || age.inWholeMilliseconds >= ttlMs
+        }.keys
+        clearRefusedProofs(stale)
+        return stored.keys - stale
+    }
+
+    private suspend fun recordRefusedProof(intent: ProofIntent) {
+        if (!config.persistRefusedProofs) return
+        runCatching { progress.recordRefusedProof(intent, clock.now()) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("recordRefusedProof", it.redactedSummary())) }
+    }
+
+    private suspend fun clearRefusedProofs(intents: Set<ProofIntent>) {
+        if (!config.persistRefusedProofs || intents.isEmpty()) return
+        runCatching { progress.clearRefusedProofs(intents) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("clearRefusedProofs", it.redactedSummary())) }
+    }
+
     private suspend fun clearAcceptedProofs(intents: Set<ProofIntent>) {
         if (intents.isEmpty()) return
         runCatching { progress.clearAcceptedProofs(intents) }
@@ -4612,7 +4716,8 @@ class TradeTrackerLoop(
      * In-memory and pruned alongside [assetIdCache], exactly like [assetIdRefetched] and its siblings: a
      * respawned worker granting one more attempt is correct here, because a respawn is also when a newly
      * published notary URL takes effect — the one thing that CAN change the answer. A debug endpoint switch
-     * restarts the loop, so it clears this too.
+     * restarts the loop, so it clears this too. With [LoopConfig.persistRefusedProofs] (mobile) a refusal is also kept
+     * in the progress store for `acceptedProofTtlMs`, so a wake or a cold start in a new process does not prove it again.
      *
      * Deliberately **not** re-armed by [forceHeartbeatNow], unlike the two Steam-session latches it does clear.
      * That is called on every Steam session-cookie change, and a Steam session rotating says nothing about a
@@ -4928,8 +5033,11 @@ class TradeTrackerLoop(
     private suspend fun persistReported(reports: List<TradeStatusReport>, base: Map<DealId, ReportedStatus>) {
         if (reports.isEmpty()) return
         val updates = mutableMapOf<DealId, ReportedStatus>()
+        val offers = trackedDeals.associate { it.dealId to it.steamOfferId }
         for (report in reports) {
-            val current = updates[report.dealId] ?: base[report.dealId] ?: ReportedStatus()
+            val stored = updates[report.dealId] ?: base[report.dealId] ?: ReportedStatus()
+            // Filled only when missing: an entry that names another offer is reset by [startOverForNewOffers], not here.
+            val current = if (stored.offerId == null) stored.copy(offerId = offers[report.dealId]) else stored
             updates[report.dealId] = when (report.source) {
                 TradeStatusSource.OFFER -> current.copy(lastOfferCode = report.steamStatusCode)
                 TradeStatusSource.HISTORY -> current.copy(

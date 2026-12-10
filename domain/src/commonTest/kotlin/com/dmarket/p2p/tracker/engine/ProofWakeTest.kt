@@ -48,7 +48,7 @@ class ProofWakeTest {
             deal("proven accepted", lastOfferCode = 3) to false,
             deal("cancelled", lastOfferCode = 6) to false,
             deal("client-reported", proofRequired = false, lastOfferCode = 9) to false,
-            deal("buyer", role = DealRole.BUYER, lastOfferCode = 9) to false,
+            deal("buyer", role = DealRole.BUYER, lastOfferCode = 9) to true,
         )
         for ((tracked, waits) in rows) {
             assertEquals(waits, tracked.dealId in wake("prove_offer").dealsAwaitingProof(listOf(tracked)), tracked.dealId.value)

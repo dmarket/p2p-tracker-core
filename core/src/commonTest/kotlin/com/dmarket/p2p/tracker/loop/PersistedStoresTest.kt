@@ -3,6 +3,7 @@ package com.dmarket.p2p.tracker.loop
 import com.dmarket.p2p.tracker.adapter.host.InMemoryDeviceKeyValueStore
 import com.dmarket.p2p.tracker.adapter.host.PersistedDeviceIdStore
 import com.dmarket.p2p.tracker.credential.steam.DeviceVaultKeys
+import com.dmarket.p2p.tracker.engine.ProofIntent
 import com.dmarket.p2p.tracker.engine.ReportedStatus
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.DirectiveId
@@ -10,6 +11,7 @@ import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveAction
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveOutcome
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveStatus
+import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
@@ -57,12 +59,15 @@ class PersistedStoresTest {
     fun tracker_progress_survives_a_new_instance() = runTest {
         val storage = InMemoryDeviceKeyValueStore()
         PersistedTrackerProgressStore(storage).apply {
-            recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12)))
+            recordReported(mapOf(DealId("deal-1") to ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12, offerId = OfferId("offer-1"))))
             recordHandledDirectives(setOf(DirectiveId("dir-1")))
         }
 
         val reread = PersistedTrackerProgressStore(storage)
-        assertEquals(ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12), reread.loadReported()[DealId("deal-1")])
+        assertEquals(
+            ReportedStatus(lastOfferCode = 3, lastHistoryCode = 12, offerId = OfferId("offer-1")),
+            reread.loadReported()[DealId("deal-1")],
+        )
         assertEquals(setOf(DirectiveId("dir-1")), reread.loadHandledDirectives())
     }
 
@@ -72,7 +77,7 @@ class PersistedStoresTest {
         PersistedTrackerProgressStore(storage).apply {
             recordReported(
                 mapOf(
-                    DealId("kept") to ReportedStatus(lastOfferCode = 3),
+                    DealId("kept") to ReportedStatus(lastOfferCode = 3, offerId = OfferId("offer-kept")),
                     DealId("gone") to ReportedStatus(lastOfferCode = 9),
                 ),
             )
@@ -82,8 +87,28 @@ class PersistedStoresTest {
         }
 
         val reread = PersistedTrackerProgressStore(storage)
-        assertEquals(mapOf(DealId("kept") to ReportedStatus(lastOfferCode = 3)), reread.loadReported())
+        assertEquals(
+            mapOf(DealId("kept") to ReportedStatus(lastOfferCode = 3, offerId = OfferId("offer-kept"))),
+            reread.loadReported(),
+        )
         assertEquals(setOf(DirectiveId("dir-kept")), reread.loadHandledDirectives())
+    }
+
+    @Test
+    fun refused_proofs_survive_a_new_instance_apart_from_accepted_ones() = runTest {
+        val storage = InMemoryDeviceKeyValueStore()
+        val refused = ProofIntent(DealId("deal-1"), TradeStatusSource.OFFER, 2)
+        val other = ProofIntent(DealId("deal-2"), TradeStatusSource.HISTORY, 3)
+        val at = Instant.fromEpochMilliseconds(1_000)
+        PersistedTrackerProgressStore(storage).apply {
+            recordRefusedProof(refused, at)
+            recordRefusedProof(other, at)
+            clearRefusedProofs(setOf(other))
+        }
+
+        val reread = PersistedTrackerProgressStore(storage)
+        assertEquals(mapOf(refused to at), reread.loadRefusedProofs())
+        assertTrue(reread.loadAcceptedProofs().isEmpty())
     }
 
     @Test

@@ -234,6 +234,7 @@ class MobileTracker(
                     steamSessionInVault = true,
                     hostLinkedSteamId = account,
                     reportEachWrite = true,
+                    persistRefusedProofs = true,
                 ),
                 marketplace = marketplace,
                 steamReader = KtorSteamReadClient(steamHttp, config.steamEndpoints),

@@ -1,7 +1,5 @@
 package com.dmarket.p2p.tracker.engine
 
-import com.dmarket.p2p.tracker.model.marketplace.DealRole
-import com.dmarket.p2p.tracker.model.marketplace.ProofSite
 import com.dmarket.p2p.tracker.policy.CooldownLadder
 import kotlin.time.Instant
 
@@ -78,20 +76,6 @@ enum class ProofSkipReason(val message: String) {
      * run the cycle past it. Never the reason for the first proof of a cycle — see [ProofMintPolicy.decide].
      */
     BUDGET_SPENT("this cycle's proving budget is spent; the next heartbeat is due"),
-
-    /**
-     * This device is the deal's buyer and leaves this transition to the seller's tracker (DMA-664): outside a cycle the
-     * buyer's own action started ([ProofMintPolicy.decide]'s `buyerMayProve`), or on a site DMarket takes no buyer
-     * proof for ([ProofMintPolicy.BUYER_SITES]: `offer_confirmed`). Both sides watch the same trade, so a buyer that
-     * proved on every poll would spend a second MPC session on most transitions.
-     * [unprovable]: the buyer's report goes out once without a proof and the spent claim holds it after that. On a deal
-     * the backend runs with unproven reports inert (`dma-458`) it drops that report without a trace; on an older deal
-     * an unproven offer `3` from the buyer makes the 18 h deadline freeze the deal instead of closing it as the buyer's
-     * no-show. Last in the enum on purpose: Kotlin/JS incremental builds keep stale ordinals after a mid-enum insert.
-     *
-     * A freshness mark ([ProofMintPolicy.decideFreshness]) does not read the role: the buyer answers it like the seller.
-     */
-    SELLER_PROVES("the seller's tracker proves this transition; this device is the buyer"),
     ;
 
     /**
@@ -115,7 +99,7 @@ enum class ProofSkipReason(val message: String) {
      * and the mint decision cannot then disagree. Deliberately **false** for the two settled answers —
      * a verdict exists for those, and it reached the backend through the submission that produced it.
      */
-    val unprovable: Boolean get() = this == NO_PROVER || this == PROVER_PARKED || this == BUDGET_SPENT || this == SELLER_PROVES
+    val unprovable: Boolean get() = this == NO_PROVER || this == PROVER_PARKED || this == BUDGET_SPENT
 }
 
 /** Whether a due proof should be minted now, and if not, why not. */
@@ -165,19 +149,8 @@ sealed interface ProofMintVerdict {
  */
 object ProofMintPolicy {
     /**
-     * The sites DMarket takes a buyer's proof for (p2p `07ce5fa`): the role is the account the notary attested, the
-     * counterparty is the seller. `offer_confirmed` is not one: offer `2` stays the seller's to prove.
-     */
-    val BUYER_SITES: Set<ProofSite> = setOf(
-        ProofSite.OFFER_ACCEPTED,
-        ProofSite.OFFER_DECLINED,
-        ProofSite.OFFER_CANCELLED,
-        ProofSite.TRADE_COMPLETED,
-        ProofSite.TRADE_REVERSED,
-    )
-
-    /**
-     * @param refused transitions the backend has answered `verified = false` for (the loop's in-memory latch).
+     * @param refused transitions the backend has answered `verified = false` for (the loop's refusal latch: per process,
+     *   or kept in the progress store with `LoopConfig.persistRefusedProofs`).
      * @param accepted transitions the backend has answered `verified = true` for, and when — narrowed to the
      *   tracked deals by the caller.
      * @param acceptedTtlMs how long an acceptance may be reused (`NotaryConfig.acceptedProofTtlMs`); `0`
@@ -188,13 +161,6 @@ object ProofMintPolicy {
      * @param cycleDeadline when this cycle must stop minting, or `null` for no bound.
      * @param networkDeferred whether the mobile proof gate is closed ([ProofSkipReason.NETWORK_DEFERRED]).
      * @param wakeBudget whether the wake gave no time for a proof ([ProofSkipReason.WAKE_BUDGET]).
-     * @param role this account's side of the deal ([com.dmarket.p2p.tracker.model.marketplace.TrackedDeal.role]):
-     *   [DealRole.BUYER] skips as [ProofSkipReason.SELLER_PROVES], after the settled answers and ahead of the spending
-     *   gates, unless [buyerMayProve] and the transition reaches one of [BUYER_SITES]; [DealRole.SELLER] and
-     *   [DealRole.UNKNOWN] decide as before.
-     * @param buyerMayProve the cycle was started by the buyer's own action on this deal (`P2pTracker.updateStatus`: the
-     *   return from Steam after Accept, the Update status button), so the buyer proves at once instead of waiting for
-     *   the seller's tick (owner's decision 2026-11-26). Polls and wakes leave it `false`.
      */
     fun decide(
         intent: ProofIntent,
@@ -208,13 +174,9 @@ object ProofMintPolicy {
         cycleDeadline: Instant?,
         networkDeferred: Boolean = false,
         wakeBudget: Boolean = false,
-        role: DealRole = DealRole.UNKNOWN,
-        buyerMayProve: Boolean = false,
     ): ProofMintVerdict = when {
         intent in refused -> ProofMintVerdict.Skip(ProofSkipReason.ALREADY_REFUSED)
         isCorroborated(intent, now, accepted, acceptedTtlMs) -> ProofMintVerdict.Skip(ProofSkipReason.ALREADY_ACCEPTED)
-        role == DealRole.BUYER && !(buyerMayProve && ProofSite.forTransition(intent.source, intent.steamStatusCode) in BUYER_SITES) ->
-            ProofMintVerdict.Skip(ProofSkipReason.SELLER_PROVES)
         else -> spendingGates(now, proverAvailable, proverParkedUntil, mintedThisCycle, cycleDeadline, networkDeferred, wakeBudget)
     }
 

@@ -189,12 +189,8 @@ class P2pTracker(
         val reportFailed = mutableSetOf<String>()
         val proofRefused = mutableSetOf<String>()
 
-        /**
-         * Deal and axis whose proof is the seller's ([ProofSkipReason.SELLER_PROVES]): this device is the buyer, sends
-         * the code once without a proof, and DMarket may refuse that report for want of one ([PROOF_REQUIRED]). That
-         * refusal is neither a failure nor a pending proof here; a report that did not get through is still a failure.
-         */
-        val sellerProves = mutableSetOf<Pair<String, String>>()
+        /** Deal and axis whose fresh proof DMarket refused this cycle; a report of that axis it then took settles it. */
+        val refusedAxes = mutableSetOf<Pair<String, String>>()
     }
 
     /**
@@ -544,7 +540,7 @@ class P2pTracker(
             limited?.let { return permitLimited(it) }
             // Checked again under the cycle lock: a cycle that ran meanwhile may have spent the last session, or the
             // permit's window may have closed while this update waited, which leaves its session nothing to count against.
-            val run = cycle(s, wake = null, manual = true, allowCellularProof, countsSessions = true, buyerProofsFor = dealId) {
+            val run = cycle(s, wake = null, manual = true, allowCellularProof, countsSessions = true) {
                 activePermit(dealId, clock.now())?.let { spent(it, allowed, dealId, s.loop) } ?: held
             } ?: return statusOf(dealId, UpdateFailure.NOT_RUNNING, allowed)
             if (!run.probe.permitSpent) return finished(dealId, s, run, allowed)
@@ -575,8 +571,8 @@ class P2pTracker(
 
     /**
      * The buyer's return from Steam where the permit says "not yet": one cycle that counts against no permit, its proofs
-     * of [dealId] made as the buyer's; a refusal of that late proof is latched, its report goes once unproven and is no
-     * PROOF_REFUSED ([TradeTrackerLoop.buyerProofWithoutPermit]).
+     * of [dealId] made as the buyer's; a refusal of that late proof is latched, its report goes once unproven (as every
+     * buyer's refused proof) and is no PROOF_REFUSED.
      */
     private suspend fun withoutPermit(s: Session, dealId: DealId, allowCellularProof: Boolean, allowed: Int): StatusUpdate {
         val run = cycle(s, wake = null, manual = true, allowCellularProof, buyerProofsFor = dealId, withoutPermit = true)
@@ -790,9 +786,8 @@ class P2pTracker(
      * sync, and a wake's heartbeat carries its id. The proof gate is set for this cycle, [allowProof] `false` holds
      * every proof, and [onScreen] runs it as in the foreground (the user is acting in the app) whatever the app last said.
      * [countsSessions]: its notary sessions count against the deals' update permits ([updateStatus] only), and a
-     * [manual] cycle whose [permitSpent] answers `true` under the lock sends nothing. [buyerProofsFor]: the deal whose
-     * buyer started the cycle, so this device proves its transitions as the buyer ([updateStatus] only);
-     * [withoutPermit]: that buyer's proof runs without the deal's permit (the return from Steam).
+     * [manual] cycle whose [permitSpent] answers `true` under the lock sends nothing. [buyerProofsFor] with [withoutPermit]: the
+     * deal whose buyer proves without its permit (the return from Steam), whose refusal is then no PROOF_REFUSED.
      */
     private suspend fun cycle(
         s: Session,
@@ -861,8 +856,6 @@ class P2pTracker(
         val option = if (onScreenCycle) runCatching { cellularProofs() }.getOrNull() else background
         s.loop.proofsDeferred = !(metered == false || allowCellularProof || option == true)
         s.loop.proofsOutOfBudget = !allowProof
-        s.loop.buyerProofsFor = buyerProofsFor
-        s.loop.buyerProofWithoutPermit = withoutPermit
         s.loop.heartbeatContext = TradeTrackerLoop.HeartbeatContext(
             wakeId = wake?.wakeId,
             network = metered?.let { if (it) NetworkType.CELLULAR else NetworkType.WIFI },
@@ -1018,26 +1011,24 @@ class P2pTracker(
                 probe.retryAfter = maxOf(probe.retryAfter ?: Duration.ZERO, wait)
             }
             is LifecycleEvent.SteamReadFailed -> if (event.axis == "offer" || event.axis == "history") probe.steamReadFailed = true
-            is LifecycleEvent.TradeStatusReported -> deal(event.dealId) {
-                it.copy(lastCode = event.steamStatusCode, proofState = ProofState.NONE)
+            is LifecycleEvent.TradeStatusReported -> {
+                // A buyer's refused proof whose report DMarket took: the seller's proof was there first.
+                if (probe.refusedAxes.remove(event.dealId to event.source) && probe.refusedAxes.none { it.first == event.dealId }) {
+                    probe.proofRefused -= event.dealId
+                    probe.proofLanded += event.dealId
+                }
+                deal(event.dealId) { it.copy(lastCode = event.steamStatusCode, proofState = ProofState.NONE) }
             }
-            is LifecycleEvent.TradeStatusReportFailed -> {
-                val sellersProof = (event.dealId to event.source) in probe.sellerProves && event.reason?.contains(PROOF_REQUIRED) == true
-                if (!sellersProof) probe.reportFailed += event.dealId
-            }
+            is LifecycleEvent.TradeStatusReportFailed -> probe.reportFailed += event.dealId
             // The gate's deferral outlasts the withheld report it causes, which is announced after it.
-            is LifecycleEvent.TradeStatusReportDeferred -> if ((event.dealId to event.source) !in probe.sellerProves) {
-                deal(event.dealId) { if (it.proofState == ProofState.DEFERRED) it else it.copy(proofState = ProofState.PENDING) }
+            is LifecycleEvent.TradeStatusReportDeferred -> deal(event.dealId) {
+                if (it.proofState == ProofState.DEFERRED) it else it.copy(proofState = ProofState.PENDING)
             }
             is LifecycleEvent.ProofDeferred -> {
                 probe.proofDeferred = true
                 deal(event.dealId) { it.copy(proofState = ProofState.DEFERRED) }
             }
-            // A buyer's skip is announced before the report it lets out unproven, so that report's refusal or deferral can
-            // be told apart. No proof of this device's is pending.
-            is LifecycleEvent.ProofSuppressed -> if (event.reason == ProofSkipReason.SELLER_PROVES.message) {
-                probe.sellerProves += event.dealId to event.source
-            } else {
+            is LifecycleEvent.ProofSuppressed -> {
                 when (event.reason) {
                     ProofSkipReason.WAKE_BUDGET.message -> probe.proofOutOfBudget = true
                     ProofSkipReason.BUDGET_SPENT.message -> probe.proofBudgetSpent = true
@@ -1045,7 +1036,10 @@ class P2pTracker(
                     in BLOCKED_PROOF_REASONS -> probe.proofBlocked = true
                 }
                 // The same bytes' refusal stands: a manual run that meets the latch says so, not success.
-                if (event.reason == ProofSkipReason.ALREADY_REFUSED.message) probe.proofRefused += event.dealId
+                if (event.reason == ProofSkipReason.ALREADY_REFUSED.message) {
+                    probe.proofRefused += event.dealId
+                    probe.refusedAxes += event.dealId to event.source
+                }
                 deal(event.dealId) { it.copy(proofState = ProofState.PENDING) }
             }
             is LifecycleEvent.ProofFailed -> {
@@ -1058,6 +1052,7 @@ class P2pTracker(
                     probe.proofLanded += event.dealId
                 } else if (event.dealId != probe.withoutPermitFor?.value) {
                     probe.proofRefused += event.dealId
+                    if (!event.demanded) probe.refusedAxes += event.dealId to event.source
                 }
                 deal(event.dealId) { it.copy(proofState = ProofState.NONE) }
             }
@@ -1100,9 +1095,6 @@ class P2pTracker(
 
         /** The refresh's own 429, as against Kong's, which names no P2P code. */
         private const val REFRESH_RATE_LIMITED = "P2P_REFRESH_RATE_LIMITED"
-
-        /** DMarket's refusal of a decisive report that came without its proof. */
-        private const val PROOF_REQUIRED = "P2P_PROOF_REQUIRED"
 
         /** A permit the refresh's 429 closed: no session is left under it. */
         private const val EXHAUSTED = Int.MAX_VALUE

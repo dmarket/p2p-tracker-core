@@ -1,6 +1,7 @@
 package com.dmarket.p2p.tracker.engine
 
 import com.dmarket.p2p.tracker.model.DealId
+import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TradeId
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
@@ -52,12 +53,18 @@ data class ObservedTrade(
  * history report actually carried a `settlementTime`. Without it, a window that only becomes readable after
  * its code was reported is deduped away for good — and since Steam clears `time_settlement` on the rollback
  * flip, there is no later read that could recover it.
+ *
+ * [offerId] is the Steam offer these codes belong to. A deal id outlives its offer (the same buyer and listing
+ * get the same deal id again, and a dead offer is replaced under a deal still tracked), so the loop starts the
+ * deal's record over when the tracked offer is another one; `null` (an entry from an earlier build) counts as
+ * another offer.
  */
 data class ReportedStatus(
     val lastOfferCode: Int? = null,
     val lastHistoryCode: Int? = null,
     val historyInitiatorReported: Boolean = false,
     val historySettlementReported: Boolean = false,
+    val offerId: OfferId? = null,
 )
 
 /**
