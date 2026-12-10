@@ -54,7 +54,8 @@ version: 2.1
 # Maven (the Android AARs, plus the JVM/JS/metadata variants, of com.dmarket.p2p:trade-tracker-core and
 # :trade-tracker-domain, and the AAR of :trade-tracker-prover-android, the native prover): publish_maven runs beside publish_npm after the same `hold_release` and uploads to
 # Maven Central through the Sonatype Central Portal (`./gradlew publishToMavenCentral`, plugin
-# com.vanniktech.maven.publish). A stable version becomes a deployment that is released from the Portal;
+# com.vanniktech.maven.publish). A stable version becomes a deployment that the Portal releases by itself once it
+# validates (mavenCentralAutomaticPublishing=true in gradle.properties; Central serves it some minutes later);
 # `<x.y.z>-SNAPSHOT` goes to the Central snapshots repository, and a branch snapshot goes there as
 # `<x.y.z>-<label>-SNAPSHOT`, apart from main's. Credentials come only from the `maven-central`
 # context, which only this job uses: ORG_GRADLE_PROJECT_mavenCentralUsername / _mavenCentralPassword (a Portal
