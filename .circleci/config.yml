@@ -377,12 +377,7 @@ jobs:
                 bash scripts/ci/install-cosign.sh "$HOME/bin"
                 export PATH="$HOME/bin:$PATH"
                 HEADLESS_NAME="$(node -p "require('./headless-js/build/dist/js/productionLibrary/package.json').name")"
-                # A version just published may take a few seconds to be served.
-                for i in $(seq 1 20); do
-                  if npm view "$HEADLESS_NAME@$VERSION" version >/dev/null 2>&1; then break; fi
-                  if [ "$i" = 20 ]; then echo "ERROR: $HEADLESS_NAME@$VERSION is not served by npm." >&2; exit 1; fi
-                  sleep 6
-                done
+                # The script waits until npm serves the version just published, as on the stable path.
                 bash scripts/ci/attest-tarball.sh "$HEADLESS_NAME" "$VERSION" /tmp/attestation
           - store_artifacts:
               path: /tmp/attestation
