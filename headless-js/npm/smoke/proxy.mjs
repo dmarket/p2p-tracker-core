@@ -73,6 +73,8 @@ const tracker = headless.createHeadlessTracker({
 await headless.pushTradingApiKey(tracker, PUBLIC_KEY, SECRET_SEED);
 const held = await headless.pushSteamToken(tracker, token, { proxy: `http://smoke:smoke-pass@${proxyHost}:${proxyPort}` });
 assert.equal(held.type, 'held');
+// No cycle runs before start, whatever is pushed: the Steam calls come only from the cycles start launches.
+headless.start(tracker);
 
 while (connects.length === 0 || !headless.trackerState(tracker).steamProxyUnreachable) {
   await new Promise((resolve) => setTimeout(resolve, 50));
