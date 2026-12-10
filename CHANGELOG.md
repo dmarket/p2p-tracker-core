@@ -14,6 +14,8 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [1.6.1-beta] - 2026-12-10
+
 ### Changed
 
 - On a deal where this device is the buyer, a decisive status the backend asks a proof for is now proven like the seller's, on every cycle and wake and for every site, `offer_confirmed` included. When DMarket refuses the buyer's proof, its status report still goes once, so a transition the seller proved first is not left pending (DMA-1303).
@@ -731,7 +733,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...HEAD
+[1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta
 [1.4.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.3.0-beta...v1.4.0-beta
