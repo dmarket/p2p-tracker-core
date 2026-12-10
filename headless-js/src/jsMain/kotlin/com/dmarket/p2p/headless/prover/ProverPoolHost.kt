@@ -182,8 +182,8 @@ class ProverPoolHost(
      * A cancelled request ends as [ProofFailure.NotStarted] with [PROOF_CANCELLED_DETAIL]. Cancelling the caller
      * stops the proof and frees the slot. [onStarted] is called each time the request is granted a slot; [onFailing],
      * once, when a retryable failure comes back at or after [deadlineMs]: the request turns [ProofState.Failing], stays
-     * queued and keeps being retried; [onAttemptFailed], each time a retryable failure comes back and the request is
-     * queued again.
+     * queued and keeps being retried; [onAttemptFailed], each time a retryable failure other than a `429` or a `401` comes
+     * back and the request is queued again.
      */
     suspend fun prove(
         accountLabel: String,
@@ -423,9 +423,13 @@ class ProverPoolHost(
         pump()
     }
 
-    /** Back in the queue; a failure at or after the deadline turns the request failing, once, and it is retried all the same. */
+    /**
+     * Back in the queue; a failure at or after the deadline turns the request failing, once, and it is retried all the same.
+     * A `429` (DMarket's per-account limit) and a `401` (the key's or the clock's wait) are waits, not a failed attempt:
+     * the request's report keeps waiting for the proof. Any other retried failure tells the request ([Waiter.onAttemptFailed]).
+     */
     private fun retry(waiter: Waiter, failure: ProofFailure) {
-        waiter.onAttemptFailed()
+        if (!failure.isRateLimited() && !failure.isUnauthorized()) waiter.onAttemptFailed()
         enqueue(waiter)
         val deadline = waiter.deadlineMs
         if (!waiter.failing && deadline != null && clock.now().toEpochMilliseconds() >= deadline) {

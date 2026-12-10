@@ -230,9 +230,13 @@ class ProverPoolHostTest {
     fun a_notary_refusal_backs_the_pool_off_once_and_the_requests_stay_queued() = runTest {
         val pool = pool(mode = "refuse-503", size = 1)
         val results = withContext(Dispatchers.Default) {
-            val three = (1..3).map { n -> async { pool.prove("acct-$n", 1_000L + n, proof("deal-$n", "acct-$n"), upgrade) } }
+            var attemptsFailed = 0
+            val three = (1..3).map { n ->
+                async { pool.prove("acct-$n", 1_000L + n, proof("deal-$n", "acct-$n"), upgrade, onAttemptFailed = { attemptsFailed++ }) }
+            }
             delay(1_000)
             assertEquals(1, pool.forks, "three trackers' requests meet one backoff window, not three refusals")
+            assertEquals(1, attemptsFailed, "the notary's refusal is a failed attempt for the request it refused")
             assertTrue(three.none { it.isCompleted }, "a refused request stays queued and is retried, not dropped")
             pool.close()
             three.map { withTimeout(5_000) { it.await() } }
@@ -369,8 +373,11 @@ class ProverPoolHostTest {
         val pacing = UpgradePacing(spacing = 0.milliseconds, refusedWait = 1_000.milliseconds, repeatedRefusedWait = 3_000.milliseconds)
         val pool = pool(mode = "refuse-429-twice", size = 2, pacing = pacing)
         val signer = RecordingSigner()
+        var attemptsFailed = 0
         val outcome = withContext(Dispatchers.Default) {
-            val a = async { pool.prove("acct-a", 1_000L, proof("deal-a", "acct-a"), signer.forAccount("acct-a")) }
+            val a = async {
+                pool.prove("acct-a", 1_000L, proof("deal-a", "acct-a"), signer.forAccount("acct-a"), onAttemptFailed = { attemptsFailed++ })
+            }
             until("the first 429") { signer.of("acct-a").size >= 1 && reported("asked").size >= 1 }
             delay(200)
             assertEquals(null, pool.notaryBackoffUntilMs(), "a 429 is the account's wait, not the pool's")
@@ -386,6 +393,7 @@ class ProverPoolHostTest {
         assertEquals(3, a.size, "two refused, the third proved: ${a.map { it.toLong() }}")
         assertTrue(a[1] - a[0] >= 950, "the first 429 waits 1 s: ${a.map { it.toLong() }}")
         assertTrue(a[2] - a[1] >= 2_950, "a 429 again within a minute waits longer: ${a.map { it.toLong() }}")
+        assertEquals(0, attemptsFailed, "a 429 is a wait, not a failed attempt: the report keeps waiting for the proof")
     }
 
     /** A signer for one account whose key may be swapped, as a key push does; the key's name goes as `X-Api-Key`. */
@@ -404,7 +412,8 @@ class ProverPoolHostTest {
         val b = SwappableKey("key-b")
         withContext(Dispatchers.Default) {
             // A is overdue, so it sorts first every time; B's deal is due later.
-            val proofA = async { pool.prove("acct-a", 0L, proof("deal-a", "acct-a"), a.signer) }
+            var attemptsFailed = 0
+            val proofA = async { pool.prove("acct-a", 0L, proof("deal-a", "acct-a"), a.signer, onAttemptFailed = { attemptsFailed++ }) }
             until("A's first 401") { a.signed >= 1 }
             val proofB = async { pool.prove("acct-b", 60_000L, proof("deal-b", "acct-b"), b.signer) }
             assertIs<HostedProofOutcome.Proved>(withTimeout(5_000) { proofB.await() }, "B proves while A's key is refused")
@@ -412,6 +421,7 @@ class ProverPoolHostTest {
             assertFalse(proofA.isCompleted, "A's request waits, it is not dropped")
             delay(1_000)
             assertEquals(1, a.signed, "A is not granted again inside its own wait")
+            assertEquals(0, attemptsFailed, "the key's wait is not a failed attempt")
 
             // A new key for A: its wait is lifted and it proves.
             a.key = "key-a"
