@@ -420,7 +420,8 @@ jobs:
               exit 0
             fi
             echo "Publishing $MAVEN_VERSION"
-            ./gradlew publishToMavenCentral -PVERSION_NAME="$MAVEN_VERSION" --no-daemon --stacktrace
+            # Same executor and the same limits as build_and_test's check (see there): 8 GiB in all.
+            ./gradlew publishToMavenCentral -PVERSION_NAME="$MAVEN_VERSION" --max-workers=2 --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx1536m -Dfile.encoding=UTF-8" -Pkotlin.daemon.jvmargs=-Xmx1536m
 
 workflows:
   ci:
