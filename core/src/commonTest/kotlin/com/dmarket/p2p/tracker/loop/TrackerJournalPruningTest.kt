@@ -23,6 +23,8 @@ import com.dmarket.p2p.tracker.support.FakeSteamReadClient
 import com.dmarket.p2p.tracker.support.FakeSteamSessionScraper
 import com.dmarket.p2p.tracker.support.fakeSteamCredential
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.test.assertFailsWith
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -79,6 +81,57 @@ class TrackerJournalPruningTest {
 
         assertEquals(setOf(DealId("kept")), progress.loadReported().keys, "only the tracked deal's report is left")
         assertEquals(3, progress.loadReported().getValue(DealId("kept")).lastOfferCode, "its entry is untouched")
+    }
+
+    /** A store whose pruning write is cancelled once [cancelled] is set, as a write awaited by a stopped coroutine is. */
+    private class CancellingStore(private val real: InMemoryTrackerProgressStore = InMemoryTrackerProgressStore()) :
+        TrackerProgressStore by real {
+        var cancelled = false
+
+        override suspend fun retainHandledDirectives(ids: Set<DirectiveId>) {
+            if (cancelled) throw CancellationException("stopped")
+            real.retainHandledDirectives(ids)
+        }
+    }
+
+    @Test
+    fun a_cancelled_journal_write_while_pruning_cancels_the_cycle_instead_of_being_swallowed() = runTest {
+        val progress = CancellingStore()
+        val directive = Directive(
+            directiveId = DirectiveId("dir-gone"),
+            action = DirectiveAction.CANCEL_OFFER,
+            dealId = DealId("gone"),
+            steamOfferId = OfferId("offer-9"),
+        )
+        progress.recordHandledDirectives(setOf(directive.directiveId))
+        val clock = FakeClock()
+        val marketplace = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal("gone")), directives = listOf(directive), ttlSeconds = 60),
+        )
+        val l = TradeTrackerLoop(
+            config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
+            marketplace = marketplace,
+            steamReader = FakeSteamReadClient(),
+            credentials = SteamCredentialProvider(
+                vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
+                scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
+                clock = clock,
+            ),
+            scheduler = FakeScheduler(),
+            clock = clock,
+            deviceId = FakeDeviceIdStore(),
+            progress = progress,
+            directivesEnabled = true,
+        )
+        l.runOnce()
+
+        // The deal leaves: the next cycle's pruning writes the handled set, and that write is cancelled.
+        marketplace.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        progress.cancelled = true
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+
+        assertFailsWith<CancellationException> { l.runOnce() }
     }
 
     @Test

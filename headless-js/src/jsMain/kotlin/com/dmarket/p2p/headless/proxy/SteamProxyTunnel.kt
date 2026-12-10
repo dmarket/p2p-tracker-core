@@ -21,7 +21,7 @@ internal const val STEAM_PROXY_UNREACHABLE_MESSAGE: String = "the Steam proxy is
  * Opens a raw TCP tunnel to `host:port` through [proxy]: a connection to the proxy, `CONNECT host:port`, and its
  * `2xx`. Resolves the Node socket, paused, past the proxy's answer and ready for TLS; rejects with an error coded
  * [STEAM_PROXY_UNREACHABLE_CODE] when the tunnel cannot be opened — a proxy address that is loopback, link-local or
- * cloud metadata, no connection to the proxy, no answer within [timeoutMs], or a `CONNECT` it refused. The only way
+ * a cloud's metadata endpoint, no connection to the proxy, no answer within [timeoutMs], or a `CONNECT` it refused. The only way
  * either Steam transport reaches Steam while a proxy is set: nothing here, or above it, ever falls back to a direct
  * connection.
  *
@@ -68,11 +68,14 @@ private val tunnel: dynamic = js(
         const groups = head.concat(Array(fill).fill('0'), back).map((group) => parseInt(group, 16));
         return groups.length === 8 && groups.every((group) => Number.isInteger(group)) ? groups : null;
       };
-      // Loopback, link-local (the cloud metadata addresses among them) and unspecified, either family. Unreadable text is refused.
+      // Loopback, link-local (most clouds' metadata addresses among them) and unspecified, either family, and the cloud
+      // metadata addresses outside those ranges: Alibaba Cloud's 100.100.100.200 and Azure's host endpoint 168.63.129.16
+      // (the rest of 100.64.0.0/10 is carrier-grade NAT and private overlays, where a proxy may well be). Unreadable text
+      // is refused.
       const refused = (address) => {
         if (net.isIPv4(address)) {
           const [a, b] = address.split('.').map(Number);
-          return a === 0 || a === 127 || (a === 169 && b === 254);
+          return a === 0 || a === 127 || (a === 169 && b === 254) || address === '100.100.100.200' || address === '168.63.129.16';
         }
         const g = groupsOf(address);
         if (g === null) return true;

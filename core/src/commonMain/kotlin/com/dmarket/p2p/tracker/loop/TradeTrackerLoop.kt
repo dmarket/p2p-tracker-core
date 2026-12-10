@@ -1667,7 +1667,7 @@ class TradeTrackerLoop(
             // A cycle that threw ends too: only one that never returns keeps its start.
             cycleInFlightSince = null
             lastCycleEndedAt = clock.now()
-            heldCreatePending = runCatching { holdsUnansweredCreate() }.getOrDefault(false)
+            heldCreatePending = runCatchingUnlessCancelled { holdsUnansweredCreate() }.getOrDefault(false)
         }
     }
 
@@ -3530,7 +3530,7 @@ class TradeTrackerLoop(
         val leased = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
         val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toMutableSet()
         directiveDeals.keys.removeAll(gone)
-        val stored = runCatching { progress.loadHandledDirectives() }.getOrNull()
+        val stored = runCatchingUnlessCancelled { progress.loadHandledDirectives() }.getOrNull()
         val elapsed = leaseClock?.elapsed()
         val now = clock.now()
         if (!restartLeftoversTaken && stored != null) {
@@ -3547,7 +3547,7 @@ class TradeTrackerLoop(
             }
         }
         if (gone.isEmpty() || stored == null) return
-        runCatching { progress.retainHandledDirectives(progress.loadHandledDirectives() - gone) }
+        runCatchingUnlessCancelled { progress.retainHandledDirectives(progress.loadHandledDirectives() - gone) }
             .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainHandledDirectives", it.redactedSummary())) }
     }
 

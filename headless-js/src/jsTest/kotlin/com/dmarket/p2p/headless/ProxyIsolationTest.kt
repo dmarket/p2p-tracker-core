@@ -329,6 +329,9 @@ class ProxyIsolationTest {
                 "169.254.1.1",
                 "[fe80::1]",
                 "[fd00:ec2::254]",
+                "100.100.100.200", // Alibaba Cloud's metadata
+                "[::ffff:100.100.100.200]",
+                "168.63.129.16", // Azure's host endpoint
             )
             for (host in hosts) {
                 val error: dynamic = runCatching {
