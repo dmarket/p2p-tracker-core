@@ -89,13 +89,13 @@ commands:
             # matters because CircleCI's save_cache is a no-op for an existing key: without it the
             # cached Gradle build cache (~/.gradle/caches/build-cache-1) would be frozen at the first
             # build after a dependency bump and source-only commits would never reuse task outputs.
-            - gradle-v1-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-{{ .Revision }}
-            - gradle-v1-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-
-            - gradle-v1-
+            - gradle-v2-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-{{ .Revision }}
+            - gradle-v2-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-
+            - gradle-v2-
   save_gradle_cache:
     steps:
       - save_cache:
-          key: gradle-v1-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-{{ .Revision }}
+          key: gradle-v2-{{ checksum "gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "gradle/libs.versions.toml" }}-{{ .Revision }}
           paths:
             - ~/.gradle/caches
             - ~/.gradle/wrapper
@@ -136,7 +136,11 @@ jobs:
       - install_prover_ndk
       - run:
           name: Check (spotless + JVM/JS tests + kover gate) + both JS library distributions + the native prover AAR
-          command: ./gradlew check :core:jsBrowserProductionLibraryDistribution :headless-js:jsNodeProductionLibraryDistribution :prover-android:assembleRelease --max-workers=2 --no-daemon --stacktrace
+          # Heap ceilings for this job only; local builds keep the 4G/2G of gradle.properties. A run without a cache for
+          # its dependency set compiles and tests everything, and with those ceilings it reached the executor's 8 GiB:
+          # the Gradle daemon was killed, or a JS test timed out. On a cold build the Gradle daemon keeps under 600M after
+          # GC and the Kotlin daemon about 1.1G, with no more GC time at 1536m than at 2G.
+          command: ./gradlew check :core:jsBrowserProductionLibraryDistribution :headless-js:jsNodeProductionLibraryDistribution :prover-android:assembleRelease --max-workers=2 --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx1536m -Dfile.encoding=UTF-8" -Pkotlin.daemon.jvmargs=-Xmx1536m
       - save_gradle_cache
       - run:
           name: Collect test results
