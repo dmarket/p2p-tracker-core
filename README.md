@@ -525,14 +525,15 @@ From 2.0, each stable release of `@dmarket/p2p-tracker-headless` is attested key
 [Sigstore](https://www.sigstore.dev/) (cosign 3 or later): a SLSA v1 provenance statement over the exact tarball npm
 serves, signed by this repository's CircleCI project and logged in Rekor. The bundle is attached to the version's
 [GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases) as `<tarball>.sigstore.json`, and the
-Release's **Verify** section prints these commands with the signer filled in:
+Release's **Verify** section prints the same commands for that version. The signer is the release pipeline of this
+repository's CircleCI project:
 
 ```bash
 npm pack @dmarket/p2p-tracker-headless@<version>
 cosign verify-blob-attestation dmarket-p2p-tracker-headless-<version>.tgz \
   --bundle dmarket-p2p-tracker-headless-<version>.tgz.sigstore.json --type slsaprovenance1 \
-  --certificate-identity https://circleci.com/api/v2/projects/<project-id>/pipeline-definitions/<pipeline-definition-id> \
-  --certificate-oidc-issuer https://oidc.circleci.com/org/<organization-id>
+  --certificate-identity https://circleci.com/api/v2/projects/3443118d-c5bf-4ce8-8eec-9b8247ae948d/pipeline-definitions/045c3bb8-7414-5a87-b971-5732b4f80a38 \
+  --certificate-oidc-issuer https://oidc.circleci.com/org/ccd3b83d-9d87-493f-b474-0a0dc676cea3
 ```
 
 `npm pack` checks the tarball against the registry's integrity; the attestation ties that tarball to this repository's
