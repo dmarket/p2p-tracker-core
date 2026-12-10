@@ -44,7 +44,7 @@ GitHub Release.
 
 ### Fixed
 
-- The journal keeps no reported codes of a deal a day after it left tracking, and a handled directive id stored before a restart goes once its window of about three directive lease TTLs (6 minutes by default) has passed since the first heartbeat after the restart, per instance (DMA-1083, DMA-1259, DMA-1268, DMA-1283).
+- Headless: the journal keeps no reported codes of a deal a day after it left tracking, and a handled directive id stored before a restart goes once its window of about three directive lease TTLs (6 minutes by default) has passed since the first heartbeat after the restart, per instance (DMA-1083, DMA-1259, DMA-1268, DMA-1283).
 
 ## [1.6.1-beta] - 2026-12-10
 
