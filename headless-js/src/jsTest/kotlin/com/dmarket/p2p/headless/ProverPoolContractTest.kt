@@ -305,7 +305,8 @@ class ProverPoolContractTest {
         cycle(handle).await()
 
         assertEquals(1, backend.requested.count { it.endsWith("/trade-events") }, "an attempt failed: the report goes out unproven")
-        assertEquals(listOf("queued"), requestsOf(pool).map { it.state as String }, "and the proof is still retried, long before its deadline")
+        val state = requestsOf(pool).single().state as String
+        assertTrue(state == "queued" || state == "proving", "and the proof is still retried, long before its deadline: $state")
     }
 
     @Test

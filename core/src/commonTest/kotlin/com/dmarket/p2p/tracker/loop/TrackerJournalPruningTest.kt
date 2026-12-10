@@ -24,9 +24,9 @@ import com.dmarket.p2p.tracker.support.FakeSteamSessionScraper
 import com.dmarket.p2p.tracker.support.fakeSteamCredential
 import kotlinx.coroutines.test.runTest
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.test.assertFailsWith
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
@@ -41,8 +41,8 @@ import kotlin.time.Duration.Companion.seconds
 class TrackerJournalPruningTest {
     private fun deal(id: String) = TrackedDeal(DealId(id), watch = setOf(WatchTarget.GET_TRADE_OFFER), proofRequired = false)
 
-    private fun loop(progress: TrackerProgressStore, tracking: List<TrackedDeal>, clock: FakeClock = FakeClock()): TradeTrackerLoop {
-        return TradeTrackerLoop(
+    private fun loop(progress: TrackerProgressStore, tracking: List<TrackedDeal>, clock: FakeClock = FakeClock()): TradeTrackerLoop =
+        TradeTrackerLoop(
             config = LoopConfig("1.0.0", RuntimeSurface.Headless, TrackerMode.Background, TrackerConfig.defaults()),
             marketplace = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = tracking, ttlSeconds = 60)),
             steamReader = FakeSteamReadClient(),
@@ -57,7 +57,6 @@ class TrackerJournalPruningTest {
             progress = progress,
             directivesEnabled = true,
         )
-    }
 
     @Test
     fun deals_that_left_the_tracked_set_leave_the_reported_journal_and_a_tracked_deal_keeps_its_entry() = runTest {
