@@ -608,6 +608,7 @@ internal class PoolProofScheduler(
             deadlineMs,
             onStarted = session::onStarted,
             onFailing = { session.onOutcome(ProofOutcome.Failing) },
+            onAttemptFailed = session::onAttemptFailed,
         )
         val job = scope.launch(context) {
             val outcome = try {

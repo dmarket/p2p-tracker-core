@@ -243,6 +243,49 @@ class ProofOffCycleTest {
     }
 
     @Test
+    fun a_failed_attempt_releases_the_report_once_unproven_and_the_proof_that_verifies_later_sends_it_again() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val loop = loop(mp, held, backgroundScope, clock)
+        loop.runOnce()
+        val request = held.requests.single()
+        assertTrue(mp.tradeStatusReports.isEmpty(), "the report waits while the proof waits for its slot")
+
+        // The pool tried, failed, and holds the request for another attempt.
+        request.session.onAttemptFailed()
+        loop.cycle(clock)
+        assertEquals(1, mp.tradeStatusReports.size, "no verdict is coming soon: the report goes out unproven")
+        assertEquals(1, held.requests.size, "the proof is not asked for twice")
+
+        loop.cycle(clock)
+        assertEquals(1, mp.tradeStatusReports.size, "once: the spent claim holds it after that")
+
+        val proof = request.session.prove()
+        request.session.onOutcome(ProofOutcome.Proved(proof))
+        advanceUntilIdle()
+        loop.cycle(clock)
+        assertEquals(1, mp.proofsSubmitted.size)
+        assertEquals(2, mp.tradeStatusReports.size, "the proof that verified sends the report again, proven")
+    }
+
+    @Test
+    fun a_request_that_ends_with_no_proof_releases_the_report_and_is_asked_again() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val loop = loop(mp, held, backgroundScope, clock)
+        loop.runOnce()
+        // A closed pool or a prover that cannot start ends the request at once, with no proof.
+        held.requests.single().session.onOutcome(ProofOutcome.Failed)
+
+        loop.cycle(clock)
+
+        assertEquals(1, mp.tradeStatusReports.size, "the report goes out unproven")
+        assertEquals(2, held.requests.size, "and the proof is asked for again")
+    }
+
+    @Test
     fun a_hold_expiry_request_carries_the_deadline_of_the_deal_too() = runTest {
         val clock = FakeClock()
         val progress = InMemoryTrackerProgressStore()

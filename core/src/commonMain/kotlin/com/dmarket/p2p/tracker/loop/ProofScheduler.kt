@@ -37,6 +37,12 @@ interface ProofSession {
     /** The scheduler granted the request its slot and the proof is about to run: time spent waiting before is not the proof's. */
     fun onStarted() {}
 
+    /**
+     * An attempt at the proof failed and the request is held for another one: the report the proof would corroborate
+     * need not wait for it any more.
+     */
+    fun onAttemptFailed() {}
+
     /** Hears how the request ended or stands; never suspends and never throws. */
     fun onOutcome(outcome: ProofOutcome)
 }
@@ -71,12 +77,15 @@ interface ProofScheduler {
  * @property onStarted the host calls it when the request is granted a slot ([ProofSession.onStarted]).
  * @property onFailing the host calls it once when retries keep failing past the deadline and the request stays held
  *   ([ProofOutcome.Failing]).
+ * @property onAttemptFailed the host calls it each time an attempt fails and the request is held for another one
+ *   ([ProofSession.onAttemptFailed]).
  */
 class ProofRequestContext(
     val kind: ProofRequestKind,
     val deadlineMs: Long?,
     val onStarted: () -> Unit = {},
     val onFailing: () -> Unit = {},
+    val onAttemptFailed: () -> Unit = {},
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ProofRequestContext>
 }

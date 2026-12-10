@@ -292,6 +292,23 @@ class ProverPoolContractTest {
     }
 
     @Test
+    fun a_notary_that_refuses_the_upgrade_lets_the_report_go_out_unproven_while_the_proof_is_retried() = runTest {
+        dealWithDeadline("2026-06-16T18:00:00Z")
+        val pool = pool(fakeProverPackage("refuse-503"), "size" to 1, "nowMs" to { host.now.toEpochMilliseconds().toDouble() })
+        val handle = tracker(pool, label = "first")
+        ready(handle)
+        cycle(handle).catch { }
+        waitFor { proverPoolState(pool).notaryBackoffUntilMs != null }
+        assertTrue(backend.requested.none { it.endsWith("/trade-events") }, "the first cycle waits for the proof")
+
+        host.advance(2.minutes)
+        cycle(handle).await()
+
+        assertEquals(1, backend.requested.count { it.endsWith("/trade-events") }, "an attempt failed: the report goes out unproven")
+        assertEquals(listOf("queued"), requestsOf(pool).map { it.state as String }, "and the proof is still retried, long before its deadline")
+    }
+
+    @Test
     fun a_failure_retrying_cannot_mend_after_the_deadline_ends_the_request_and_the_next_cycle_asks_again() = runTest {
         dealWithDeadline("2026-06-16T12:05:00Z")
         val pool = pool(fakeProverPackage("fail-other-late"), "size" to 1, "nowMs" to { host.now.toEpochMilliseconds().toDouble() })

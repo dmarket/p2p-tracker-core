@@ -3762,8 +3762,17 @@ class TradeTrackerLoop(
                 proofUnprovable += intent
                 continue
             }
-            // Its proof is with the scheduler: the report waits for the verdict, and nothing is asked twice (P4).
-            if (intent in pendingProofs || intent in pendingAtLoad) continue
+            // Its proof is with the scheduler: the report waits for the verdict, and nothing is asked twice (P4). Once an
+            // attempt at that proof has failed, though, no verdict is coming soon: the report goes out unproven, once (the
+            // spent claim holds it after that), as a failed proof's report does on the inline path, and a proof that
+            // verifies later still sends it again, proven.
+            if (intent in pendingProofs || intent in pendingAtLoad) {
+                if (pendingProofs[intent]?.attemptFailed == true) proofUnprovable += intent
+                continue
+            }
+            // Its last request ended with no proof (a failure retrying cannot mend, a pool that is closed or cannot
+            // start the prover): asked again below, and its report does not wait for that one either.
+            if (failedProofRequests.remove(intent)) proofUnprovable += intent
             // Whether this proof is spent at all is [ProofMintPolicy]'s call, not this loop's: four reasons it
             // might not be, in one ordered decision. The ordering is the part that has to be somewhere it can
             // be tested — a spending gate evaluated before a settled backend answer withholds a report for an
@@ -4220,6 +4229,9 @@ class TradeTrackerLoop(
      */
     private val pendingProofs = mutableMapOf<Any, OffCycleProof>()
 
+    /** The status proofs whose request ended with no proof ([ProofOutcome.Failed]) since the last watch pass. */
+    private val failedProofRequests = mutableSetOf<ProofIntent>()
+
     /**
      * Hands the proof for [slot] to the scheduler and returns: nothing here waits for it. Its bytes, when made, are
      * delivered by [reportScope]'s own coroutine, which then runs [settle] with the backend's verdict. Bytes kept from an
@@ -4282,6 +4294,14 @@ class TradeTrackerLoop(
          */
         private val pending: Boolean get() = pendingProofs[slot] === this
 
+        /** An attempt at this proof has failed (it is held for another, or turned failing): no verdict is coming soon. */
+        var attemptFailed = false
+            private set
+
+        override fun onAttemptFailed() {
+            attemptFailed = true
+        }
+
         private fun release() {
             if (pending) pendingProofs.remove(slot)
         }
@@ -4304,8 +4324,14 @@ class TradeTrackerLoop(
                 // Withdrawn while it ran (its deal left tracking, or a new offer replaced the one it proves): its bytes are dropped.
                 is ProofOutcome.Proved -> if (pending) launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
                 // Held, still failing: stays pending until the deal leaves tracking, so no request storm.
-                ProofOutcome.Failing -> launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
-                ProofOutcome.Failed -> release()
+                ProofOutcome.Failing -> {
+                    attemptFailed = true
+                    launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
+                }
+                ProofOutcome.Failed -> {
+                    if (pending && slot is ProofIntent) failedProofRequests += slot
+                    release()
+                }
             }
         }
 
@@ -4842,6 +4868,7 @@ class TradeTrackerLoop(
         initiatorReasserted.retainAll(trackedIds)
         settlementReasserted.retainAll(trackedIds)
         proofRejected.retainAll { it.dealId in trackedIds }
+        failedProofRequests.retainAll { it.dealId in trackedIds }
         val needHistory = historyDue(tracking, reportedBaseline)
         val watchedOfferIds = tracking.mapNotNull { it.steamOfferId }.toSet()
         // The two Steam axes are independent reads; fetch them concurrently (both browser-side GETs).

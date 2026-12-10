@@ -106,6 +106,7 @@ class ProverPoolHost(
         val upgrade: NotaryUpgradeSigner,
         val onStarted: () -> Unit,
         val onFailing: (ProofFailure) -> Unit,
+        val onAttemptFailed: () -> Unit,
     ) {
         /** Retries kept failing past the deadline: said once, the request stays held. */
         var failing = false
@@ -181,7 +182,8 @@ class ProverPoolHost(
      * A cancelled request ends as [ProofFailure.NotStarted] with [PROOF_CANCELLED_DETAIL]. Cancelling the caller
      * stops the proof and frees the slot. [onStarted] is called each time the request is granted a slot; [onFailing],
      * once, when a retryable failure comes back at or after [deadlineMs]: the request turns [ProofState.Failing], stays
-     * queued and keeps being retried.
+     * queued and keeps being retried; [onAttemptFailed], each time a retryable failure comes back and the request is
+     * queued again.
      */
     suspend fun prove(
         accountLabel: String,
@@ -191,12 +193,13 @@ class ProverPoolHost(
         kind: ProofKind = ProofKind.Status,
         onStarted: () -> Unit = {},
         onFailing: (ProofFailure) -> Unit = {},
+        onAttemptFailed: () -> Unit = {},
     ): HostedProofOutcome {
         check(!closed) { UNKNOWN_PROVER_POOL }
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
         val key = Triple(accountLabel, proof.request.dealId, kind)
         val waiter = waiters.getOrPut(key) {
-            Waiter(accountLabel, kind, deadlineMs, proof, upgrade, onStarted, onFailing).also {
+            Waiter(accountLabel, kind, deadlineMs, proof, upgrade, onStarted, onFailing, onAttemptFailed).also {
                 enqueue(it)
                 val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId && r.kind == kind }
                 onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position))
@@ -422,6 +425,7 @@ class ProverPoolHost(
 
     /** Back in the queue; a failure at or after the deadline turns the request failing, once, and it is retried all the same. */
     private fun retry(waiter: Waiter, failure: ProofFailure) {
+        waiter.onAttemptFailed()
         enqueue(waiter)
         val deadline = waiter.deadlineMs
         if (!waiter.failing && deadline != null && clock.now().toEpochMilliseconds() >= deadline) {
@@ -566,6 +570,7 @@ class PooledProofHost(
                 request?.onFailing?.invoke()
                 onOutcome(dealId, failure)
             },
+            onAttemptFailed = { request?.onAttemptFailed?.invoke() },
         )
         onOutcome(dealId, (outcome as? HostedProofOutcome.Failed)?.failure)
         return outcome
