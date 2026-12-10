@@ -14,7 +14,7 @@ GitHub Release.
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-05
+## [2.0.0] - 2026-12-10
 
 ### Breaking
 
@@ -752,7 +752,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v2.0.0
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta
 [1.4.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.3.0-beta...v1.4.0-beta
