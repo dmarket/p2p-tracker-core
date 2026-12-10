@@ -66,7 +66,9 @@ class ProverPoolHostTest {
         pacing: UpgradePacing = UpgradePacing.NONE,
     ): ProverPoolHost {
         val dir = dir ?: tempDir()
-        val script = join(dir, "fake-prover.js")
+        // The script in a directory of its own: the child may read its script's directory (the package it ships in),
+        // and `dir` holds what it must not read or write.
+        val script = join(tempDir(), "fake-prover.js")
         nodeFs.promises.writeFile(script, FAKE_CHILD).unsafeCast<Promise<Any?>>().await()
         return ProverPoolHost(
             script = script,
@@ -299,8 +301,10 @@ class ProverPoolHostTest {
 
     @Test
     fun a_child_is_spawned_under_the_permission_model_reading_only_the_assets_and_writing_nothing() = runTest {
-        val dir = tempDir()
-        val assets = tempDir()
+        // Real paths, as the grant is: on macOS tmp is /var -> /private/var, and a read by the unresolved path would be
+        // refused whatever the grant says, so the test would check nothing there that it checks on Linux.
+        val dir = realPath(tempDir())
+        val assets = realPath(tempDir())
         nodeFs.writeFileSync(join(dir, "secret"), "the SDK's config")
         nodeFs.writeFileSync(join(assets, "glue.js"), "// the prover's glue")
         val pool = pool(dir = dir, assetsDir = assets)
