@@ -1,7 +1,10 @@
 // A host file against the package's types: every name imports, each push result narrows by `type`, and every field
 // of the state reads with the type it has at runtime. Type-checked only (`tsc --noEmit`), never run.
 import {
+    closeProverPool,
     createHeadlessTracker,
+    createProverPool,
+    createRateGuard,
     cycle,
     defaultBaseUrl,
     defaultNotaryUrl,
@@ -10,10 +13,13 @@ import {
     headlessVersion,
     maxClockSkewMs,
     minWriteTokenLifetimeMs,
+    proverPoolState,
     pushSteamToken,
     pushTradingApiKey,
+    rateGuardState,
     reasons,
     runProverChild,
+    setSteamWrites,
     start,
     steamNotLinkedCode,
     steamProxyInvalidCode,
@@ -27,6 +33,11 @@ import {
     type ProofFailure,
     type ProofOutcome,
     type ProverLineStream,
+    type ProverPoolHandle,
+    type ProverPoolOptions,
+    type ProverPoolState,
+    type RateGuardHandle,
+    type RateGuardState,
     type SteamTokenPushOptions,
     type SteamTokenPushResult,
     type TrackerHandle,
@@ -61,20 +72,33 @@ function describeFailure(failure: ProofFailure): string {
     }
 }
 
+const poolOptions: ProverPoolOptions = {
+    size: 4,
+    notaryUrl: defaultNotaryUrl(),
+    proofsPerChild: 1,
+    threadCount: 4,
+    assetsDir: "/opt/prover",
+    connectDeadlineMs: 30_000,
+    sessionDeadlineMs: 240_000,
+    onProverLine: (stream: ProverLineStream, line: string) => {
+        const fromHost: boolean = stream === "host";
+        void fromHost;
+        void line;
+    },
+    nowMs: () => Date.now(),
+};
+const pool: ProverPoolHandle = createProverPool(poolOptions);
+const guard: RateGuardHandle = createRateGuard();
+
 const options: HeadlessTrackerOptions = {
     dataDir: "/var/lib/tracker",
     baseUrl: defaultBaseUrl(),
     steamWrites: false,
     notaryUrl: defaultNotaryUrl(),
-    prover: {
-        notaryUrl: defaultNotaryUrl(),
-        maxConcurrency: 1,
-        proofsPerChild: 1,
-        threadCount: 4,
-        assetsDir: "/opt/prover",
-        connectDeadlineMs: 30_000,
-        sessionDeadlineMs: 240_000,
-    },
+    proverPool: pool,
+    accountLabel: "account-1",
+    startDelayMs: 1_500,
+    rateGuard: guard,
     onEvent: (json: string) => void JSON.parse(json),
     onProofOutcome: (outcome: ProofOutcome) => {
         const dealId: string = outcome.dealId;
@@ -82,14 +106,16 @@ const options: HeadlessTrackerOptions = {
         void dealId;
         void summary;
     },
-    onProverLine: (stream: ProverLineStream, line: string) => {
-        const fromHost: boolean = stream === "host";
-        void fromHost;
-        void line;
-    },
     nowMs: () => Date.now(),
     requireSteamProxy: true,
 };
+
+// @ts-expect-error the prover moved to the pool
+const perTrackerProver: HeadlessTrackerOptions = { dataDir: "/tmp", prover: {} };
+void perTrackerProver;
+// @ts-expect-error a plain object is not a pool handle
+const foreignPool: HeadlessTrackerOptions = { dataDir: "/tmp", proverPool: {} };
+void foreignPool;
 
 // @ts-expect-error an option the tracker does not have
 const unknownOption: HeadlessTrackerOptions = { dataDir: "/tmp", pollMs: 5 };
@@ -100,11 +126,29 @@ void noDataDir;
 
 const handle: TrackerHandle = createHeadlessTracker(options);
 start(handle);
+start(handle, { startDelayMs: 0 });
+// @ts-expect-error an option start does not have
+start(handle, { delayMs: 0 });
 // @ts-expect-error a plain object is not a handle
 start({});
 
 async function host(): Promise<void> {
     await cycle(handle);
+    setSteamWrites(handle, false);
+    // @ts-expect-error the switch takes a flag
+    setSteamWrites(handle, "off");
+
+    const poolState: ProverPoolState = proverPoolState(pool);
+    const slots: [number, number, number, number] = [poolState.size, poolState.processes, poolState.running, poolState.queued];
+    const backoff: number | null = poolState.notaryBackoffUntilMs;
+    for (const request of poolState.requests) {
+        const place: number | null = request.position;
+        const state: "queued" | "proving" | "failing" = request.state;
+        void [place, state, request.accountLabel, request.dealId, request.atRisk];
+    }
+    const guardState: RateGuardState = rateGuardState(guard);
+    void [slots, backoff, guardState.answers, guardState.inFlight, guardState.holdUntilMs];
+    await closeProverPool(pool);
 
     const key: TradingApiKeyPushResult = await pushTradingApiKey(handle, "public", "secret");
     switch (key.type) {

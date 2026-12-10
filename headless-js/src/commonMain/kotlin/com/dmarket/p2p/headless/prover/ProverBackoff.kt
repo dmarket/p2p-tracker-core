@@ -19,6 +19,9 @@ class ProverBackoff {
     private var proxyWait = false
     private var recoveryLifted = false
 
+    /** When the wait in force ends; `null` when none is at [now]. */
+    fun until(now: Instant): Instant? = notBefore?.takeIf { now < it }
+
     /** Why proofs wait, and until when; `null` when one may start at [now]. */
     fun blocked(now: Instant): String? {
         val until = notBefore ?: return null
@@ -39,6 +42,18 @@ class ProverBackoff {
         reason = failure.summary
         proxyWait = failure is ProofFailure.ProxyUnreachable
         notBefore = if (wait == Duration.INFINITE) Instant.DISTANT_FUTURE else now + wait
+    }
+
+    /**
+     * A prover process was killed (out of memory, no connect or session in time, gone without an answer): one wait for
+     * the whole pool, like a busy notary's, so the retries do not each fork a process into the same trouble.
+     */
+    fun proverKilled(failure: ProofFailure.ProverKilled, now: Instant) {
+        val wait = backoff(consecutive)
+        consecutive++
+        reason = failure.summary
+        proxyWait = false
+        notBefore = now + wait
     }
 
     fun succeeded() {

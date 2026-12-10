@@ -152,6 +152,25 @@ class PushedSteamSession(private val clock: Clock, private val requireProxy: Boo
     }
 
     /**
+     * Applies [proxy] to the held token's proxy, keeping the token: the same rules as [push]'s proxy. With no token
+     * held nothing changes and the answer is [SteamPushResult.Invalid].
+     */
+    suspend fun pushProxy(proxy: SteamProxyUpdate): SteamPushResult = mutex.withLock {
+        val credential = held ?: return@withLock SteamPushResult.Invalid("no Steam token held")
+        val before = heldProxy
+        val next = when (proxy) {
+            SteamProxyUpdate.Keep -> before
+            SteamProxyUpdate.Clear -> null
+            is SteamProxyUpdate.Use -> proxy.proxy
+        }
+        if (next == null && pinned) return@withLock SteamPushResult.ProxyRefused(SteamProxyRefusal.LOCKED)
+        if (next == null && requireProxy) return@withLock SteamPushResult.ProxyRefused(SteamProxyRefusal.REQUIRED)
+        heldProxy = next
+        if (next != null) pinned = true
+        SteamPushResult.Held(credential.subjectSteamId, credential.expiresAt, proxyChanged = next != before)
+    }
+
+    /**
      * The Steam account this session is bound to: the one the last heartbeat named as linked, once a heartbeat
      * signed for the current DMarket account has come back. `null` before that, or while DMarket names none.
      */

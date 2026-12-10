@@ -52,6 +52,24 @@ interface TrackerProgressStore {
     /** Add [ids] (directives executed this tick) to the handled set. */
     suspend fun recordHandledDirectives(ids: Set<DirectiveId>)
 
+    /**
+     * Drop the reported codes of every deal outside [dealIds] — the deals still tracked. The journal is union-only
+     * otherwise, so a terminated deal would leave its row (re-read every cycle, and on disk) forever. A deal merely
+     * absent from one heartbeat is re-baselined from the backend's own state, at the price of one repeated report.
+     * Defaulted to a no-op so a host store that does not override it keeps compiling and keeps its old growth.
+     */
+    suspend fun retainReported(dealIds: Set<DealId>) {
+        // no-op default
+    }
+
+    /**
+     * Drop every handled `directive_id` outside [ids] — those the loop still has a reason to single-flight. The
+     * set is union-only otherwise. Defaulted to a no-op, like [retainReported].
+     */
+    suspend fun retainHandledDirectives(ids: Set<DirectiveId>) {
+        // no-op default
+    }
+
     /** Outcomes of handled directives the backend has not yet acknowledged (pruned once accepted). */
     suspend fun loadDirectiveOutcomes(): Map<DirectiveId, DirectiveOutcome>
 
@@ -187,6 +205,14 @@ class InMemoryTrackerProgressStore : TrackerProgressStore {
 
     override suspend fun recordHandledDirectives(ids: Set<DirectiveId>) {
         mutex.withLock { handled.addAll(ids) }
+    }
+
+    override suspend fun retainReported(dealIds: Set<DealId>) {
+        mutex.withLock { reported.keys.retainAll(dealIds) }
+    }
+
+    override suspend fun retainHandledDirectives(ids: Set<DirectiveId>) {
+        mutex.withLock { handled.retainAll(ids) }
     }
 
     override suspend fun loadDirectiveOutcomes(): Map<DirectiveId, DirectiveOutcome> = mutex.withLock { outcomes.toMap() }

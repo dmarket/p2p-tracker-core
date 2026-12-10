@@ -26,7 +26,18 @@ const token = [
   'c2lnbmF0dXJl',
 ].join('.');
 
-const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+const listen = (server, host = '127.0.0.1') => new Promise((resolve) => server.listen(0, host, () => resolve(server.address().port)));
+
+// The package refuses a Steam proxy that resolves to a loopback or link-local address, so the stub proxy listens on
+// this machine's own non-loopback IPv4 address instead.
+const proxyHost = Object.values(os.networkInterfaces())
+  .flat()
+  .find((address) => address && address.family === 'IPv4' && !address.internal && !address.address.startsWith('169.254.'))
+  ?.address;
+if (!proxyHost) {
+  console.error('proxy: this machine has no non-loopback IPv4 address for the stub proxy');
+  process.exit(1);
+}
 
 const dmarketSeen = [];
 const dmarket = http.createServer((request, response) => {
@@ -52,7 +63,7 @@ proxy.on('connect', (request, socket) => {
   connects.push({ target: request.url, auth: request.headers['proxy-authorization'] ?? null });
   socket.end('HTTP/1.1 502 Refused\r\n\r\n');
 });
-const proxyPort = await listen(proxy);
+const proxyPort = await listen(proxy, proxyHost);
 
 const tracker = headless.createHeadlessTracker({
   dataDir: mkdtempSync(path.join(os.tmpdir(), 'headless-smoke-proxy-')),
@@ -60,8 +71,10 @@ const tracker = headless.createHeadlessTracker({
   nowMs: () => NOW_MS,
 });
 await headless.pushTradingApiKey(tracker, PUBLIC_KEY, SECRET_SEED);
-const held = await headless.pushSteamToken(tracker, token, { proxy: `http://smoke:smoke-pass@127.0.0.1:${proxyPort}` });
+const held = await headless.pushSteamToken(tracker, token, { proxy: `http://smoke:smoke-pass@${proxyHost}:${proxyPort}` });
 assert.equal(held.type, 'held');
+// No cycle runs before start, whatever is pushed: the Steam calls come only from the cycles start launches.
+headless.start(tracker);
 
 while (connects.length === 0 || !headless.trackerState(tracker).steamProxyUnreachable) {
   await new Promise((resolve) => setTimeout(resolve, 50));

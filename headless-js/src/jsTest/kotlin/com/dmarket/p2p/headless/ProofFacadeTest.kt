@@ -3,7 +3,6 @@ package com.dmarket.p2p.headless
 import com.dmarket.p2p.headless.node.join
 import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeProcess
-import com.dmarket.p2p.headless.node.readFile
 import com.dmarket.p2p.headless.node.tempDir
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
@@ -23,7 +22,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
- * Proofs through the facade: a tracker built with `prover` forks the package's `prover-child.mjs` (here a fake one
+ * Proofs through the facade: a tracker built on a prover pool proves in the package's `prover-child.mjs` (here a fake one
  * that speaks the IPC) for a deal that needs a proof, and tells the host how each ended, what the processes printed
  * and what the host did with them. DMarket and Steam are a mock; the prover processes are real.
  */
@@ -31,6 +30,7 @@ class ProofFacadeTest {
     private val host = TestHost()
     private val backend = host.backend
     private val handles = mutableListOf<Any>()
+    private val pools = mutableListOf<Any>()
 
     /** Everything the host was handed, in order: outcomes as `outcome <json>`, lines as `line <stream> <text>`. */
     private val seen = mutableListOf<String>()
@@ -38,6 +38,7 @@ class ProofFacadeTest {
     @AfterTest
     fun stopAll() {
         handles.forEach { runCatching { stop(it) } }
+        pools.forEach { runCatching { closeProverPool(it) } }
     }
 
     private fun proverOptions(vararg fields: Pair<String, Any>): dynamic {
@@ -46,17 +47,22 @@ class ProofFacadeTest {
         return o
     }
 
+    /** The process's pool, on the fake package in [root], reporting the processes' lines to [seen]. */
+    private fun pool(root: String, prover: dynamic = proverOptions()): Any {
+        prover.onProverLine = { stream: String, line: String -> seen += "line $stream $line" }
+        return createProverPoolForTest(prover, root).also { pools += it }
+    }
+
     private suspend fun tracker(root: String, prover: dynamic = proverOptions()): Any {
         val options = host.options(tempDir())
-        options.prover = prover
+        options.proverPool = pool(root, prover)
         options.onProofOutcome = { outcome: dynamic -> seen += "outcome ${js("JSON.stringify")(outcome)}" }
-        options.onProverLine = { stream: String, line: String -> seen += "line $stream $line" }
         val onEvent = options.onEvent
         options.onEvent = { json: String ->
             onEvent(json)
             seen += "event $json"
         }
-        return createHeadlessTrackerForTest(options, backend.engine, idleScope(), proverPackageRoot = root).also { handles += it }
+        return createHeadlessTrackerForTest(options, backend.engine, idleScope()).also { handles += it }
     }
 
     /** A seller deal the backend wants proven, whose offer Steam says was accepted: a decisive transition. */
@@ -126,6 +132,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("require-egress"), proverOptions("mode" to "proxy", "transport" to "egress"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
         assertNull(outcomes().single().failure)
         assertNothingSecret()
     }
@@ -136,6 +144,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("require-proxy"), proverOptions("mode" to "proxy"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
         assertNull(outcomes().single().failure)
         assertNothingSecret()
     }
@@ -146,6 +156,10 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("prove"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
+        // The outcome is the pool's word; the tracker's own coroutine delivers the proof after it.
+        waitFor { backend.requested.contains("POST /exchange/v1/p2p/ext/notary") }
 
         val outcome = outcomes().single()
         assertEquals("deal-1", outcome.dealId)
@@ -163,6 +177,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("hang-before-connect"), proverOptions("connectDeadlineMs" to 1_500))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
 
         val failure = outcomes().single().failure
         assertEquals(listOf("prover_killed", "connect_deadline", null), listOf(failure.type, failure.cause, failure.detail))
@@ -181,6 +197,8 @@ class ProofFacadeTest {
         val handle = tracker(fakeProverPackage("fail-with-token"))
         ready(handle)
         cycle(handle).await()
+        // The proof is made off the cycle: the cycle returns once it is handed over.
+        waitFor { outcomes().isNotEmpty() }
 
         val failure = outcomes().single().failure
         assertEquals("other", failure.type)
@@ -190,7 +208,7 @@ class ProofFacadeTest {
     }
 
     @Test
-    fun the_child_runs_the_package_script_with_no_argument_a_minimal_env_and_no_exec_argv() = runTest {
+    fun the_child_runs_the_package_script_with_no_argument_a_minimal_env_and_only_the_permission_flags() = runTest {
         dealToProve()
         val report = join(tempDir(), "report.json")
         val root = fakeProverPackage("prove", report)
@@ -200,37 +218,71 @@ class ProofFacadeTest {
         nodeProcess.env.SDK_MANAGEMENT_SECRET = "management-secret-value"
         try {
             cycle(handle).await()
+            // The proof is made off the cycle, and the child is forked when it runs: the host's env stays as it is until then.
+            waitFor { outcomes().isNotEmpty() }
         } finally {
             js("delete process.env.DMARKET_SDK_CONFIG")
             js("delete process.env.SDK_MANAGEMENT_SECRET")
         }
-        val seenByChild = js("JSON.parse")(readFile(report, "utf8").await())
+        // A confined child cannot write the report file: it prints the same on its stdout.
+        val line = seen.single { it.startsWith("line stdout child-report ") }.removePrefix("line stdout child-report ")
+        val seenByChild = js("JSON.parse")(line)
         val argv = (seenByChild.argv as Array<String>).toList()
         assertEquals(2, argv.size, "node and the script, nothing else: $argv")
-        assertEquals(join(root, "prover-child.mjs"), argv[1])
-        assertEquals(0, (seenByChild.execArgv as Array<String>).size)
+        assertEquals(nodeFs.realpathSync(join(root, "prover-child.mjs")) as String, argv[1])
+        val execArgv = (seenByChild.execArgv as Array<String>).toList()
+        assertTrue(execArgv.all { it == "--permission" || it == "--experimental-permission" || it.startsWith("--allow-") }, "$execArgv")
         // macOS adds `__CF_USER_TEXT_ENCODING` to every process it starts; the host passes nothing of the kind.
         val env = (js("Object.keys")(seenByChild.env) as Array<String>).filterNot { it.startsWith("__CF_") }.toSet()
         assertTrue(env.all { it in setOf("PATH", "TZ", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT") }, "$env")
     }
 
+    /**
+     * R06: the pool a host builds with `createProverPool` confines its children. The child here reads its own package
+     * (as a multi-file bundle must), and tries to read a `dataDir` file, write a file and spawn a process.
+     */
     @Test
-    fun a_rotated_key_after_a_refused_upgrade_lets_the_next_proof_start() = runTest {
+    fun a_prover_process_of_the_production_pool_reads_its_package_and_is_refused_the_data_dir_a_write_and_a_process() = runTest {
+        dealToProve()
+        val dataDir = tempDir()
+        val secretFile = join(dataDir, "config.json")
+        nodeFs.writeFileSync(secretFile, "{\"secret\":true}")
+        val written = join(dataDir, "written-by-prover")
+        val root = fakeProverPackage("prove")
+        val sibling = join(join(nodeFs.realpathSync(root) as String, "pkg"), "client_wasm.js")
+        nodeFs.writeFileSync(
+            join(root, "prover-child.mjs"),
+            PROBE_CHILD.replace("__SIBLING__", sibling).replace("__SECRET__", secretFile).replace("__WRITTEN__", written),
+        )
+        val handle = tracker(root)
+        ready(handle)
+        cycle(handle).await()
+        waitFor { outcomes().isNotEmpty() }
+
+        val probe = seen.single { it.startsWith("line stdout probe ") }.removePrefix("line stdout probe ")
+        assertEquals("sibling=read data=refused write=refused spawn=refused", probe)
+        assertFalse(nodeFs.existsSync(written) as Boolean, "the prover wrote a file")
+        val flags = seen.single { it.startsWith("line stdout flags ") }.removePrefix("line stdout flags ")
+        assertTrue("--allow-fs-read=${nodeFs.realpathSync(root)}" in flags.split(" "), "the package directory is granted: $flags")
+        assertFalse("--allow-fs-write" in flags, flags)
+        assertFalse("--allow-child-process" in flags, flags)
+        assertEquals(1, outcomes().size)
+    }
+
+    @Test
+    fun a_proof_the_notary_refused_stays_queued_and_a_rotated_key_lets_it_start_again() = runTest {
         dealToProve()
         val handle = tracker(fakeProverPackage("refuse-401-once"))
         ready(handle)
-        cycle(handle).await()
-        assertEquals("upgrade_refused", outcomes().last().failure.type)
-
-        host.advance(5.seconds)
-        cycle(handle).await()
-        val held = outcomes().last().failure
-        assertEquals("not_started", held.type, "the 401 holds the next proof back")
+        val running = cycle(handle)
+        waitFor { hostLines().any { it.msg == "proof failed" } }
+        assertTrue(outcomes().isEmpty(), "the refusal backs the pool off: the request stays queued, it is not answered")
+        assertEquals(1, hostLines().count { it.msg == "proof started" })
 
         assertEquals("ROTATED", pushTradingApiKey(handle, OTHER_PUBLIC_KEY, OTHER_SECRET_SEED).await().change)
-        host.advance(5.seconds)
-        cycle(handle).await()
-        assertNull(outcomes().last().failure, "the rotated key lifted the wait: ${outcomes().map { js("JSON.stringify")(it) }}")
+        running.await()
+        waitFor { outcomes().isNotEmpty() }
+        assertNull(outcomes().single().failure, "the rotated key lifted the wait: ${outcomes().map { js("JSON.stringify")(it) }}")
         assertEquals(2, hostLines().count { it.msg == "proof started" })
     }
 
@@ -255,18 +307,18 @@ class ProofFacadeTest {
     fun invalid_prover_options_are_refused_by_name_and_never_by_value() = runTest {
         val root = fakeProverPackage("prove")
         val cases = listOf(
-            "prover.maxConcurrency" to proverOptions("maxConcurrency" to 3),
-            "prover.maxConcurrency" to proverOptions("maxConcurrency" to 1.5),
-            "prover.proofsPerChild" to proverOptions("proofsPerChild" to 0),
-            "prover.proofsPerChild" to proverOptions("proofsPerChild" to 6),
-            "prover.threadCount" to proverOptions("threadCount" to 17),
-            "prover.notaryUrl" to proverOptions("notaryUrl" to "https://$MARKER"),
-            "prover.connectDeadlineMs" to proverOptions("connectDeadlineMs" to 0),
-            "prover.sessionDeadlineMs" to proverOptions("sessionDeadlineMs" to -1),
-            "prover.connectDeadlineMs" to proverOptions("connectDeadlineMs" to MARKER),
-            "prover.assetsDir" to proverOptions("assetsDir" to 7),
-            "prover.unknownField" to proverOptions("unknownField" to MARKER),
-            "prover" to MARKER,
+            "size" to proverOptions("size" to 0),
+            "size" to proverOptions("size" to 17),
+            "size" to proverOptions("size" to 1.5),
+            "proofsPerChild" to proverOptions("proofsPerChild" to 0),
+            "proofsPerChild" to proverOptions("proofsPerChild" to 6),
+            "threadCount" to proverOptions("threadCount" to 17),
+            "notaryUrl" to proverOptions("notaryUrl" to "https://$MARKER"),
+            "connectDeadlineMs" to proverOptions("connectDeadlineMs" to 0),
+            "sessionDeadlineMs" to proverOptions("sessionDeadlineMs" to -1),
+            "connectDeadlineMs" to proverOptions("connectDeadlineMs" to MARKER),
+            "assetsDir" to proverOptions("assetsDir" to 7),
+            "unknownField" to proverOptions("unknownField" to MARKER),
         )
         for ((field, prover) in cases) {
             val error = assertFailsWith<Throwable>(field) { tracker(root, prover) }
@@ -287,9 +339,7 @@ class ProofFacadeTest {
         assertEquals("prover files not found: ${join(noScript, "prover-child.mjs")} is missing", script.message)
 
         // Outside the package, from the public entry point, the package itself cannot be found.
-        val options = host.options(tempDir())
-        options.prover = proverOptions()
-        val installed = assertFailsWith<Throwable> { createHeadlessTracker(options) }
+        val installed = assertFailsWith<Throwable> { createProverPool(proverOptions()) }
         assertEquals("prover files not found: @dmarket/p2p-tracker-headless/package.json cannot be resolved", installed.message)
     }
 
@@ -304,3 +354,24 @@ class ProofFacadeTest {
         const val SESSION_COOKIE = "$STEAM_ID%7C%7C"
     }
 }
+
+private const val PROBE_CHILD = """
+import fs from 'node:fs';
+import cp from 'node:child_process';
+const attempt = (f) => { try { f(); return 'allowed'; } catch { return 'refused'; } };
+process.on('message', (raw) => {
+  const msg = JSON.parse(raw);
+  if (msg.type === 'prove') {
+    const sibling = attempt(() => fs.readFileSync('__SIBLING__')) === 'allowed' ? 'read' : 'refused';
+    const data = attempt(() => fs.readFileSync('__SECRET__'));
+    const write = attempt(() => fs.writeFileSync('__WRITTEN__', 'x'));
+    const spawn = attempt(() => cp.execFileSync(process.execPath, ['-e', '0']));
+    console.log('flags ' + process.execArgv.join(' '));
+    console.log('probe sibling=' + sibling + ' data=' + data + ' write=' + write + ' spawn=' + spawn);
+    process.send(JSON.stringify({ type: 'headers_wanted', id: msg.id }));
+  } else if (msg.type === 'headers') {
+    process.send(JSON.stringify({ type: 'proved', id: msg.id, presentation: 'cHJvb2Y=' }));
+  }
+});
+process.on('disconnect', () => process.exit(0));
+"""

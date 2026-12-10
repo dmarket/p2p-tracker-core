@@ -127,6 +127,7 @@ import com.dmarket.p2p.tracker.port.steam.SteamReadClient
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -156,6 +157,15 @@ data class TickOutcome(val directivesExecuted: Int = 0, val reportsSent: Int = 0
         val EMPTY: TickOutcome = TickOutcome()
     }
 }
+
+/**
+ * How many directive lease TTLs a handled directive id stored before a restart may stay unserved before it is dropped:
+ * an unanswered directive is leased again within one TTL, so three leave room for a late or skipped heartbeat.
+ */
+private const val RESTART_SETTLE_LEASE_TTLS = 3
+
+/** The notary upgrade's status when Kong refuses it for the account's rate: not counted by the notary breaker. */
+private const val UPGRADE_RATE_LIMITED = 429
 
 /** Reported outcome error for a create blocked by the wrong-account guard (releases the backend lease). */
 private const val ACCOUNT_MISMATCH_ERROR =
@@ -528,8 +538,17 @@ class TradeTrackerLoop(
      * proof.
      */
     private val proofArchive: ProofArchiveStore = NoProofArchive,
+    /**
+     * Where proofs are made (ADR-0004): the cycle hands each needed proof to it and returns, and the finished proof is
+     * delivered by a coroutine in [reportScope]. `null` (web, mobile: no pool) makes the proof inline in the cycle, as
+     * before.
+     */
+    private val proofScheduler: ProofScheduler? = null,
+    /** The tracker's supervised scope, which runs the delivery of a finished proof; required with [proofScheduler]. */
+    private val reportScope: CoroutineScope? = null,
 ) {
     init {
+        require(proofScheduler == null || reportScope != null) { "a proofScheduler needs the reportScope that delivers its proofs" }
         // A proven write is a write the PROVER performs — TLSN requires the prover to be the TLS client, so
         // there is no way to witness the POST `SteamOfferCreator` already made. Enabling one therefore has to
         // *replace* this loop's own write, and that routing is not built: leaving it unguarded would mean two
@@ -1195,6 +1214,20 @@ class TradeTrackerLoop(
     /** When the last cycle started: a heartbeat that came due after it has not been tried yet. */
     private var cycleStartedAt: Instant? = null
 
+    /** When the cycle running now started; `null` between cycles. A cycle that never returns keeps it set. */
+    var cycleInFlightSince: Instant? = null
+        private set
+
+    /** When the last cycle ended, finished or threw; `null` before the first. */
+    var lastCycleEndedAt: Instant? = null
+        private set
+
+    /**
+     * Whether a create Steam did not answer was held when the last cycle ended ([holdsUnansweredCreate], which suspends):
+     * what the non-suspending [nextWakeDelay] reads, so a cache-less worker comes back for it on the poll cadence.
+     */
+    private var heldCreatePending = false
+
     /**
      * Consecutive heartbeats DMarket refused with a `401`, for [CadencePolicy.authFailureBackoff]. In memory on
      * purpose, like the due-time it pushes out: a respawned worker starts at 0 and heartbeats at once, so a blocked
@@ -1627,6 +1660,19 @@ class TradeTrackerLoop(
      */
     suspend fun runOnce(): TickOutcome = cycleMutex.withLock {
         cycleStartedAt = clock.now()
+        cycleInFlightSince = cycleStartedAt
+        try {
+            runLockedCycle()
+        } finally {
+            // A cycle that threw ends too: only one that never returns keeps its start.
+            cycleInFlightSince = null
+            lastCycleEndedAt = clock.now()
+            heldCreatePending = runCatchingUnlessCancelled { holdsUnansweredCreate() }.getOrDefault(false)
+        }
+    }
+
+    /** The cycle [runOnce] runs under [cycleMutex]. */
+    private suspend fun runLockedCycle(): TickOutcome {
         // Restore BEFORE the first emit: a host mirrors [blockingState] synchronously from inside the
         // event handler, so on a fresh (respawned) instance emitting first would hand it the
         // pre-restore, all-clear state — overwriting a correct persisted prompt with "nothing is
@@ -1652,10 +1698,10 @@ class TradeTrackerLoop(
         suspend fun heldCreate() = consecutiveAuthFailures == 0 && cached == null && holdsUnansweredCreate()
         val heartbeatDue = (nextHeartbeatAt?.let { clock.now() >= it } ?: true) || sessionNews() || heldCreate()
         val action = CyclePolicy.decide(heartbeatDue, hasTrackingList = cached != null)
-        if (action == CycleAction.IDLE) return@withLock TickOutcome.EMPTY
+        if (action == CycleAction.IDLE) return TickOutcome.EMPTY
         // Backing off a refused credential: until the retry is due the cycle does nothing, so the watch pass on a
         // cached tracking list cannot keep sending DMarket reports the same refused credential signs.
-        if (!heartbeatDue && consecutiveAuthFailures > 0) return@withLock TickOutcome.EMPTY
+        if (!heartbeatDue && consecutiveAuthFailures > 0) return TickOutcome.EMPTY
         // Proactive missing-connection guard (web), and the FIRST thing a non-idle cycle establishes: if
         // the DMarket provider already knows there is no session (no token, or one that could not be
         // refreshed), don't fire an unauthenticated `/heartbeat` that the gateway would only 401 — set the
@@ -1680,14 +1726,14 @@ class TradeTrackerLoop(
                 // prompt, the connection-error streak instead, and a retry on a later cycle.
                 if (marketplaceCredentials.lastFailureTransient) {
                     countConnectionFailure()
-                    return@withLock TickOutcome.EMPTY
+                    return TickOutcome.EMPTY
                 }
                 marketplaceConnectionMissingSticky = true
                 if (!marketplaceReLoginAnnounced) {
                     marketplaceReLoginAnnounced = true
                     emit(LifecycleEvent.ReLoginNeeded("marketplace"))
                 }
-                return@withLock TickOutcome.EMPTY
+                return TickOutcome.EMPTY
             }
             // A usable DMarket credential is in hand, so drop the reactive-401 memory NOW rather than
             // waiting for the heartbeat to clear it: the cycle can still be short-circuited below (no
@@ -1703,7 +1749,7 @@ class TradeTrackerLoop(
         // scrape or refresh that acquiring a credential could start. Only the heartbeat goes, with that session's id.
         otherAccountSession()?.let { other ->
             setMismatchTokenSteamId(other)
-            return@withLock if (action == CycleAction.HEARTBEAT) heartbeatForOtherAccount(other) else TickOutcome.EMPTY
+            return if (action == CycleAction.HEARTBEAT) heartbeatForOtherAccount(other) else TickOutcome.EMPTY
         }
         var acquired = credentials.current()
         // First cycle of an episode that finds the session gone: ask Steam to mint a new one from the
@@ -1743,7 +1789,7 @@ class TradeTrackerLoop(
             // A host that heartbeats without a Steam session does so for the account it is already bound to, and
             // only when one is due: it stays known to DMarket, not present, and touches nothing on Steam.
             val bound = if (action == CycleAction.HEARTBEAT) credentiallessHeartbeatAccount() else null
-            return@withLock bound?.let { heartbeatWithoutCredential(it) } ?: TickOutcome.EMPTY
+            return bound?.let { heartbeatWithoutCredential(it) } ?: TickOutcome.EMPTY
         }
         // A credential in hand proves the Steam session is live — clear the block before anything else can
         // emit, so a host reading blockingState inside a later event in this cycle sees the cleared value.
@@ -1759,18 +1805,19 @@ class TradeTrackerLoop(
             // (don't force one now): a wrong-account session must not touch Steam, and a missing/erroring
             // DMarket connection means the trade-status reports have nowhere to land anyway.
             if (marketplaceConnectionMissing || marketplaceServerError || linkedSteamIdMismatch) {
-                return@withLock TickOutcome.EMPTY
+                return TickOutcome.EMPTY
             }
             val tracking = checkNotNull(cached) // WATCH_ONLY is only decided on a non-null list
+            pruneReported(tracking)
             val sentRead = reconcileUnansweredCreates(credential)
             val (reportsSent, proofsSubmitted) = watchAndReport(tracking, credential)
             checkSentOffers(tracking, credential, sentRead)
             val outcome = TickOutcome(reportsSent = reportsSent, proofsSubmitted = proofsSubmitted, watching = tracking.size)
             emit(LifecycleEvent.CycleCompleted(0, reportsSent, proofsSubmitted, outcome.watching))
-            return@withLock outcome
+            return outcome
         }
         // action == HEARTBEAT: the full cycle below.
-        val heartbeat = heartbeatOrNull(credential.subjectSteamId, foregroundFor(credential)) ?: return@withLock TickOutcome.EMPTY
+        val heartbeat = heartbeatOrNull(credential.subjectSteamId, foregroundFor(credential)) ?: return TickOutcome.EMPTY
 
         // Wrong-account guard: the backend reports which Steam id it linked to this DMarket account. If it
         // disagrees with the token we hold, this session would act on the wrong Steam account — block ALL
@@ -1794,18 +1841,20 @@ class TradeTrackerLoop(
         if (mismatched) {
             // MISMATCH implies linkedSteamId != null (AccountBinding maps a null expected id to UNKNOWN).
             linkedSteamId?.let { emit(LifecycleEvent.LinkedSteamIdMismatch(it.value, credential.subjectSteamId.value)) }
-            return@withLock TickOutcome.EMPTY
+            return TickOutcome.EMPTY
         }
         // Fail-closed binding for a host that requires it: no linked id means no Steam action at all. Unlike a
         // mismatch the schedule did advance above, because nothing on this side can make the id appear sooner,
         // and the device has to stay present meanwhile.
         if (config.requireLinkedSteamId && linkedSteamId == null) {
             emit(LifecycleEvent.LinkedSteamIdUnknown(credential.subjectSteamId.value))
-            return@withLock TickOutcome.EMPTY
+            return TickOutcome.EMPTY
         }
 
+        pruneReported(heartbeat.activeTracking)
         val sentRead = reconcileUnansweredCreates(credential)
         val directivesExecuted = if (directivesEnabled) executeDirectives(heartbeat, credential) else announceDirectiveGate(heartbeat)
+        if (directivesEnabled) pruneHandledDirectives(heartbeat)
         val (reportsSent, proofsSubmitted) = watchAndReport(heartbeat.activeTracking, credential)
         checkSentOffers(heartbeat.activeTracking, credential, sentRead)
         val outcome = TickOutcome(
@@ -1815,7 +1864,7 @@ class TradeTrackerLoop(
             watching = heartbeat.activeTracking.size,
         )
         emit(LifecycleEvent.CycleCompleted(directivesExecuted, reportsSent, proofsSubmitted, outcome.watching))
-        outcome
+        return outcome
     }
 
     /**
@@ -2053,7 +2102,7 @@ class TradeTrackerLoop(
         if (directivesEnabled) {
             val plan = DirectivePlanner.plan(heartbeat, progress.loadHandledDirectives())
             resendHandledOutcomes(plan.alreadyHandled)
-            val reason = if (config.steamWrites) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
+            val reason = if (config.writesSteam) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
             (plan.creates + plan.cancels).forEach { emitDropped(it, reason) }
         }
         return TickOutcome(watching = heartbeat.activeTracking.size)
@@ -2159,7 +2208,10 @@ class TradeTrackerLoop(
         // A fresh instance with nothing to watch can only idle until the heartbeat is due — don't burn
         // poll/expedited-cadence wakes on cycles that would do nothing (a restored expedited window
         // matters only to a worker that has a tracking list to fast-poll).
-        if (lastActiveTracking == null && untilHeartbeat != null) return untilHeartbeat
+        // Except while a create Steam did not answer is held: that makes the next cycle heartbeat (see [runOnce]), so
+        // the poll brings it in, not a heartbeat up to an hour away and past the claim's TTL.
+        val heldCreate = heldCreatePending && consecutiveAuthFailures == 0
+        if (lastActiveTracking == null && untilHeartbeat != null && !heldCreate) return untilHeartbeat
         val pollClass = if (isExpedited()) PollClass.ExpeditedOffer else PollClass.ActiveOffer
         val poll = cadence.nextPollDelay(config.surface, mode, pollClass)
         return if (untilHeartbeat == null) poll else minOf(poll, untilHeartbeat)
@@ -2476,7 +2528,7 @@ class TradeTrackerLoop(
         if (plan.isEmpty) return 0
 
         var done = 0
-        if (!config.steamWrites) {
+        if (!config.writesSteam) {
             (plan.creates + plan.cancels).forEach { emitDropped(it, OFFER_WRITES_DISABLED) }
             plan.creates.forEach { resolveCreateWaiter(it, CreateOfferResult.Failed(OFFER_WRITES_DISABLED)) }
             plan.inventoryScans.forEach { if (runInventory(it, credential)) done++ }
@@ -3387,11 +3439,128 @@ class TradeTrackerLoop(
         return accepted
     }
 
+    companion object {
+        /**
+         * How long a deal may be missing from the backend's active tracking before its reported codes leave the
+         * journal. One heartbeat that lacks a deal is not the deal leaving: the backend serves no code to re-seed it
+         * from, so a row dropped at once costs that deal a repeated report and, on a deal that requires proofs, a
+         * second notary session when it is back.
+         */
+        val REPORTED_ABSENCE_GRACE: Duration = 24.hours
+    }
+
+    /**
+     * Drops the reported codes of the deals that have been missing from the [tracking] set for [REPORTED_ABSENCE_GRACE],
+     * once per cycle, at its start and with no early return in front of it (the last deal leaving is what empties the
+     * list). The journal is union-only otherwise, re-read every cycle and kept on disk, so a restart would not shrink it.
+     * A deal missing from one heartbeat keeps its row: the backend sends no code to re-seed it, so without the row the
+     * deal's next cycle would report its code again and, when it requires proofs, open another notary session. When a
+     * deal went missing is held in memory, so after a restart a stored row of an untracked deal waits the whole grace
+     * from this instance's first cycle. Ahead of the directives on purpose: a cancel that settles an untracked deal's
+     * offer joins the baseline in its own cycle ([reportCancelledOfferCodes]) and goes on the next one. Fail-open, like
+     * the ledgers beside it: a failed read or write keeps the rows and is tried again next cycle.
+     */
+    private suspend fun pruneReported(tracking: List<TrackedDeal>) {
+        val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
+        // A failed read is said once, by the watch pass of this cycle that reads the same key.
+        val stored = try {
+            progress.loadReported().keys
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return
+        }
+        val now = clock.now()
+        val absent = stored - trackedIds
+        reportedAbsentSince.keys.retainAll(absent)
+        absent.forEach { reportedAbsentSince.getOrPut(it) { now } }
+        val expired = reportedAbsentSince.filterValues { now - it >= REPORTED_ABSENCE_GRACE }.keys.toSet()
+        if (expired.isEmpty()) return
+        try {
+            progress.retainReported(stored + trackedIds - expired)
+            reportedAbsentSince.keys.removeAll(expired)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            emit(LifecycleEvent.ProgressStoreFailed("retainReported", e.redactedSummary()))
+        }
+    }
+
+    /** When each deal with a stored reported row was first seen missing from the active tracking, by this instance. */
+    private val reportedAbsentSince = mutableMapOf<DealId, Instant>()
+
+    /**
+     * The deal each directive served to this instance was for, as far as this instance has seen it. The stored handled
+     * set keeps only ids, so this is how a handled directive is tied to a deal. Bounded by [pruneHandledDirectives]
+     * and in memory: after a restart an id this instance has not been served again is not tied to any deal.
+     */
+    private val directiveDeals = mutableMapOf<DirectiveId, DealId?>()
+
+    /**
+     * What the first heartbeat after load found, kept until it has been used: the stored handled ids no heartbeat had
+     * served yet, which are the ones [directiveDeals] cannot tie to a deal, and when that heartbeat ran. Null before
+     * that heartbeat and again once those ids are settled.
+     */
+    private var restartLeftovers: RestartLeftovers? = null
+    private var restartLeftoversTaken = false
+
+    /** The longest directive lease served to this instance, and never shorter than [LoopConfig.leaseTtl]. */
+    private var longestLeaseTtl: Duration = config.leaseTtl
+
+    /** When the window began: on the [leaseClock] when the loop has one ([since]), else on the wall clock ([sinceWall]). */
+    private class RestartLeftovers(val since: Duration?, val sinceWall: Instant, val ids: MutableSet<DirectiveId>)
+
+    /**
+     * Drops the handled directive ids that nothing needs to single-flight any more, once per heartbeat cycle, after
+     * [executeDirectives]. Dropped: an id this instance has tied to a deal ([directiveDeals]) that is no longer
+     * tracked and that this heartbeat does not lease (the backend re-serves a lease until it is acknowledged); and
+     * the ids stored before a restart that no heartbeat has served since, once [RESTART_SETTLE_LEASE_TTLS] directive
+     * lease TTLs have passed since this instance's first heartbeat. The TTL is the longest lease served to this
+     * instance, and at least [LoopConfig.leaseTtl]. Until then such an id is kept: an unanswered directive is leased
+     * again within one TTL, and dropping it earlier would plan it again. An acknowledged one is held by the backend,
+     * not leased again, while its report settles (up to 10 minutes); one served after the window is planned again, and
+     * the write claim keeps that from a second create. The window is held in memory by each instance, so it ends only
+     * in an instance that lives that long. It is measured on the [leaseClock] when the loop has one; without one it is
+     * measured on the wall clock, which a forward jump ends early.
+     */
+    private suspend fun pruneHandledDirectives(heartbeat: HeartbeatResponse) {
+        val trackedIds = heartbeat.activeTracking.mapTo(HashSet()) { it.dealId }
+        heartbeat.directives.forEach { directiveDeals[it.directiveId] = it.dealId }
+        heartbeat.directives.forEach { d -> d.leaseTtl?.let { if (it > longestLeaseTtl) longestLeaseTtl = it } }
+        val leased = heartbeat.directives.mapTo(HashSet()) { it.directiveId }
+        val gone = directiveDeals.filter { (id, deal) -> id !in leased && (deal == null || deal !in trackedIds) }.keys.toMutableSet()
+        directiveDeals.keys.removeAll(gone)
+        val stored = runCatchingUnlessCancelled { progress.loadHandledDirectives() }.getOrNull()
+        val elapsed = leaseClock?.elapsed()
+        val now = clock.now()
+        if (!restartLeftoversTaken && stored != null) {
+            restartLeftoversTaken = true
+            restartLeftovers = RestartLeftovers(elapsed, now, (stored - directiveDeals.keys - gone - leased).toMutableSet())
+        }
+        restartLeftovers?.let { left ->
+            left.ids.removeAll(directiveDeals.keys)
+            left.ids.removeAll(leased)
+            val passed = if (elapsed != null && left.since != null) elapsed - left.since else now - left.sinceWall
+            if (passed >= longestLeaseTtl * RESTART_SETTLE_LEASE_TTLS) {
+                gone += left.ids
+                restartLeftovers = null
+            }
+        }
+        if (gone.isEmpty() || stored == null) return
+        runCatchingUnlessCancelled { progress.retainHandledDirectives(progress.loadHandledDirectives() - gone) }
+            .onFailure { emit(LifecycleEvent.ProgressStoreFailed("retainHandledDirectives", it.redactedSummary())) }
+    }
+
     /** Watch the tracked deals, report changed raw codes, and submit decisive proofs. Returns (reports, proofs). */
     private suspend fun watchAndReport(tracking: List<TrackedDeal>, credential: SteamCredential): Pair<Int, Int> {
         // Bytes for a deal no longer tracked are never sent again: they would keep its manual update past the permit.
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
+        // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
+        val left = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } }
+        pendingProofs.values.removeAll { it.dealId !in trackedIds }
+        // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
+        left.forEach { dealId -> proofScheduler?.cancel(dealId) }
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -3421,6 +3590,9 @@ class TradeTrackerLoop(
         // never uses, and it must not sit behind the empty-plan return, which is *precisely* the state a
         // demand exists in. It runs before the transition intents for the same reason: a mark is a payout on a
         // ~2-minute clock, while a transition's report is re-detected next cycle.
+        // Taken BEFORE the journal loads, like [pendingAtLoad] on the intent path: a verdict that lands after the read
+        // clears its slot from `pendingProofs`, but the snapshot below still predates it.
+        val demandedAtLoad = pendingProofs.keys.toSet()
         val freshProgress = loadFreshProofProgress(tracking)
         val freshness = ProofFreshness.due(tracking, freshProgress)
         // Read only when something is actually going to mint — see the note at the intent-path read below for
@@ -3433,6 +3605,8 @@ class TradeTrackerLoop(
             emit(LifecycleEvent.ProofSuppressed(dealId.value, FreshProofDemand.AXIS.wireName, ProofFreshness.UNBINDABLE))
         }
         for (demand in freshness.demands) {
+            // Its proof is with the scheduler: nothing to ask again, and nothing new to say.
+            if (demand in pendingProofs || demand in demandedAtLoad) continue
             emit(LifecycleEvent.FreshProofDemanded(demand.dealId.value, demand.tradeId.value, demand.proveAfter.toString()))
             val now = clock.now()
             val standing = freshProgress[demand.dealId]
@@ -3454,7 +3628,8 @@ class TradeTrackerLoop(
                     emitProofSkip(demand.dealId, FreshProofDemand.AXIS.wireName, verdict)
                     continue
                 }
-                mintedThisCycle = true
+                // Off the cycle nothing here waits for a proof, so none spends the cycle's proving budget.
+                if (proofScheduler == null) mintedThisCycle = true
             }
             // The wire's trade id and nothing else: no `steamOfferId` (the history read's template fills only
             // `{tradeId}` and the token) and no fallback to a local correlation, which can match a *different*
@@ -3464,30 +3639,25 @@ class TradeTrackerLoop(
                 tradeId = demand.tradeId,
                 minOnlineBudget = onlineBudgets[demand.dealId],
             )
+            if (proofScheduler != null) {
+                requestProof(
+                    slot = demand,
+                    kind = ProofRequestKind.HoldExpiry,
+                    deadline = tracking.firstOrNull { it.dealId == demand.dealId }?.deadline,
+                    offerId = tracking.firstOrNull { it.dealId == demand.dealId }?.steamOfferId,
+                    binding = binding,
+                    source = FreshProofDemand.AXIS,
+                    credential = credential,
+                    onlineBudgets = onlineBudgets,
+                    resend = resend,
+                    demanded = true,
+                ) { result -> settleDemand(demand, standing, result) }
+                continue
+            }
             val result =
                 mintAndSubmit(binding, FreshProofDemand.AXIS, credential, now, onlineBudgets, demand, resend, demanded = true) ?: continue
-            if (result.verified) {
-                proofsSubmitted++
-                recordFreshProofProgress(demand.dealId, ProofFreshness.satisfied(standing, demand))
-            } else {
-                // Never `proofRejected` and never `clearAcceptedProofs` — neither is expressible for a demand,
-                // which is the point of it not being a ProofIntent. The ladder is the whole bound, and it is
-                // armed for EVERY refusal reason rather than a parsed one: see [ProofFreshness.refused].
-                val breaker = config.tunables.notary.breaker
-                val laddered =
-                    ProofFreshness.refused(standing, demand, clock.now(), breaker.cooldownBaseMs, breaker.cooldownMaxMs, random)
-                recordFreshProofProgress(demand.dealId, laddered)
-            }
-            emit(
-                LifecycleEvent.ProofSubmitted(
-                    demand.dealId.value,
-                    FreshProofDemand.AXIS.wireName,
-                    verified = result.verified,
-                    reason = result.reason?.redactedRemoteText(),
-                    prover = notary.id,
-                    demanded = true,
-                ),
-            )
+            if (result.verified) proofsSubmitted++
+            settleDemand(demand, standing, result)
         }
         // The dedup baseline is loaded ONCE for the whole pass and threaded into [observeTracked], which needs
         // the same snapshot to decide whether a rollback still lacks attribution. It used to be read twice
@@ -3550,6 +3720,9 @@ class TradeTrackerLoop(
         // waiting for one. Kept apart from `proofFailed` because they answer different questions: that set
         // is about not advancing a baseline, this one is about whether the backend hears anything at all.
         val proofUnprovable = mutableSetOf<ProofIntent>()
+        // Taken BEFORE the journal loads: a verdict that lands after them clears its slot from `pendingProofs`, but the
+        // snapshots below still say "not accepted", so the check must also see the slot as it was when they were read.
+        val pendingAtLoad = pendingProofs.keys.toSet()
         // The buyer's refused transitions, a subset of `proofUnprovable`: their report goes once unproven, and DMarket
         // taking it settles them (the seller's proof was there first), unlike any other unproven report.
         val buyerRefused = mutableSetOf<ProofIntent>()
@@ -3589,6 +3762,17 @@ class TradeTrackerLoop(
                 proofUnprovable += intent
                 continue
             }
+            // Its proof is with the scheduler: the report waits for the verdict, and nothing is asked twice (P4). Once an
+            // attempt at that proof has failed, though, no verdict is coming soon: the report goes out unproven, once (the
+            // spent claim holds it after that), as a failed proof's report does on the inline path, and a proof that
+            // verifies later still sends it again, proven.
+            if (intent in pendingProofs || intent in pendingAtLoad) {
+                if (pendingProofs[intent]?.attemptFailed == true) proofUnprovable += intent
+                continue
+            }
+            // Its last request ended with no proof (a failure retrying cannot mend, a pool that is closed or cannot
+            // start the prover): asked again below, and its report does not wait for that one either.
+            if (failedProofRequests.remove(intent)) proofUnprovable += intent
             // Whether this proof is spent at all is [ProofMintPolicy]'s call, not this loop's: four reasons it
             // might not be, in one ordered decision. The ordering is the part that has to be somewhere it can
             // be tested — a spending gate evaluated before a settled backend answer withholds a report for an
@@ -3649,7 +3833,23 @@ class TradeTrackerLoop(
             )
             // Marked before the outcome is known: a FAILED attempt spends the same wall clock and the same MPC
             // session as a successful one, and the budget is about what the cycle can still afford.
-            if (resend == null) mintedThisCycle = true
+            if (resend == null && proofScheduler == null) mintedThisCycle = true
+            if (proofScheduler != null) {
+                requestProof(
+                    slot = intent,
+                    kind = ProofRequestKind.Status,
+                    deadline = deal?.deadline,
+                    offerId = deal?.steamOfferId,
+                    binding = binding,
+                    source = intent.source,
+                    credential = credential,
+                    onlineBudgets = onlineBudgets,
+                    resend = resend,
+                    demanded = false,
+                    archive = intent,
+                ) { result -> settleIntent(intent, result) }
+                continue
+            }
             // Null means the backend never saw the proof — generation or delivery failed, and the attempt has
             // already had its say (ProofFailed, the breaker fold, any budget lesson). Retry next tick: undelivered
             // bytes are sent again, a failed prove runs again.
@@ -3668,36 +3868,16 @@ class TradeTrackerLoop(
             if (result.verified) {
                 proofsSubmitted++
                 proofVerified += intent
-                // Remember the verdict so a report the backend refuses anyway does not buy another MPC
-                // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
-                recordAcceptedProof(intent)
-                clearRefusedProofs(setOf(intent))
-            } else {
-                // The buyer's refusal: latched like any, but its report is not held. The seller's tracker may have proven
-                // the transition first, and p2p then refuses the second proof (the deal moved on) but takes the report
-                // of a proven transition; else the report goes once unproven, like the late proof of a return from Steam.
-                if (role == DealRole.BUYER) {
-                    proofUnprovable += intent
-                    buyerRefused += intent
-                }
-                proofRejected += intent
-                recordRefusedProof(intent)
-                // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
-                // longer the backend's position — drop it rather than let a respawn (which clears the
-                // in-memory latch above) reuse a verdict that has since been overturned.
-                clearAcceptedProofs(setOf(intent))
+            } else if (role == DealRole.BUYER) {
+                // The buyer's refusal: latched like any (in [settleIntent]), but its report is not held. The seller's tracker
+                // may have proven the transition first, and p2p then refuses the second proof (the deal moved on) but takes
+                // the report of a proven transition; else the report goes once unproven, like the late proof of a return from
+                // Steam. A refusal that comes back through the proof scheduler is settled the same way on the next cycle, as
+                // an ALREADY_REFUSED skip.
+                proofUnprovable += intent
+                buyerRefused += intent
             }
-            emit(
-                LifecycleEvent.ProofSubmitted(
-                    intent.dealId.value,
-                    intent.source.wireName,
-                    verified = result.verified,
-                    // The backend's own string, so it is scrubbed and capped here exactly as the report
-                    // rejection above is — it is unbounded and not ours to vouch for.
-                    reason = result.reason?.redactedRemoteText(),
-                    prover = notary.id,
-                ),
-            )
+            settleIntent(intent, result)
         }
 
         // PROOFS FIRST, then the reports they corroborate.
@@ -3927,7 +4107,26 @@ class TradeTrackerLoop(
         archive: ProofIntent? = null,
     ): ProofResult? {
         val attemptStartedAt = clock.now()
-        val proof = resend?.proof ?: prove(binding, source, credential, now, onlineBudgets, demanded, attemptStartedAt) ?: return null
+        val proof = resend?.proof ?: prove(binding, source, credential, now, onlineBudgets, demanded) { attemptStartedAt } ?: return null
+        return deliver(proof, binding.dealId, source, now, slot, resend, attemptStartedAt, demanded, archive)
+    }
+
+    /**
+     * Sends [proof] and returns the backend's [ProofResult], or `null` when it never reached it (the bytes are kept under
+     * [slot] for a resend). The second half of [mintAndSubmit], and what a finished off-cycle proof is delivered with.
+     * [attemptStartedAt] is when the proof's making began, [resend] the kept bytes when this is a resend.
+     */
+    private suspend fun deliver(
+        proof: ProofSubmission,
+        dealId: DealId,
+        source: TradeStatusSource,
+        now: Instant,
+        slot: Any,
+        resend: UndeliveredProof?,
+        attemptStartedAt: Instant,
+        demanded: Boolean,
+        archive: ProofIntent?,
+    ): ProofResult? {
         // The whole ProofResult, not just its Boolean: the backend's `reason` is the only text that says WHY a
         // proof was refused, and projecting it away here is what made `"empty proof_payload"` — the backend
         // naming the exact defect — invisible to every consumer of the event stream.
@@ -3945,7 +4144,7 @@ class TradeTrackerLoop(
             } else if (failure !is CancellationException) {
                 emit(
                     LifecycleEvent.ProofFailed(
-                        binding.dealId.value,
+                        dealId.value,
                         source.wireName,
                         failure.redactedSummary(),
                         demanded,
@@ -3966,9 +4165,215 @@ class TradeTrackerLoop(
         // proofs must not park the client's ability to make them. A resend ran no prover and says nothing of it.
         if (resend == null) notaryThrottle.onResult(generated = true, now = now)
         // Bytes p2p already accepted are refused when they come again, with no code: the deal says which it was.
-        if (resend != null && !result.verified && resentProofLanded(binding.dealId, result.reason)) return result.copy(verified = true)
+        if (resend != null && !result.verified && resentProofLanded(dealId, result.reason)) return result.copy(verified = true)
         return result
     }
+
+    /** The verdict bookkeeping of a transition's proof once the backend has ruled on it, then the event that says so. */
+    private suspend fun settleIntent(intent: ProofIntent, result: ProofResult) {
+        if (result.verified) {
+            // Remember the verdict so a report the backend refuses anyway does not buy another MPC
+            // session on the next wake. Persisted, because an MV3 worker respawns between most cycles.
+            recordAcceptedProof(intent)
+            clearRefusedProofs(setOf(intent))
+        } else {
+            proofRejected += intent
+            recordRefusedProof(intent)
+            // A fresh proof for this transition was just refused, so any earlier acceptance of it is no
+            // longer the backend's position — drop it rather than let a respawn (which clears the
+            // in-memory latch above) reuse a verdict that has since been overturned.
+            clearAcceptedProofs(setOf(intent))
+        }
+        emit(
+            LifecycleEvent.ProofSubmitted(
+                intent.dealId.value,
+                intent.source.wireName,
+                verified = result.verified,
+                // The backend's own string, so it is scrubbed and capped here exactly as the report
+                // rejection above is — it is unbounded and not ours to vouch for.
+                reason = result.reason?.redactedRemoteText(),
+                prover = notary.id,
+            ),
+        )
+    }
+
+    /** [settleIntent] for a freshness demand, whose standing is [standing] when the backend rules on its proof. */
+    private suspend fun settleDemand(demand: FreshProofDemand, standing: FreshProofProgress?, result: ProofResult) {
+        if (result.verified) {
+            recordFreshProofProgress(demand.dealId, ProofFreshness.satisfied(standing, demand))
+        } else {
+            // Never `proofRejected` and never `clearAcceptedProofs` — neither is expressible for a demand,
+            // which is the point of it not being a ProofIntent. The ladder is the whole bound, and it is
+            // armed for EVERY refusal reason rather than a parsed one: see [ProofFreshness.refused].
+            val breaker = config.tunables.notary.breaker
+            val laddered =
+                ProofFreshness.refused(standing, demand, clock.now(), breaker.cooldownBaseMs, breaker.cooldownMaxMs, random)
+            recordFreshProofProgress(demand.dealId, laddered)
+        }
+        emit(
+            LifecycleEvent.ProofSubmitted(
+                demand.dealId.value,
+                FreshProofDemand.AXIS.wireName,
+                verified = result.verified,
+                reason = result.reason?.redactedRemoteText(),
+                prover = notary.id,
+                demanded = true,
+            ),
+        )
+    }
+
+    /**
+     * The proofs handed to the [proofScheduler] and not yet over (queued, proving or failing), by the slot they were asked
+     * for and the deal. A cycle that finds its slot here does not ask again (P4); the queue is not persisted, so after a
+     * restart it is empty and the next cycle asks for what the journal still owes.
+     */
+    private val pendingProofs = mutableMapOf<Any, OffCycleProof>()
+
+    /** The status proofs whose request ended with no proof ([ProofOutcome.Failed]) since the last watch pass. */
+    private val failedProofRequests = mutableSetOf<ProofIntent>()
+
+    /**
+     * Hands the proof for [slot] to the scheduler and returns: nothing here waits for it. Its bytes, when made, are
+     * delivered by [reportScope]'s own coroutine, which then runs [settle] with the backend's verdict. Bytes kept from an
+     * earlier undelivered attempt ([resend]) go again the same way, with no scheduler and no notary session.
+     * [deadline] is `TrackedDeal.deadline`, handed on as is.
+     */
+    private suspend fun requestProof(
+        slot: Any,
+        kind: ProofRequestKind,
+        deadline: Instant?,
+        offerId: OfferId?,
+        binding: ProvenReadBinding,
+        source: TradeStatusSource,
+        credential: SteamCredential,
+        onlineBudgets: MutableMap<DealId, Int>,
+        resend: UndeliveredProof?,
+        demanded: Boolean,
+        archive: ProofIntent? = null,
+        settle: suspend (ProofResult) -> Unit,
+    ) {
+        val scheduler = checkNotNull(proofScheduler)
+        val dealId = binding.dealId
+        val deadlineMs = deadline?.toEpochMilliseconds()
+        val session =
+            OffCycleProof(slot, dealId, offerId, deadlineMs, binding, source, credential, onlineBudgets, resend, demanded, archive, settle)
+        pendingProofs[slot] = session
+        if (resend != null) {
+            session.deliverKept(resend)
+            return
+        }
+        try {
+            scheduler.request(dealId, kind, deadlineMs, session)
+        } catch (e: Throwable) {
+            if (pendingProofs[slot] === session) pendingProofs.remove(slot)
+            throw e
+        }
+    }
+
+    /** What the scheduler runs and tells: one proof of the loop, made when it is granted a slot, delivered by [reportScope]. */
+    private inner class OffCycleProof(
+        private val slot: Any,
+        val dealId: DealId,
+        /** The Steam offer its deal had when the request was made: a demand's binding names none, so it is kept here. */
+        val offerId: OfferId?,
+        private val deadlineMs: Long?,
+        private val binding: ProvenReadBinding,
+        private val source: TradeStatusSource,
+        private val credential: SteamCredential,
+        private val onlineBudgets: MutableMap<DealId, Int>,
+        private val resend: UndeliveredProof?,
+        private val demanded: Boolean,
+        private val archive: ProofIntent?,
+        private val settle: suspend (ProofResult) -> Unit,
+    ) : ProofSession {
+        private var startedAt: Instant = clock.now()
+
+        /**
+         * Whether this request still holds its slot. Asked of the request itself, not of the slot: a slot withdrawn for a new
+         * offer is asked again under the same key, and the old request must not take the new one's place.
+         */
+        private val pending: Boolean get() = pendingProofs[slot] === this
+
+        /** An attempt at this proof has failed (it is held for another, or turned failing): no verdict is coming soon. */
+        var attemptFailed = false
+            private set
+
+        override fun onAttemptFailed() {
+            attemptFailed = true
+        }
+
+        private fun release() {
+            if (pending) pendingProofs.remove(slot)
+        }
+
+        /** The slot was granted: the breaker measures the prover's own run from here, not the wait for it (P13). */
+        override fun onStarted() {
+            startedAt = clock.now()
+        }
+
+        override suspend fun prove(): ProofSubmission {
+            startedAt = clock.now()
+            // The session the cycle held may be gone after a long wait for a slot: the account's own, as of now.
+            val live = credentials.current() ?: credential
+            return prove(binding, source, live, startedAt, onlineBudgets, demanded) { startedAt }
+                ?: throw ProofNotMadeException(dealId)
+        }
+
+        override fun onOutcome(outcome: ProofOutcome) {
+            when (outcome) {
+                // Withdrawn while it ran (its deal left tracking, or a new offer replaced the one it proves): its bytes are dropped.
+                is ProofOutcome.Proved -> if (pending) launchDelivery { deliverAndSettle(outcome.submission, resend = null, startedAt) }
+                // Held, still failing: stays pending until the deal leaves tracking, so no request storm.
+                ProofOutcome.Failing -> {
+                    attemptFailed = true
+                    launchReport { emit(LifecycleEvent.ProofFailing(dealId.value, deadlineMs)) }
+                }
+                ProofOutcome.Failed -> {
+                    if (pending && slot is ProofIntent) failedProofRequests += slot
+                    release()
+                }
+            }
+        }
+
+        /** Sends the bytes kept from an attempt that never reached the backend; no proof is made. */
+        fun deliverKept(kept: UndeliveredProof) = launchDelivery { deliverAndSettle(kept.proof, kept, kept.provedFrom) }
+
+        private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
+            val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
+            // Withdrawn while it was on its way (the deal left tracking, or a new offer replaced the one it proves): the
+            // backend has ruled on another offer's transition, and nothing of this deal's standing follows from it.
+            if (!pending) return
+            settle(result)
+        }
+
+        /** [launchReport] that ends the request, whatever came of the delivery. */
+        private fun launchDelivery(block: suspend () -> Unit) = launchReport {
+            try {
+                block()
+            } finally {
+                release()
+            }
+        }
+
+        /**
+         * A coroutine of the tracker's scope: its failure is said and stays here, the cycle runs on. It starts where the
+         * scheduler told the outcome and runs to its first suspension, so a proof made is on its way at once.
+         */
+        private fun launchReport(block: suspend () -> Unit) {
+            checkNotNull(reportScope).launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    emit(LifecycleEvent.ProofFailed(dealId.value, source.wireName, e.redactedSummary(), demanded))
+                }
+            }
+        }
+    }
+
+    /** The attempt to make [dealId]'s proof ended with none; it has already had its say (`ProofFailed`, the breaker fold). */
+    private class ProofNotMadeException(dealId: DealId) : RuntimeException("no proof was made for ${dealId.value}")
 
     /** Whether a prove that ended with [failure] (`null`: a proof) had a notary session; see [onNotarySession]. */
     private fun spentNotarySession(failure: Throwable?): Boolean = when (failure) {
@@ -3997,7 +4402,7 @@ class TradeTrackerLoop(
         now: Instant,
         onlineBudgets: MutableMap<DealId, Int>,
         demanded: Boolean,
-        attemptStartedAt: Instant,
+        attemptStartedAt: () -> Instant,
     ): ProofSubmission? {
         val outcome = runCatching { notary.proveTransition(binding, source, credential) }
         if (spentNotarySession(outcome.exceptionOrNull())) onNotarySession?.invoke(binding.dealId)
@@ -4021,11 +4426,17 @@ class TradeTrackerLoop(
             // A Steam proxy that could not be reached is excluded too: the proof never got past the proxy, so it
             // says nothing about the prover, and a park it armed would outlast the proxy's recovery. So is a proof the
             // host cut because the account's first proxy was pushed mid-proof (headless): it must run again at once.
-            val spentEnough = clock.now() - attemptStartedAt >= config.tunables.notary.breaker.countedFailureMinMs.milliseconds
+            val spentEnough = clock.now() - attemptStartedAt() >= config.tunables.notary.breaker.countedFailureMinMs.milliseconds
             val hosted = (failure as? HostedProofException)?.failure
             val proxyDown = hosted is ProofFailure.ProxyUnreachable
             val proxyCut = hosted is ProofFailure.ProverKilled && hosted.cause == KillCause.PROXY_PINNED
-            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut) {
+            // A request that never started waited, it did not prove: refused at the grant or dropped at close, its clock
+            // began at the wait. Waiting never counts toward the breaker.
+            val neverStarted = hosted is ProofFailure.NotStarted
+            // An upgrade refused for the account's rate (Kong's 429) never reached the notary or engaged the prover:
+            // the host paces it and runs it again, and a park it armed would hold every deal of the account for it.
+            val rateLimited = hosted is ProofFailure.UpgradeRefused && hosted.status == UPGRADE_RATE_LIMITED
+            if (failure !is CancellationException && spentEnough && !proxyDown && !proxyCut && !neverStarted && !rateLimited) {
                 notaryThrottle.onResult(generated = false, now = clock.now())
             }
             // A refusal that names the online budget it needed is the one failure on this path that teaches
@@ -4246,6 +4657,17 @@ class TradeTrackerLoop(
         val dealIds = fresh.keys
         proofRejected.removeAll { it.dealId in dealIds }
         dropUndeliveredProofs { slot, dealId -> slot is ProofIntent && dealId in dealIds }
+        // A request still with the scheduler that was made for another offer proves that offer, and the pool would hand
+        // its proof to a new request of the same deal and kind. The deal's requests go as if it had left tracking, so the
+        // new offer's transitions are asked anew and a verdict for the old one settles nothing; a request of this pass
+        // among them (a freshness demand) is asked again on the next one, its standing kept. A deal first seen, whose
+        // requests were all made for the offer it has now, keeps them.
+        val offerOf = tracking.associate { it.dealId to it.steamOfferId }
+        val withdrawn = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
+            request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
+        }
+        pendingProofs.values.removeAll { it.dealId in withdrawn }
+        withdrawn.forEach { dealId -> proofScheduler?.cancel(dealId) }
         runCatching { progress.loadAcceptedProofs() }.getOrNull()
             ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
             ?.let { clearAcceptedProofs(it) }
@@ -4446,6 +4868,7 @@ class TradeTrackerLoop(
         initiatorReasserted.retainAll(trackedIds)
         settlementReasserted.retainAll(trackedIds)
         proofRejected.retainAll { it.dealId in trackedIds }
+        failedProofRequests.retainAll { it.dealId in trackedIds }
         val needHistory = historyDue(tracking, reportedBaseline)
         val watchedOfferIds = tracking.mapNotNull { it.steamOfferId }.toSet()
         // The two Steam axes are independent reads; fetch them concurrently (both browser-side GETs).

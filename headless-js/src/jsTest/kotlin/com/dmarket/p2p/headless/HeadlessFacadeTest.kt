@@ -47,6 +47,23 @@ class HeadlessFacadeTest {
     private fun Throwable.texts(): Array<String> = arrayOf(message.orEmpty(), asDynamic().stack as? String ?: "")
 
     @Test
+    fun the_start_options_are_refused_by_name_and_a_refused_call_starts_nothing() = runTest {
+        val handle = createHeadlessTrackerForTest(host.options(tempDir()), host.backend.engine)
+        val cases = listOf<Pair<String, dynamic>>(
+            "startDelayMs must be a non-negative whole number" to js("({startDelayMs: -1})"),
+            "startDelayMs must be a non-negative whole number" to js("({startDelayMs: 1.5})"),
+            "startDelayMs must be a number" to js("({startDelayMs: '5'})"),
+            "unknown option: delayMs" to js("({delayMs: 5})"),
+            "options must be an object" to 5,
+        )
+        for ((message, options) in cases) {
+            assertEquals(message, assertFailsWith<IllegalArgumentException>(message) { start(handle, options) }.message)
+        }
+        start(handle, js("({startDelayMs: 0})"))
+        stop(handle).await()
+    }
+
+    @Test
     fun options_are_refused_by_name_without_quoting_a_value() = runTest {
         val dir = tempDir()
         val secret = "sk-$SECRET_SEED"
@@ -186,7 +203,12 @@ class HeadlessFacadeTest {
         val handle = host.tracker()
         val fresh = trackerState(handle)
         val expected = mapOf(
+            "accountLabel" to "string",
             "clockOffsetMs" to "null",
+            "cycleStartedAtMs" to "null",
+            "lastCycleEndedAtMs" to "null",
+            "nextCycleDueAtMs" to "null",
+            "proofs" to "array",
             "clockSkewed" to "boolean",
             "dealDeadlines" to "object",
             "hasTradingApiKey" to "boolean",
@@ -217,6 +239,7 @@ class HeadlessFacadeTest {
         val state = trackerState(handle)
         assertEquals(
             expected + mapOf(
+                "lastCycleEndedAtMs" to "number",
                 "linkedSteamId" to "string",
                 "readySinceMs" to "number",
                 "steamTokenExpiresAtMs" to "number",

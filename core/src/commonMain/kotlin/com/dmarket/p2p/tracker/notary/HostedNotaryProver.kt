@@ -28,8 +28,12 @@ const val PROOF_TOKEN_EXPIRING_REASON: String = "the Steam token is too close to
  *
  * Two rules on top of the host's:
  *  - no proof starts on a token with less than [minTokenLifetime] left, the same bar a create meets: the proof
- *    fails at once with [ProofFailure.NotStarted] and [PROOF_TOKEN_EXPIRING_REASON], before any process starts;
- *  - at most [maxConcurrency] proofs run at once, each holding a process and up to ~700 MB.
+ *    fails with [ProofFailure.NotStarted] and [PROOF_TOKEN_EXPIRING_REASON], before any process starts. It is checked
+ *    here, and again by the host when it grants the proof a slot ([HostedProofRequest.refuseAtGrant]): a pool's
+ *    queue can hold a proof for minutes;
+ *  - when [gated], at most [maxConcurrency] of this tracker's proofs are with the host at once; a process-wide pool
+ *    bounds the processes (up to ~700 MB each) across trackers, and needs no gate in front of it: every request must
+ *    reach its queue at once, to be ordered by deadline and seen by pool health.
  *
  * A failure is thrown as [HostedProofException], so the loop sees it like any prover's: a `ProofFailed` event
  * whose reason is [ProofFailure.summary], an unproven report, a retry on a later cycle. The summary keeps the
@@ -50,6 +54,7 @@ class HostedNotaryProver(
     override val maxConcurrency: Int = 1,
     private val minTokenLifetime: Duration = Duration.ZERO,
     private val route: SteamRoute? = null,
+    gated: Boolean = true,
 ) : NotaryProver {
     init {
         require(maxConcurrency in 1..MAX_CONCURRENCY) { "maxConcurrency must be 1..$MAX_CONCURRENCY, was $maxConcurrency" }
@@ -58,15 +63,14 @@ class HostedNotaryProver(
     /** Stated, not inherited: a real prover runs behind the host. */
     override val id: String = "tlsn"
 
-    private val gate = Semaphore(maxConcurrency)
+    private val gate = Semaphore(if (gated) maxConcurrency else Int.MAX_VALUE)
 
     override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission {
         val request = notaryProofRequest(binding, kind, credential.subjectSteamId)
         return gate.withPermit {
-            // Checked once the permit is held: a proof that queued behind another one is older by then.
-            if (credential.expiresAt - clock.now() < minTokenLifetime) {
-                throw HostedProofException(ProofFailure.NotStarted(PROOF_TOKEN_EXPIRING_REASON))
-            }
+            // A token already short of life is refused before the host is asked; the host asks again when the proof
+            // is granted a slot ([HostedProofRequest.refuseAtGrant]), for the time it spent waiting.
+            tokenExpiringFailure(credential)?.let { throw HostedProofException(it) }
             // Read with the token: the proof goes out from the address the account's other Steam traffic does.
             val proxy = route?.proxy
             val proxyRequired = route?.proxyRequired == true
@@ -74,7 +78,12 @@ class HostedNotaryProver(
                 throw HostedProofException(ProofFailure.NotStarted(STEAM_PROXY_MISSING_DETAIL))
             }
             val outcome = try {
-                host.prove(HostedProofRequest(request, credential.token, steamSessionId, proxy, proxyRequired), upgrade)
+                host.prove(
+                    HostedProofRequest(request, credential.token, steamSessionId, proxy, proxyRequired, {
+                        tokenExpiringFailure(credential)
+                    }),
+                    upgrade,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -93,6 +102,9 @@ class HostedNotaryProver(
             }
         }
     }
+
+    private fun tokenExpiringFailure(credential: SteamCredential): ProofFailure? =
+        if (credential.expiresAt - clock.now() < minTokenLifetime) ProofFailure.NotStarted(PROOF_TOKEN_EXPIRING_REASON) else null
 
     companion object {
         /** A host runs up to two proofs at once; each one is a prover process with its own memory peak. */

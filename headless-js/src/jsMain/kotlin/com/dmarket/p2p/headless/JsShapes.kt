@@ -3,6 +3,7 @@ package com.dmarket.p2p.headless
 import com.dmarket.p2p.tracker.credential.marketplace.TradingKeyPushResult
 import com.dmarket.p2p.tracker.credential.steam.SteamPushResult
 import com.dmarket.p2p.tracker.runtime.HeadlessTrackerState
+import com.dmarket.p2p.tracker.runtime.TradingApiKeyCheck
 import kotlin.time.Instant
 
 // What the host gets back: fresh plain objects of strings, numbers, booleans, string arrays and null, built field
@@ -39,6 +40,25 @@ internal fun TradingKeyPushResult.toJs(): dynamic {
             o.publicKey = publicKey
             o.reason = reason
         }
+    }
+    return o
+}
+
+/** A key check's result, keyed by `type`. No case carries the secret key. */
+internal fun TradingApiKeyCheck.toJs(): dynamic {
+    val o = plainObject()
+    when (this) {
+        is TradingApiKeyCheck.Ok -> {
+            o.type = "ok"
+            o.dmarketAccountId = dmarketAccountId
+            o.linkedSteamId = linkedSteamId
+        }
+        is TradingApiKeyCheck.Refused -> {
+            o.type = "refused"
+            o.reason = reason
+        }
+        TradingApiKeyCheck.Unreachable -> o.type = "unreachable"
+        TradingApiKeyCheck.ClockSkew -> o.type = "clockSkew"
     }
     return o
 }
@@ -90,5 +110,8 @@ internal fun HeadlessTrackerState.toJs(): dynamic {
     // Whether a proxy is held (`set`/`none`) and whether one must be: never which one.
     o.steamProxy = if (steamProxyHeld) "set" else "none"
     o.steamProxyRequired = steamProxyRequired
+    o.cycleStartedAtMs = cycleStartedAt.epochMs()
+    o.lastCycleEndedAtMs = lastCycleEndedAt.epochMs()
+    o.nextCycleDueAtMs = nextCycleDueAt.epochMs()
     return o
 }

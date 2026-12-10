@@ -36,6 +36,7 @@ import com.dmarket.p2p.tracker.loop.PersistedOfferGuardStore
 import com.dmarket.p2p.tracker.loop.PersistedSteamWriteThrottleStore
 import com.dmarket.p2p.tracker.loop.PersistedTrackerProgressStore
 import com.dmarket.p2p.tracker.loop.PersistedUnprovenClaimStore
+import com.dmarket.p2p.tracker.loop.ProofScheduler
 import com.dmarket.p2p.tracker.loop.TradeTrackerLoop
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
@@ -71,6 +72,7 @@ import com.dmarket.p2p.tracker.port.steam.SteamOfferCanceller
 import com.dmarket.p2p.tracker.port.steam.SteamOfferCreator
 import io.ktor.client.engine.HttpClientEngine
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -137,6 +139,10 @@ class HeadlessPlatform(
  * @property steamProxyHeld whether a Steam proxy is held with the token: never which one.
  * @property steamProxyRequired whether no Steam traffic may go direct: the host's `requireSteamProxy`, or a proxy held
  *   once (the tracker pins itself to one; another may replace it, none may not).
+ * @property cycleStartedAt when the cycle running now started; `null` between cycles. A cycle that never returns keeps
+ *   it set: that is a stall.
+ * @property lastCycleEndedAt when the last cycle ended, finished or threw; `null` before the first.
+ * @property nextCycleDueAt when the driver's next cycle is due; `null` before [HeadlessTracker.start].
  */
 data class HeadlessTrackerState(
     val hasTradingApiKey: Boolean,
@@ -154,6 +160,9 @@ data class HeadlessTrackerState(
     val steamProxyUnreachableSince: Instant? = null,
     val steamProxyHeld: Boolean = false,
     val steamProxyRequired: Boolean = false,
+    val cycleStartedAt: Instant? = null,
+    val lastCycleEndedAt: Instant? = null,
+    val nextCycleDueAt: Instant? = null,
 ) {
     /** Whether a proxy is required and none is held: nothing reaches Steam until a token is pushed with one. */
     val steamProxyMissing: Boolean get() = steamProxyRequired && !steamProxyHeld
@@ -204,6 +213,13 @@ data class HeadlessTrackerState(
  *   [LifecycleEvent.SteamProxyMissing]. The Steam transport and the prover refuse to go direct as well, a backstop
  *   behind that. Without it the tracker pins itself on the first proxy it holds, from when on the same holds. Needs
  *   [HeadlessPlatform.steamHttpEngine], which must honour [SteamRoute.proxyRequired].
+ * @param startDelay how long after [start] the first cycle waits, so that many trackers started together do not heartbeat
+ *   together; a push's cycle waits for it too. Nothing before [start] is delayed.
+ * @param rateGuard the process's edge rate guard, shared by every tracker: every DMarket request goes through it.
+ * @param proofScheduler where the loop's proofs are made: each is handed over and the cycle goes on, and a proof made is
+ *   delivered by a coroutine of [proofScope]. `null` makes each proof inside the cycle.
+ * @param proofScope runs the delivery of a finished proof; [scope] by default. A host whose proofs run in a scope of
+ *   their own passes it, so a delivery never waits on the driver's.
  */
 class HeadlessTracker(
     private val platform: HeadlessPlatform,
@@ -213,14 +229,28 @@ class HeadlessTracker(
     private val steamWrites: Boolean = true,
     private val random: Random = Random.Default,
     private val requireSteamProxy: Boolean = false,
+    private val startDelay: Duration = Duration.ZERO,
+    private val rateGuard: RateGuard? = null,
+    private val proofScheduler: ProofScheduler? = null,
+    private val proofScope: CoroutineScope = scope,
 ) {
     init {
+        require(!startDelay.isNegative()) { "startDelay must not be negative" }
         require(!requireSteamProxy || platform.steamHttpEngine != null) {
             "requireSteamProxy needs a platform whose Steam engine goes through the proxy"
         }
     }
 
     private val clock = platform.clock
+
+    // Read at each directive; written by [setSteamWrites]. No @Volatile: JS is single-threaded; JVM callers share one scope.
+    private var writesSteam = steamWrites
+
+    // Set by [start]: no cycle goes out before it. Written once.
+    private var firstCycleNotBefore: Instant? = null
+
+    // When the wake the driver armed last is due; read only once [start] has been called. No @Volatile, as below.
+    private var nextCycleDueAt: Instant? = null
     private val key = PushedTradingApiKey(platform.signerFor)
     internal val steam = PushedSteamSession(clock, requireProxy = requireSteamProxy) { loop.linkedSteamId }
     private val scheduler = CoroutineScheduler(scope)
@@ -269,6 +299,7 @@ class HeadlessTracker(
             clock = clock,
             steamSessionId = steamSessionId,
             maxConcurrency = proving.maxConcurrency,
+            gated = proving.gated,
             minTokenLifetime = MIN_WRITE_TOKEN_LIFETIME,
             route = steamRoute,
         )
@@ -276,10 +307,29 @@ class HeadlessTracker(
 
     internal val loop: TradeTrackerLoop = buildLoop()
 
-    /** Starts the driver: a cycle now, then one per wake the loop asks for. */
-    fun start() {
+    /**
+     * Starts the driver: the first cycle after the start delay, then one per wake the loop asks for. Until now no cycle
+     * ran, whatever was pushed: a push only marked the first cycle due.
+     *
+     * @param startDelay replaces the constructor's delay, counted from this call; `null` keeps the constructor's.
+     */
+    fun start(startDelay: Duration? = null) {
+        require(startDelay == null || !startDelay.isNegative()) { "startDelay must not be negative" }
+        if (firstCycleNotBefore == null) {
+            firstCycleNotBefore = clock.now() + (startDelay ?: this.startDelay)
+            nextCycleDueAt = firstCycleNotBefore
+        }
         scope.launch { scheduler.ticks.collect { cycle() } }
         scope.launch { cycle() }
+    }
+
+    /**
+     * Switches Steam writes (creating and cancelling offers) on or off on the running tracker: the next directive takes
+     * the new value, with no restart. Off, a leased create or cancel is refused as with `steamWrites` off at build;
+     * the heartbeat, reads, reports and proofs are unchanged.
+     */
+    fun setSteamWrites(enabled: Boolean) {
+        writesSteam = enabled
     }
 
     /**
@@ -288,6 +338,7 @@ class HeadlessTracker(
      * [IDLE_RECHECK] and on every push.
      */
     suspend fun cycle() {
+        awaitFirstCycleSlot()
         cycleMutex.withLock {
             try {
                 runCycle()
@@ -298,20 +349,33 @@ class HeadlessTracker(
         }
     }
 
+    /** Holds a cycle back until the delay after [start] has passed. */
+    private suspend fun awaitFirstCycleSlot() {
+        val notBefore = firstCycleNotBefore ?: return
+        val wait = notBefore - clock.now()
+        if (wait > Duration.ZERO) delay(wait)
+    }
+
     private suspend fun runCycle() {
         if (!heartbeating()) {
             readySince = null
-            scheduler.schedule(IDLE_RECHECK)
+            arm(IDLE_RECHECK)
             return
         }
         if (readySince == null) readySince = clock.now()
         // DMarket asked for quiet: no call at all until then, a push's nudge included.
         rateLimitWait()?.let {
-            scheduler.schedule(it)
+            arm(it)
             return
         }
         loop.runOnceReporting()
-        scheduler.schedule(maxOf(loop.nextWakeDelay(), rateLimitWait() ?: Duration.ZERO))
+        arm(maxOf(loop.nextWakeDelay(), rateLimitWait() ?: Duration.ZERO))
+    }
+
+    /** Arms the next wake [delay] from now, and remembers when it is due ([HeadlessTrackerState.nextCycleDueAt]). */
+    private fun arm(delay: Duration) {
+        nextCycleDueAt = clock.now() + delay
+        scheduler.schedule(delay)
     }
 
     /**
@@ -369,9 +433,18 @@ class HeadlessTracker(
      * refused ([TradingKeyPushResult.AccountChanged]), and so is one DMarket refuses or that could not be checked:
      * the held key and the binding stay. The first key heartbeats at once; a rotated one does not, its check was
      * that heartbeat. A key that replaced one with no account bound yet unbinds until its own heartbeat comes back.
+     *
+     * With [checked] the host has already checked the key with DMarket ([checkTradingApiKey]): it is held without
+     * that heartbeat, and reported as [KeyChange.REPLACED] (or [KeyChange.SAME]) whether or not a key was held: a key
+     * the host vouched for was not taken on a first sight. Which account it belongs to is the host's to have compared.
      */
-    suspend fun pushTradingApiKey(publicKey: String, secretKey: String): TradingKeyPushResult {
-        val push = key.push(publicKey, secretKey, ::checkKey)
+    suspend fun pushTradingApiKey(publicKey: String, secretKey: String, checked: Boolean = false): TradingKeyPushResult {
+        val pushed = if (checked) key.push(publicKey, secretKey) else key.push(publicKey, secretKey, ::checkKey)
+        val push = if (checked && pushed is TradingKeyPushResult.Held && pushed.change == KeyChange.FIRST) {
+            pushed.copy(change = KeyChange.REPLACED)
+        } else {
+            pushed
+        }
         if (push is TradingKeyPushResult.Held) {
             when (push.change) {
                 KeyChange.FIRST -> nudge()
@@ -459,9 +532,18 @@ class HeadlessTracker(
      * once as [LifecycleEvent.SteamProxyMissing], and the push that holds one ends it
      * ([LifecycleEvent.SteamProxyRecovered]).
      */
-    suspend fun pushSteamToken(accessToken: String, proxy: SteamProxyUpdate = SteamProxyUpdate.Keep): SteamPushResult {
+    suspend fun pushSteamToken(accessToken: String, proxy: SteamProxyUpdate = SteamProxyUpdate.Keep): SteamPushResult =
+        steamPushed(proxy) { steam.push(accessToken, proxy) }
+
+    /**
+     * Replaces the proxy of the held Steam token, keeping the token; the proxy rules of [pushSteamToken]. With no token
+     * held it answers [SteamPushResult.Invalid] and changes nothing.
+     */
+    suspend fun pushSteamProxy(proxy: SteamProxyUpdate): SteamPushResult = steamPushed(proxy) { steam.pushProxy(proxy) }
+
+    private suspend fun steamPushed(proxy: SteamProxyUpdate, push: suspend () -> SteamPushResult): SteamPushResult {
         if (proxy is SteamProxyUpdate.Use && platform.steamHttpEngine == null) return SteamPushResult.Invalid(PROXY_UNSUPPORTED)
-        val push = steam.push(accessToken, proxy)
+        val push = push()
         // What went out on the old route stops now: a direct call in flight must not follow a redirect past a first proxy.
         if (push is SteamPushResult.Held && push.proxyChanged) steamRoute.proxyMoved()
         reportProxyMissing()
@@ -487,6 +569,10 @@ class HeadlessTracker(
             steamProxyUnreachableSince = steamRoute.unreachableSince,
             steamProxyHeld = steamRoute.proxy != null,
             steamProxyRequired = steamRoute.proxyRequired,
+            cycleStartedAt = loop.cycleInFlightSince,
+            lastCycleEndedAt = loop.lastCycleEndedAt,
+            // Before [start] there is no driver, so no cycle is due.
+            nextCycleDueAt = nextCycleDueAt.takeIf { firstCycleNotBefore != null },
         )
     }
 
@@ -536,18 +622,19 @@ class HeadlessTracker(
 
         /** Every call, for the 429s that quiet the tracker ([rateLimited]) and the answers that end a streak. */
         private suspend fun <T> watched(call: suspend () -> T): T = try {
-            call().also { answered() }
+            (if (rateGuard != null) rateGuard.guarded(call) else call()).also { answered() }
         } catch (e: RateLimitedException) {
             rateLimited(e.retryAfterSeconds)
             throw e
         }
     }
 
-    /** A push changed what the tracker can do: heartbeat now instead of at the next scheduled wake. */
+    /** A push changed what the tracker can do: heartbeat now instead of at the next scheduled wake, once started and past the first-cycle slot. */
     private fun nudge() {
         scope.launch {
             loop.forceHeartbeatNow()
-            cycle()
+            // Before [start] the push only marks the first cycle due: [start] runs it at its slot, never during the push.
+            if (firstCycleNotBefore != null) cycle()
         }
     }
 
@@ -560,8 +647,8 @@ class HeadlessTracker(
         val community = tunables.steamEndpoints.communityBaseUrl
         val adapter = Cs2GameAdapter(tunables.game)
         val sessionId = steamSessionId
-        val creator = if (steamWrites) HeaderSessionSteamOfferCreator(steamHttp, sessionId, community, adapter) else RefusedOfferWrites
-        val canceller = if (steamWrites) HeaderSessionSteamOfferCanceller(steamHttp, sessionId, community) else RefusedOfferWrites
+        val creator = SwitchedOfferCreator(HeaderSessionSteamOfferCreator(steamHttp, sessionId, community, adapter)) { writesSteam }
+        val canceller = SwitchedOfferCanceller(HeaderSessionSteamOfferCanceller(steamHttp, sessionId, community)) { writesSteam }
         return TradeTrackerCore(GameRegistry.v1(tunables.game)).createLoop(
             config = LoopConfig(
                 clientVersion = TradeTrackerCore.VERSION,
@@ -573,6 +660,7 @@ class HeadlessTracker(
                 foregroundMinTokenLifetime = MIN_FOREGROUND_TOKEN_LIFETIME,
                 heartbeatWithoutCredential = true,
                 steamWrites = steamWrites,
+                steamWritesSwitch = { writesSteam },
                 reportUnsentCreates = false,
                 unansweredCreateGrace = UNANSWERED_CREATE_GRACE,
                 checkFailedCancels = true,
@@ -617,6 +705,8 @@ class HeadlessTracker(
             eventObserver = observer,
             notifications = KtorSteamNotificationReader(steamHttp, tunables.steamEndpoints),
             random = random,
+            proofScheduler = proofScheduler,
+            reportScope = proofScope,
         )
     }
 
@@ -643,10 +733,10 @@ class HeadlessTracker(
         val IDLE_RECHECK: Duration = 30.seconds
 
         /**
-         * How far this host's clock may be off DMarket's before it is reported. The gateway accepts a signature made
-         * within two minutes of its own clock; this leaves room for the reply's own transit.
+         * How far this host's clock may be off DMarket's before it is reported: the window inside which the gateway
+         * accepts a signature, so a clock past it is the reason every signature is refused.
          */
-        val MAX_CLOCK_SKEW: Duration = 60.seconds
+        val MAX_CLOCK_SKEW: Duration = 120.seconds
 
         /**
          * How long after a create Steam did not answer its offer may still be missing from the sent offers before
@@ -668,13 +758,25 @@ class HeadlessTracker(
 
         private const val KEY_REFUSED = "DMarket refused the key"
         private const val KEY_ACCOUNT_NOT_LINKED = "the key's DMarket account has no Steam account linked"
-        private const val CLOCK_SKEWED = "DMarket refused its signature, and this host's clock is off DMarket's by more than a minute"
+        private const val CLOCK_SKEWED = "DMarket refused its signature, and this host's clock is off DMarket's by more than two minutes"
         private const val PROXY_UNSUPPORTED = "this host cannot send Steam traffic through a proxy"
         private const val HTTP_FORBIDDEN = 403
     }
 }
 
-/** The offer writers of a tracker built without Steam writes. The loop never calls them; if it did, nothing is sent. */
+/** The creator while Steam writes are on, the refusing one while they are off: read at each call. */
+private class SwitchedOfferCreator(private val writer: SteamOfferCreator, private val on: () -> Boolean) : SteamOfferCreator {
+    override suspend fun createOffer(credential: SteamCredential, draft: TradeDraft): CreateOfferResult =
+        if (on()) writer.createOffer(credential, draft) else RefusedOfferWrites.createOffer(credential, draft)
+}
+
+/** The canceller while Steam writes are on, the refusing one while they are off: read at each call. */
+private class SwitchedOfferCanceller(private val writer: SteamOfferCanceller, private val on: () -> Boolean) : SteamOfferCanceller {
+    override suspend fun cancelOffer(credential: SteamCredential, offerId: OfferId): CancelOfferResult =
+        if (on()) writer.cancelOffer(credential, offerId) else RefusedOfferWrites.cancelOffer(credential, offerId)
+}
+
+/** The offer writers while Steam writes are off: the loop never calls them; if it did, nothing is sent. */
 private object RefusedOfferWrites : SteamOfferCreator, SteamOfferCanceller {
     private const val REFUSED = "offer writes are disabled on this client"
 

@@ -4,7 +4,6 @@ import com.dmarket.p2p.tracker.config.NotaryConfig
 import com.dmarket.p2p.tracker.config.TrackerConfig
 import com.dmarket.p2p.tracker.model.LifecycleEvent
 import com.dmarket.p2p.tracker.model.toWireJson
-import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.port.host.EventObserver
 import kotlin.time.Instant
@@ -22,10 +21,14 @@ internal class HeadlessOptions(
     val notaryUrl: String,
     val onEvent: ((String) -> Unit)?,
     val nowMs: (() -> Double)?,
-    val prover: ProverOptions?,
     val onProofOutcome: ((dynamic) -> Unit)?,
-    val onProverLine: ((String, String) -> Unit)?,
     val requireSteamProxy: Boolean = false,
+    /** The prover pool's handle, as given; the facade looks it up. `null`: the tracker makes no proof. */
+    val proverPool: Any? = null,
+    val accountLabel: String = DEFAULT_ACCOUNT_LABEL,
+    val startDelayMs: Long = 0,
+    /** The process's rate guard's handle, as given; the facade looks it up. */
+    val rateGuard: Any? = null,
 ) {
     /** The host's clock hook, or `null` for the system clock. */
     fun clock(): Clock? = nowMs?.let { now ->
@@ -34,10 +37,13 @@ internal class HeadlessOptions(
         }
     }
 
-    /** Each event as its wire JSON, to the host's callback; `null` without one. */
-    fun eventObserver(): EventObserver? = onEvent?.let { callback ->
+    /** Each event as its wire JSON, with this tracker's [label] as its `accountLabel`, to the host's callback; `null` without one. */
+    fun eventObserver(label: String): EventObserver? = onEvent?.let { callback ->
         object : EventObserver {
-            override suspend fun onEvent(event: LifecycleEvent) = callback(event.toWireJson())
+            // The label is of `A-Za-z0-9._-` only: it needs no escaping. Every event's JSON is one object.
+            override suspend fun onEvent(event: LifecycleEvent) = callback(
+                event.toWireJson().removeSuffix("}") + ",\"accountLabel\":\"$label\"}",
+            )
         }
     }
 
@@ -49,14 +55,24 @@ internal class HeadlessOptions(
             "notaryUrl",
             "onEvent",
             "nowMs",
-            "prover",
             "onProofOutcome",
-            "onProverLine",
             "requireSteamProxy",
+            "proverPool",
+            "accountLabel",
+            "startDelayMs",
+            "rateGuard",
         )
+
+        /** The options that moved to `createProverPool`: refused by name, with where they went. */
+        private val MOVED = listOf("prover", "onProverLine")
+
+        /** What a tracker's `accountLabel` is when unset. */
+        const val DEFAULT_ACCOUNT_LABEL = "default"
+        private val ACCOUNT_LABEL = Regex("^[A-Za-z0-9._-]{1,64}$")
 
         fun parse(options: dynamic): HeadlessOptions {
             require(jsTypeOf(options) == "object" && options != null) { "options must be an object" }
+            MOVED.firstOrNull { options[it] !== undefined }?.let { throw IllegalArgumentException("$it moved to createProverPool") }
             refuseUnknown(options, KNOWN, prefix = "")
 
             val dataDir = options.dataDir
@@ -68,27 +84,29 @@ internal class HeadlessOptions(
             val steamWrites = optional<Boolean>(options.steamWrites, "steamWrites", "boolean") ?: true
             val onEvent = optional<(String) -> Unit>(options.onEvent, "onEvent", "function")
             val nowMs = optional<() -> Double>(options.nowMs, "nowMs", "function")
-            val proverOption: dynamic = optional<dynamic>(options.prover, "prover", "object")
-            val prover = if (proverOption != null) ProverOptions.parse(proverOption) else null
             val onProofOutcome = optional<(dynamic) -> Unit>(options.onProofOutcome, "onProofOutcome", "function")
-            val onProverLine = optional<(String, String) -> Unit>(options.onProverLine, "onProverLine", "function")
             val requireSteamProxy = optional<Boolean>(options.requireSteamProxy, "requireSteamProxy", "boolean") ?: false
-            // In proxy issuance the notary dials Steam itself, never through the account's proxy: no proof could run.
-            require(!requireSteamProxy || prover == null || prover.mode != IssuanceMode.PROXY) {
-                "requireSteamProxy needs prover.mode mpc: in proxy mode Steam is not reached through the Steam proxy"
+            val proverPool = optional<Any>(options.proverPool, "proverPool", "object")
+            val accountLabel = optional<String>(options.accountLabel, "accountLabel", "string") ?: DEFAULT_ACCOUNT_LABEL
+            require(ACCOUNT_LABEL.matches(accountLabel)) { "accountLabel must be 1 to 64 of A-Z a-z 0-9 . _ -" }
+            val startDelayMs = optional<Double>(options.startDelayMs, "startDelayMs", "number") ?: 0.0
+            require(js("Number.isSafeInteger")(startDelayMs) as Boolean && startDelayMs >= 0) {
+                "startDelayMs must be a non-negative whole number"
             }
+            val rateGuard = optional<Any>(options.rateGuard, "rateGuard", "object")
             return HeadlessOptions(
                 dataDir,
                 baseUrl,
                 steamWrites,
-                // A prover's notary is the one every upgrade is signed for: the two cannot differ.
-                prover?.notaryUrl ?: notaryUrl,
+                notaryUrl,
                 onEvent,
                 nowMs,
-                prover,
                 onProofOutcome,
-                onProverLine,
                 requireSteamProxy,
+                proverPool,
+                accountLabel,
+                startDelayMs.toLong(),
+                rateGuard,
             )
         }
 

@@ -28,6 +28,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.js.Promise
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -45,8 +46,14 @@ class SteamProxyTransportTest {
     private val sockets = mutableListOf<dynamic>()
     private val clients = mutableListOf<HttpClient>()
 
+    @BeforeTest
+    fun allowLoopbackProxies() {
+        allowLoopbackSteamProxy = true
+    }
+
     @AfterTest
     fun closeAll() {
+        allowLoopbackSteamProxy = false
         clients.forEach { it.close() }
         proxies.forEach { it.close() }
         servers.forEach { it.close() }
@@ -145,14 +152,10 @@ class SteamProxyTransportTest {
             val hangingUpPort = (hangingUp.address().port as Number).toInt()
 
             val cases = listOf(
-                Triple("http://trader:s3cret-pass@127.0.0.1:$closed", 10_000, "could not connect to the proxy: ECONNREFUSED"),
-                Triple(
-                    "http://trader:s3cret-pass@127.0.0.1:$hangingUpPort",
-                    10_000,
-                    "the proxy closed the connection before the tunnel opened",
-                ),
-                Triple(refusing.url, 10_000, "the proxy answered CONNECT with HTTP 407"),
-                Triple("http://trader:s3cret-pass@127.0.0.1:$silentPort", 200, "no answer from the proxy within 200 ms"),
+                Triple("http://trader:s3cret-pass@127.0.0.1:$closed", 10_000, STEAM_PROXY_UNREACHABLE_MESSAGE),
+                Triple("http://trader:s3cret-pass@127.0.0.1:$hangingUpPort", 10_000, STEAM_PROXY_UNREACHABLE_MESSAGE),
+                Triple(refusing.url, 10_000, STEAM_PROXY_UNREACHABLE_MESSAGE),
+                Triple("http://trader:s3cret-pass@127.0.0.1:$silentPort", 200, STEAM_PROXY_UNREACHABLE_MESSAGE),
             )
             for ((url, timeout, detail) in cases) {
                 val error: dynamic = runCatching {
@@ -214,10 +217,10 @@ class SteamProxyTransportTest {
             val failure = assertFailsWith<SteamProxyUnreachableException> { client(route).get("${steam.base}/tradeoffer/new/send") }
 
             assertEquals(0, steam.seen.size, "no request reached Steam around the proxy")
-            assertEquals("could not connect to the proxy: ECONNREFUSED", failure.detail)
+            assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, failure.detail)
             assertNamesNoProxy(failure.stackTraceToString(), ":$closed")
             assertTrue(route.isUnreachable)
-            assertEquals("could not connect to the proxy: ECONNREFUSED", route.detail)
+            assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, route.detail)
         }
     }
 
@@ -230,7 +233,7 @@ class SteamProxyTransportTest {
 
             val failure = assertFailsWith<SteamProxyUnreachableException> { client(route).get("${steam.base}/x") }
 
-            assertEquals("the proxy answered CONNECT with HTTP 502", failure.detail)
+            assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, failure.detail)
             assertEquals(0, steam.seen.size)
             assertEquals(1, refusing.connects.size)
         }
@@ -411,9 +414,9 @@ class SteamProxyTransportTest {
 
                 assertTrue(failed)
                 assertEquals(0, target.accepted(), "nothing dialled the target around the proxy")
-                assertEquals("could not connect to the proxy: ECONNREFUSED", record.proxyError)
+                assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, record.proxyError)
                 val failure = ProofFailures.classify(targetError = record.targetError, proxyError = record.proxyError, message = "io error")
-                assertEquals(ProofFailure.ProxyUnreachable("could not connect to the proxy: ECONNREFUSED"), failure)
+                assertEquals(ProofFailure.ProxyUnreachable(STEAM_PROXY_UNREACHABLE_MESSAGE), failure)
                 assertNamesNoProxy(failure.toString() + record.targetError, ":$closed")
             }
         }

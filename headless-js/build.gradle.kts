@@ -92,6 +92,14 @@ val headlessDistUnderTest = tasks.register<Sync>("headlessDistUnderTest") {
 // the test bundle is an ES module, which has no __dirname to find them from.
 tasks.named<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>("jsNodeTest") {
     inputs.files(headlessDistUnderTest).withPropertyName("headlessDistribution")
+    // The Node the tests run on is an input too: a run on another Node release must not reuse this one's result. Read
+    // lazily, so a version an init script sets after this file is evaluated is the one recorded.
+    inputs.property(
+        "nodeVersion",
+        project.extensions
+            .getByName<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsEnvSpec>("kotlinNodeJsSpec")
+            .version,
+    )
     environment("HEADLESS_DIST_DIR", headlessDistUnderTest.get().destinationDir.absolutePath)
     environment("HEADLESS_TEST_RESOURCES", layout.projectDirectory.dir("src/jsTest/resources").asFile.absolutePath)
 }

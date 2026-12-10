@@ -18,6 +18,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -144,6 +145,17 @@ class HostedNotaryProverTest {
 
         prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 30.minutes))
         assertEquals(1, host.proofs.size)
+    }
+
+    @Test
+    fun the_token_check_goes_with_the_proof_so_a_host_asks_it_again_when_it_grants_a_slot() = runTest {
+        val host = RecordingHost()
+        prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes))
+        val refuseAtGrant = assertNotNull(host.proofs.single().refuseAtGrant)
+
+        assertEquals(null, refuseAtGrant())
+        clock.advance(2.minutes)
+        assertEquals(ProofFailure.NotStarted(PROOF_TOKEN_EXPIRING_REASON), refuseAtGrant(), "the wait for a slot used the token's life up")
     }
 
     @Test

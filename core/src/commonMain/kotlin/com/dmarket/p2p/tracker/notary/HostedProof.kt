@@ -19,6 +19,9 @@ import kotlinx.serialization.Serializable
  * @property steamProxyRequired whether the account may not reach Steam directly (the host's `requireSteamProxy`, or a
  *   proxy held once): a host that finds no [steamProxy] then starts nothing, and its prover's Steam leg is only ever
  *   a tunnel it can verify.
+ * @property refuseAtGrant asked by a host when it is about to start the proof, after any wait for a slot: a non-`null`
+ *   answer is the failure the proof ends with, and nothing is started. A request can wait minutes for a slot, so what
+ *   was true when it was made (a Steam token's life left) is checked then, not before the wait. `null`: no check.
  */
 class HostedProofRequest(
     val request: NotaryProofRequest,
@@ -26,6 +29,7 @@ class HostedProofRequest(
     val steamSessionId: String,
     val steamProxy: SteamProxy? = null,
     val steamProxyRequired: Boolean = false,
+    val refuseAtGrant: (() -> ProofFailure?)? = null,
 ) {
     override fun toString(): String = "HostedProofRequest(request=$request, steamAccessToken=<redacted>, steamSessionId=<redacted>, " +
         "steamProxy=${steamProxy?.let { "<redacted>" }}, steamProxyRequired=$steamProxyRequired)"
@@ -187,6 +191,10 @@ enum class KillCause(val wireName: String) {
      */
     @SerialName("proxy_pinned")
     PROXY_PINNED("cut when a Steam proxy was first pushed"),
+
+    /** Its tracker was stopped (or its account removed) while it was proving: the host killed it on purpose. */
+    @SerialName("cancelled")
+    CANCELLED("cancelled"),
 }
 
 /** A hosted proof failed; [failure] says how. The message is [ProofFailure.summary], which carries no credential. */

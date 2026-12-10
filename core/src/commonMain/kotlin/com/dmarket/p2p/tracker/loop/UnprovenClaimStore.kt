@@ -7,8 +7,6 @@ import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
 import com.dmarket.p2p.tracker.port.host.DeviceKeyValueStore
 import com.dmarket.p2p.tracker.wire.TrackerJson
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -52,8 +50,8 @@ private data class StoredUnprovenClaim(val dealId: String, val source: String, v
 private fun ProofIntent.toStored() = StoredUnprovenClaim(dealId.value, source.wireName, steamStatusCode)
 
 /**
- * The **only** [UnprovenClaimStore] implementation, shared by every target: an in-memory set guarded by one
- * [Mutex] and written through to a [DeviceKeyValueStore], mirroring [PersistedDealWriteClaimStore].
+ * The **only** [UnprovenClaimStore] implementation, shared by every target: an in-memory set guarded by a
+ * [ReportLock] and written through to a [DeviceKeyValueStore], mirroring [PersistedDealWriteClaimStore].
  *
  * Storage failures never propagate, and the direction of that degradation is the deliberate part: a claim
  * that lives only in memory still suppresses the repeat inside this process, and losing durability costs at
@@ -64,30 +62,30 @@ private fun ProofIntent.toStored() = StoredUnprovenClaim(dealId.value, source.wi
 class PersistedUnprovenClaimStore(
     private val storage: DeviceKeyValueStore = InMemoryDeviceKeyValueStore(),
     private val storageKey: String = DeviceVaultKeys.UNPROVEN_CLAIMS,
+    private val reportLock: ReportLock = ReportLock(),
 ) : UnprovenClaimStore {
     private val serializer = ListSerializer(StoredUnprovenClaim.serializer())
-    private val mutex = Mutex()
     private val claimed = mutableSetOf<ProofIntent>()
 
     /** Set once the persisted rows have been folded in, so the (single) restore happens lazily on first use. */
     private var restored = false
 
-    override suspend fun load(): Set<ProofIntent> = mutex.withLock {
+    override suspend fun load(): Set<ProofIntent> = reportLock.withReportLock {
         restore()
         claimed.toSet()
     }
 
-    override suspend fun claim(intent: ProofIntent) = mutex.withLock {
+    override suspend fun claim(intent: ProofIntent) = reportLock.withReportLock {
         restore()
         if (claimed.add(intent)) persist()
     }
 
-    override suspend fun release(intents: Set<ProofIntent>) = mutex.withLock {
+    override suspend fun release(intents: Set<ProofIntent>) = reportLock.withReportLock {
         restore()
         if (claimed.removeAll(intents)) persist()
     }
 
-    /** Folds the persisted rows into the in-memory set once. Call inside [mutex]. */
+    /** Folds the persisted rows into the in-memory set once. Call inside [reportLock]. */
     private suspend fun restore() {
         if (restored) return
         restored = true
@@ -96,7 +94,7 @@ class PersistedUnprovenClaimStore(
         claimed += stored.mapNotNull { it.toDomain() }
     }
 
-    /** Best-effort write-through. Call inside [mutex]. */
+    /** Best-effort write-through. Call inside [reportLock]. */
     private suspend fun persist() {
         val json = TrackerJson.encodeToString(serializer, claimed.map { it.toStored() })
         runCatching { storage.set(storageKey, json) }

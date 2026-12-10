@@ -269,6 +269,11 @@ fun LifecycleEvent.toWireJson(): String = buildJsonObject {
             put("dealId", event.dealId)
             put("source", event.source)
         }
+        is LifecycleEvent.ProofFailing -> {
+            put("event", "ProofFailing")
+            put("dealId", event.dealId)
+            put("deadlineMs", event.deadlineMs)
+        }
         is LifecycleEvent.RateLimited -> {
             put("event", "RateLimited")
             put("surface", event.surface)

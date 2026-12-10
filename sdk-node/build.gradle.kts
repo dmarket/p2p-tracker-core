@@ -46,3 +46,57 @@ kotlin {
         }
     }
 }
+
+// A Node.js process only. The shared convention adds a browser target for :core's extension distribution, and its
+// webpack bundle of this executable cannot resolve the `node:` imports of the headless library's `undici`.
+tasks
+    .matching {
+        it.name in
+            setOf(
+                "jsBrowserProductionWebpack",
+                "jsBrowserDevelopmentWebpack",
+                "jsBrowserDistribution",
+                "jsBrowserDevelopmentExecutableDistribution",
+            )
+    }.configureEach { enabled = false }
+
+// The production executable laid out the way an installer lays it out: the bundle in one directory and its `ws`
+// dependency in the `node_modules` next to it. A confined prover child test runs this very file, so the grant the
+// pool works out for a CommonJS executable is exercised against the real thing.
+val proverChildLayout =
+    tasks.register<Sync>("proverChildLayout") {
+        dependsOn("jsProductionExecutableCompileSync", ":kotlinNpmInstall")
+        from(layout.buildDirectory.dir("compileSync/js/main/productionExecutable/kotlin")) { into("app") }
+        from(rootProject.layout.buildDirectory.dir("js/node_modules/ws")) { into("node_modules/ws") }
+        into(layout.buildDirectory.dir("prover-child-layout"))
+    }
+
+tasks.named<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>("jsNodeTest") {
+    dependsOn(proverChildLayout, ":headless-js:headlessDistUnderTest")
+    // The tests read both trees from disk, so a change to either must rerun them rather than reuse a stale result.
+    inputs
+        .dir(rootProject.layout.buildDirectory.dir("js/headless-dist-under-test"))
+        .withPropertyName("headlessDistUnderTest")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs
+        .files(proverChildLayout)
+        .withPropertyName("proverChildLayout")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    // The Node the tests run on is an input too: a run on another Node release must not reuse this one's result. Read
+    // lazily, so a version an init script sets after this file is evaluated is the one recorded.
+    inputs.property(
+        "nodeVersion",
+        project.extensions
+            .getByName<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsEnvSpec>("kotlinNodeJsSpec")
+            .version,
+    )
+    // The prover's `pkg/` and `transport/`: the confined child opens its notary connection only after loading them.
+    environment("SDK_NODE_PROVER_ASSETS", rootProject.layout.buildDirectory.dir("js/headless-dist-under-test").get().asFile.absolutePath)
+    environment(
+        "SDK_NODE_EXECUTABLE",
+        layout.buildDirectory
+            .file("prover-child-layout/app/dmarket-p2p-tracker-core-sdk-node.js")
+            .get()
+            .asFile.absolutePath,
+    )
+}

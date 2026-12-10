@@ -39,6 +39,8 @@ import kotlin.time.Duration.Companion.seconds
  *   `cancel_offer` is dropped unreported (its lease lapses to a device that writes), and
  *   [TradeTrackerLoop.awaitDirectiveOutcome] answers with that refusal. For a client whose account only buys. `true`
  *   by default.
+ * @param steamWritesSwitch When set, read at every directive instead of [steamWrites]: a host that switches Steam writes on
+ *   a running loop. `null` (the default) keeps [steamWrites] for the loop's life.
  * @param reportUnsentCreates When `false`, a `create_offer` that never reached Steam is not reported `FAILED`: one
  *   refused by the account or the buyer-role guard, or deferred (the token, a cooldown, a stopped chain — even with
  *   `SteamWriteConfig.reportThrottledWrites` on). The backend reads `FAILED` as the seller failing to deliver, and
@@ -90,7 +92,11 @@ import kotlin.time.Duration.Companion.seconds
  *   for another account before the start sends nothing to Steam on the first cycle either. The heartbeat's value
  *   replaces it once one comes back. `null` (web, headless): the first cycle waits for the heartbeat, as before.
  * @param leaseTtl How long this device's lease on a directive lasts when the backend does not say
- *   (`leaseDuration`): the backend's `DefaultLeaseTTL`, 2 min. Read only by a loop given a lease clock (mobile).
+ *   (`leaseDuration`): the backend's `DefaultLeaseTTL`, 2 min. The lease fence reads it only on a loop given a lease
+ *   clock (mobile). Every loop, headless included, reads it in two more places: the sent-offer read before every
+ *   create (`time_historical_cutoff`) reaches back one lease TTL from the lease's start (from now on a loop without a
+ *   lease clock), this one when the directive carries none; and the window that settles handled-directive ids left
+ *   from before a restart is counted in it (three of the longest lease served, never shorter than this).
  * @param leaseRenewBefore With less than this left of a directive's lease, the loop heartbeats before the Steam write,
  *   and writes only if that heartbeat leaves at least this much. 30 s by default.
  * @param persistRefusedProofs The refused-proof latch is kept in the progress store, so a process started after the
@@ -118,5 +124,9 @@ data class LoopConfig(
     val hostLinkedSteamId: SteamId? = null,
     val leaseTtl: Duration = 2.minutes,
     val leaseRenewBefore: Duration = 30.seconds,
+    val steamWritesSwitch: (() -> Boolean)? = null,
     val persistRefusedProofs: Boolean = false,
-)
+) {
+    /** Whether Steam writes are on right now: [steamWritesSwitch] when the host can flip it on a running loop, else [steamWrites]. */
+    val writesSteam: Boolean get() = steamWritesSwitch?.invoke() ?: steamWrites
+}

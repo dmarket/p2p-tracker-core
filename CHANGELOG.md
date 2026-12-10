@@ -14,6 +14,38 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [2.0.0-beta] - 2026-12-10
+
+### Added
+
+- Headless: `createProverPool`, `closeProverPool` and `proverPoolState` run one prover pool for the whole process, its requests ordered by deal deadline (DMA-1083).
+- Headless: `createHeadlessTracker({accountLabel})` names a tracker in the pool's state, events and lines; a label must be unique per pool, and a tracker's `notaryUrl` must equal the pool's (DMA-1083).
+- Headless: `createHeadlessTracker({startDelayMs})` and `start(handle, {startDelayMs})` delay a tracker's first cycle (DMA-1083).
+- Headless: `setSteamWrites(handle, enabled)` turns a running tracker's Steam writes on or off (DMA-1083).
+- Headless: `checkTradingApiKey` checks a DMarket trading key without holding it, and `pushTradingApiKey` holds a key checked that way with `options.checked` (DMA-1083).
+- Headless: `pushSteamProxy(handle, proxy)` replaces a tracker's Steam proxy and keeps its token (DMA-1083).
+- Headless: `createRateGuard`, `rateGuardState` and `createHeadlessTracker({rateGuard})` share one rate guard that keeps `answers + inFlight` at 40 or less (DMA-1083).
+- Headless: the events `ProofQueued`, `ProofStarted`, `ProofFailing` and `ProofCancelled` report the pool's requests, and `TrackerState` gains `accountLabel`, `cycleStartedAtMs`, `lastCycleEndedAtMs`, `nextCycleDueAtMs` and `proofs` (DMA-1083, DMA-1196).
+- Headless: each release that is not a snapshot, beta releases included, is attested keyless with cosign, and its GitHub Release carries the bundle and the verify command (README, "Verify the headless package") (DMA-1083).
+
+### Changed
+
+- **BREAKING (headless): `createHeadlessTracker` no longer takes `prover` or `onProverLine`, and passing `prover` throws `"prover moved to createProverPool"` (DMA-1083).** Build the pool with `createProverPool` and hand it to every tracker as `proverPool`; its `size` replaces `maxConcurrency`.
+- **BREAKING (headless): proofs run off the cycle: a cycle hands each proof to the pool and returns, and a finished proof is reported by its own coroutine (DMA-1083).**
+- **BREAKING (headless): `stop` also cancels the tracker's proofs in the pool, which report `prover_killed` with the new kill cause `cancelled` (DMA-1083).**
+- **BREAKING (headless): no request of the library uses a process-wide proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NODE_USE_ENV_PROXY` or a global dispatcher) (DMA-1083).** The per-account Proxy pin of 1.1.0-beta is replaced by the host's `steam.proxyRequired` setting, applied to every tracker as `requireSteamProxy`.
+- Headless: a proof's Steam leg goes only through its own tracker's proxy, and a proxy on a loopback, link-local or cloud metadata address is refused as `STEAM_PROXY_UNREACHABLE` (DMA-1083, DMA-1257).
+- Headless: the prover child runs with file reads limited to the package, `assetsDir` and each runtime dependency's package root, no writes and no child processes, and with network access on a Node with a network permission scope (DMA-1257, DMA-1267).
+- Headless: a notary `401` on one account's upgrade holds back only that account's proofs (30 s, doubling to 5 minutes) until one of its proofs comes back or its key changes (DMA-1083).
+- Headless: the pool spaces each account's notary upgrades at least 2.1 s apart, within DMarket's limit of 3 a second and 30 a minute, and a `429` holds back only that account (DMA-1083).
+- Headless: `maxClockSkewMs()` returns 120 000 (two minutes, was 60 000), and `clockSkewed`, the `CLOCK_SKEWED` push refusal and sdk-node's `CLOCK_SKEW` use that threshold (DMA-1263).
+- Headless: no cycle runs before `start`, whatever is pushed; `cycle(handle)` runs one cycle now before `start` and waits for the first-cycle slot after it (DMA-1263).
+- Headless: a prover process the library killed itself (after an `error`, on `stop`, on a cancel, or for its closed IPC channel) backs nothing off, and one killed for its closed channel fails as `prover_killed` with cause `exited` (DMA-1258, DMA-1288).
+
+### Fixed
+
+- Headless: the journal keeps no reported codes of a deal a day after it left tracking, and a handled directive id stored before a restart goes once its window of about three directive lease TTLs (6 minutes by default) has passed since the first heartbeat after the restart, per instance (DMA-1083, DMA-1259, DMA-1268, DMA-1283).
+
 ## [1.6.1-beta] - 2026-12-10
 
 ### Changed
@@ -733,7 +765,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...HEAD
+[2.0.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0-beta
 [1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
 [1.5.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.4.0-beta...v1.5.0-beta

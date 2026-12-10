@@ -174,4 +174,17 @@ class ProverBackoffTest {
         backoff.proxyRecovered()
         assertNull(backoff.blocked(T0), "the new proxy's first recovery lifts its wait")
     }
+
+    @Test
+    fun a_killed_prover_holds_the_pool_back_and_a_proof_clears_it() {
+        val backoff = ProverBackoff()
+        backoff.proverKilled(ProofFailure.ProverKilled(KillCause.OUT_OF_MEMORY), T0)
+
+        assertNotNull(backoff.blocked(T0 + 29.seconds))
+        assertNull(backoff.blocked(T0 + 30.seconds))
+        backoff.proverKilled(ProofFailure.ProverKilled(KillCause.OUT_OF_MEMORY), T0 + 30.seconds)
+        assertNotNull(backoff.blocked(T0 + 89.seconds), "a second kill in a row waits twice as long")
+        backoff.succeeded()
+        assertNull(backoff.blocked(T0 + 30.seconds))
+    }
 }

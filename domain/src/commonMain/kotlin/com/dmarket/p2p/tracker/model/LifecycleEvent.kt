@@ -478,6 +478,13 @@ sealed interface LifecycleEvent {
     data class ProofDeferred(val dealId: String, val source: String) : LifecycleEvent
 
     /**
+     * A deal's proof keeps failing and its request is still held: retries go on until [deadlineMs], the deal's
+     * `TrackedDeal.deadline` in epoch milliseconds (`null` when it has none). The cycle does not ask again while the
+     * deal is tracked. The account's health shows the proof failing.
+     */
+    data class ProofFailing(val dealId: String, val deadlineMs: Long?) : LifecycleEvent
+
+    /**
      * A 429: [surface] `marketplace` (DMarket) or `steam`, [retryAfterSeconds] its `Retry-After` when sent. The
      * cycle carries on without the refused call, as before.
      */

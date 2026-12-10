@@ -3,6 +3,9 @@ package com.dmarket.p2p.headless
 import com.dmarket.p2p.headless.node.LoopbackProxy
 import com.dmarket.p2p.headless.node.LoopbackServer
 import com.dmarket.p2p.headless.node.tempDir
+import com.dmarket.p2p.headless.proxy.STEAM_PROXY_UNREACHABLE_MESSAGE
+import com.dmarket.p2p.headless.proxy.allowLoopbackSteamProxy
+import com.dmarket.p2p.headless.proxy.directFetchHook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
 import kotlinx.coroutines.delay
@@ -10,6 +13,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -28,8 +32,14 @@ class SteamProxyFacadeTest {
     private val servers = mutableListOf<LoopbackServer>()
     private val handles = mutableListOf<Any>()
 
+    @BeforeTest
+    fun allowLoopbackProxies() {
+        allowLoopbackSteamProxy = true
+    }
+
     @AfterTest
     fun closeAll() {
+        allowLoopbackSteamProxy = false
         handles.forEach { runCatching { stop(it) } }
         proxies.forEach { it.close() }
         servers.forEach { it.close() }
@@ -115,7 +125,7 @@ class SteamProxyFacadeTest {
         )
         val unreachable = host.named("SteamProxyUnreachable").single()
         assertEquals(listOf("deal-1"), (unreachable.dealIds as Array<String>).toList())
-        assertEquals("could not connect to the proxy: ECONNREFUSED", unreachable.detail)
+        assertEquals(STEAM_PROXY_UNREACHABLE_MESSAGE, unreachable.detail)
         val state = trackerState(handle)
         assertEquals(true, state.steamProxyUnreachable)
         assertEquals(T0.toEpochMilliseconds().toDouble(), state.steamProxyUnreachableSinceMs)
@@ -166,6 +176,7 @@ class SteamProxyFacadeTest {
 
             pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
             pushSteamToken(handle, steamToken(), proxyOption(proxy.url)).await()
+            start(handle)
             withTimeout(10.seconds) { while (proxy.connects.isEmpty()) delay(20.milliseconds) }
 
             assertTrue(dmarket.seen.any { it.url.endsWith("/p2p/ext/heartbeat") }, "the heartbeat reached DMarket directly")
@@ -204,12 +215,10 @@ class SteamProxyFacadeTest {
 
     @Test
     fun with_require_steam_proxy_no_token_is_held_without_one_and_steam_never_goes_direct() = runTest {
-        val global: dynamic = js("globalThis")
-        val realFetch = global.fetch
         val directFetches = mutableListOf<String>()
-        global.fetch = { input: dynamic, init: dynamic ->
-            directFetches += input.toString()
-            realFetch(input, init)
+        directFetchHook = { input, init, send ->
+            directFetches += input
+            send(input, init)
         }
         try {
             val host = TestHost().apply { backend.heartbeatBody = createLease }
@@ -240,12 +249,12 @@ class SteamProxyFacadeTest {
             assertEquals(steamProxyLockedCode(), cleared.asDynamic().code as String?, cleared?.message)
             withContext(Dispatchers.Default) { cycle(handle).await() }
             assertTrue(proxy.connects.size > tunnelled, "the refused null left the proxy in place")
-            assertEquals(emptyList(), directFetches, "the global fetch was never called")
+            assertEquals(emptyList(), directFetches, "nothing was sent directly")
             assertTrue(host.backend.steamRequests().isEmpty())
             assertEquals(1, host.named("SteamProxyMissing").size)
             assertNoProxyIn(host.events, "s3cret", "trader")
         } finally {
-            global.fetch = realFetch
+            directFetchHook = null
         }
     }
 
@@ -279,8 +288,98 @@ class SteamProxyFacadeTest {
 
         val proxyIssuance = TestHost().options(tempDir())
         proxyIssuance.requireSteamProxy = true
-        proxyIssuance.prover = js("({mode: 'proxy'})")
+        val proxyPool = createProverPoolForTest(js("({mode: 'proxy'})"), fakeProverPackage("prove"))
+        proxyIssuance.proverPool = proxyPool
         val refused = runCatching { createHeadlessTracker(proxyIssuance) }.exceptionOrNull()?.message.orEmpty()
-        assertTrue("requireSteamProxy needs prover.mode mpc" in refused, refused)
+        closeProverPool(proxyPool).await()
+        assertTrue("requireSteamProxy needs a prover pool in mode mpc" in refused, refused)
+    }
+
+    @Test
+    fun push_steam_proxy_replaces_the_held_proxy_keeping_the_held_token_and_sends_no_second_token() = runTest {
+        val host = TestHost().apply { backend.heartbeatBody = createLease }
+        val old = refusingProxy("old", "old-pass")
+        val replacement = refusingProxy("new", "new-pass")
+        val handle = host.proxiedTracker()
+        ready(handle, old.url)
+        val steamId = trackerState(handle).steamTokenSteamId
+        assertTrue(steamId != null, "a token is held")
+        val oldTunnelled = old.connects.size
+
+        val result = pushSteamProxy(handle, replacement.url).await()
+
+        assertEquals("held", result.type)
+        assertEquals(steamId, trackerState(handle).steamTokenSteamId, "the held token is kept")
+        assertEquals(listOf<Any?>("set", true), proxyState(handle))
+        withContext(Dispatchers.Default) { cycle(handle).await() }
+        assertTrue(replacement.connects.isNotEmpty(), "the next Steam call goes through the new proxy")
+        assertTrue(replacement.connects.all { it.second == basic("new", "new-pass") }, "${replacement.connects}")
+        assertEquals(oldTunnelled, old.connects.size, "nothing more goes through the old proxy")
+        assertTrue(host.backend.steamRequests().isEmpty(), "nothing went around the proxy")
+        assertNoProxyIn(listOf(JSON.stringify(result), JSON.stringify(trackerState(handle))) + host.events, "new-pass", "new:", "old-pass")
+    }
+
+    @Test
+    fun push_steam_proxy_refuses_each_bad_value_coded_without_quoting_it_and_changes_nothing() = runTest {
+        val host = TestHost().apply { backend.heartbeatBody = createLease }
+        val proxy = refusingProxy("trader", "s3cret-pass")
+        val handle = host.proxiedTracker()
+        ready(handle, proxy.url)
+        val before = proxy.connects.size
+
+        val invalid = listOf<dynamic>("socks5://trader:s3cret-pass@203.0.113.7:1080", "http://trader:s3cret-pass@203.0.113.7", 3128)
+        for (bad in invalid) {
+            val failure = runCatching { pushSteamProxy(handle, bad).await() }.exceptionOrNull()
+            assertEquals(steamProxyInvalidCode(), failure.asDynamic().code as String?, failure?.message)
+            assertTrue(js("(function (e) { return e instanceof Error; })")(failure) as Boolean)
+            assertNoProxyIn(listOf(failure?.message.orEmpty()), "s3cret", "trader", "203.0.113.7")
+        }
+        val locked = runCatching { pushSteamProxy(handle, null).await() }.exceptionOrNull()
+        assertEquals(steamProxyLockedCode(), locked.asDynamic().code as String?, locked?.message)
+        assertEquals(listOf<Any?>("set", true), proxyState(handle))
+        withContext(Dispatchers.Default) { cycle(handle).await() }
+        assertTrue(proxy.connects.size > before, "the held proxy is still the one in use")
+    }
+
+    @Test
+    fun push_steam_proxy_with_require_steam_proxy_refuses_null_coded_required() = runTest {
+        val host = TestHost()
+        val options = host.options(tempDir())
+        options.requireSteamProxy = true
+        val handle = createHeadlessTrackerForTest(options, host.backend.engine, idleScope(), realSteam = true).also { handles += it }
+        val proxy = refusingProxy("trader", "s3cret-pass")
+        pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
+        assertEquals("held", pushSteamToken(handle, steamToken(), proxyOption(proxy.url)).await().type)
+
+        val refused = runCatching { pushSteamProxy(handle, null).await() }.exceptionOrNull()
+        assertEquals(steamProxyLockedCode(), refused.asDynamic().code as String?, refused?.message)
+        assertEquals(listOf<Any?>("set", true), proxyState(handle))
+    }
+
+    @Test
+    fun push_steam_proxy_with_no_token_held_resolves_invalid_and_changes_nothing() = runTest {
+        val host = TestHost()
+        val handle = host.proxiedTracker()
+        pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
+        val proxy = refusingProxy("trader", "s3cret-pass")
+
+        val result = pushSteamProxy(handle, proxy.url).await()
+
+        assertEquals("invalid", result.type)
+        assertEquals("no Steam token held", result.reason as String)
+        assertEquals(null, trackerState(handle).steamTokenSteamId)
+        assertEquals(listOf<Any?>("none", false), proxyState(handle))
+        assertNoProxyIn(listOf(JSON.stringify(result)), "s3cret", "trader")
+    }
+
+    @Test
+    fun push_steam_proxy_on_a_stopped_tracker_is_refused_like_every_call() = runTest {
+        val host = TestHost()
+        val handle = host.proxiedTracker()
+        stop(handle).await()
+
+        val failure = runCatching { pushSteamProxy(handle, "http://203.0.113.7:3128").await() }.exceptionOrNull()
+
+        assertEquals("tracker stopped", failure?.message)
     }
 }

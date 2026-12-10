@@ -3252,6 +3252,57 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_proof_required_deal_missing_from_one_heartbeat_is_neither_reported_nor_proven_again_when_it_comes_back() = runTest {
+        // One 200 heartbeat whose active tracking lacks a deal (the backend sends no `last_offer_code` to re-seed it)
+        // must not cost that deal a repeated report and a second notary session when it is back on the next one.
+        val clock = FakeClock()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val deal = tracked("d1", "offer-A", proofRequired = true)
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal), ttlSeconds = 60))
+        val l = loop(marketplace = mp, reader = reader, clock = clock)
+        l.runOnce()
+        assertEquals(1, mp.proofsSubmitted.size)
+        assertEquals(1, mp.tradeStatusReports.size)
+
+        mp.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal), ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+
+        assertEquals(1, mp.proofsSubmitted.size, "the deal's transition was proven once and is not proven again")
+        assertEquals(1, mp.tradeStatusReports.size, "nor reported again")
+    }
+
+    @Test
+    fun a_deal_absent_past_the_grace_leaves_the_reported_journal() = runTest {
+        val clock = FakeClock()
+        val progress = InMemoryTrackerProgressStore()
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-A") to 7))
+        val mp = FakeMarketplaceClient(
+            heartbeatResponse = HeartbeatResponse(activeTracking = listOf(tracked("d1", "offer-A")), ttlSeconds = 60),
+        )
+        val l = loop(marketplace = mp, reader = reader, clock = clock, progress = progress)
+        l.runOnce()
+        assertEquals(setOf(DealId("d1")), progress.loadReported().keys)
+
+        mp.heartbeatResponse = HeartbeatResponse(ttlSeconds = 60)
+        clock.advance(60.seconds)
+        l.forceHeartbeatNow()
+        l.runOnce()
+        assertEquals(setOf(DealId("d1")), progress.loadReported().keys, "kept through the grace")
+
+        clock.advance(TradeTrackerLoop.REPORTED_ABSENCE_GRACE)
+        l.forceHeartbeatNow()
+        l.runOnce()
+        assertTrue(progress.loadReported().isEmpty(), "dropped once absent for the whole grace")
+    }
+
+    @Test
     fun a_new_offer_under_the_same_deal_id_closing_on_the_same_code_is_proven_again() = runTest {
         // DMA-1299: the same buyer and listing get the same deal id. Offer A was declined and proven, the deal left
         // tracking, and offer B of the "new" deal was declined before this device first saw it. Keyed by deal only,
@@ -4008,6 +4059,39 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun upgrades_refused_429_for_the_accounts_rate_do_not_arm_the_breaker() = runTest {
+        // Kong's notary-wss row refuses an account's upgrades past 3 a second or 30 a minute with 429. The notary was
+        // never reached and the prover did nothing: past `countedFailureMinMs` (a fresh prover's boot), only the
+        // rate carve-out keeps them from parking every deal of the account.
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.UpgradeRefused(429))
+            onProve = { clock.advance(2.seconds) }
+        }
+        val events = RecordingEventObserver()
+
+        threeProofLoop(notary, clock, events = events).runOnce()
+
+        assertEquals(3, notary.proven.size, "429s must not park the deals behind them")
+        assertTrue(parkedSuppressions(events).isEmpty(), "nothing should have been parked")
+    }
+
+    @Test
+    fun slow_upgrade_refusals_other_than_429_still_arm_the_breaker() = runTest {
+        // The carve-out is the rate's alone: a 503 from a busy notary still counts.
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.UpgradeRefused(503))
+            onProve = { clock.advance(2.seconds) }
+        }
+        val events = RecordingEventObserver()
+
+        threeProofLoop(notary, clock, events = events).runOnce()
+
+        assertTrue(notary.proven.size < 3, "a busy notary's refusals park the deals behind them")
+    }
+
+    @Test
     fun proofs_cut_because_the_first_steam_proxy_was_pushed_do_not_arm_the_breaker() = runTest {
         // Headless: a proof running without a proxy when the account's first one is pushed is killed so its Steam leg
         // never goes direct. Not the prover's fault, and it must run again at once through the proxy.
@@ -4021,6 +4105,26 @@ class TradeTrackerLoopTest {
         threeProofLoop(notary, clock, events = events).runOnce()
 
         assertEquals(3, notary.proven.size, "proxy cuts must not park the deals behind them")
+        assertTrue(parkedSuppressions(events).isEmpty(), "nothing should have been parked")
+    }
+
+    @Test
+    fun a_proof_that_never_started_after_a_long_wait_does_not_arm_the_breaker() = runTest {
+        // The request waited for a slot (or the notary backoff) and ended without a grant: refused at the grant, or
+        // dropped when the pool closed. The wait is not the prover's own run, so it never counts (P13).
+        val clock = FakeClock()
+        val notary = FakeNotaryProver().apply {
+            proveThrows = HostedProofException(ProofFailure.NotStarted("the proof request was cancelled"))
+            onProve = { clock.advance(10.minutes) }
+        }
+        val events = RecordingEventObserver()
+
+        // The cadence outlasts the wait, so it is the breaker alone that could skip the deals behind the first.
+        val marketplace = threeProofDeals().apply { heartbeatResponse = heartbeatResponse.copy(ttlSeconds = 3600) }
+
+        threeProofLoop(notary, clock, events = events, marketplace = marketplace).runOnce()
+
+        assertEquals(3, notary.proven.size, "waiting must not park the deals behind it")
         assertTrue(parkedSuppressions(events).isEmpty(), "nothing should have been parked")
     }
 
@@ -6887,6 +6991,45 @@ class TradeTrackerLoopTest {
         val event = observer.events.filterIsInstance<LifecycleEvent.CreateUnanswered>().single()
         assertEquals("deal-1" to "dir-1", event.dealId to event.directiveId)
         assertTrue(observer.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().isEmpty())
+    }
+
+    @Test
+    fun a_held_unanswered_create_keeps_a_cacheless_worker_on_the_poll_cadence_not_the_far_heartbeat() = runTest {
+        // `nextCycleDueAtMs` (T6) is this wake: a held create is a third heartbeat trigger (16f4bda), so a worker with
+        // no tracking list must come back for it on the poll cadence, not idle to a heartbeat an hour away.
+        suspend fun respawnedWake(creator: FakeSteamOfferCreator): Pair<Duration, Duration> {
+            val clock = FakeClock()
+            val claims = PersistedDealWriteClaimStore()
+            val loopState = InMemoryLoopStateStore()
+            val mp = createLease(createDirective()).apply { heartbeatResponse = heartbeatResponse.copy(ttlSeconds = 3600) }
+            fun worker(credential: Boolean) = loop(
+                marketplace = mp,
+                creator = creator,
+                claims = claims,
+                loopState = loopState,
+                clock = clock,
+                credential = credential,
+                directivesEnabled = true,
+                unansweredCreateGrace = 2.minutes,
+            )
+            worker(credential = true).runOnce()
+            // Past the expedited window the create armed, so the poll class is the active-offer baseline.
+            clock.advance(6.minutes)
+
+            // The next worker has no tracking list, its restored heartbeat is ~an hour away, and its cycle cannot
+            // heartbeat (no Steam session), so nothing in it gives it a list.
+            val respawned = worker(credential = false)
+            respawned.runOnce()
+            val untilHeartbeat = checkNotNull(loopState.nextHeartbeatAt()) - clock.now()
+            return respawned.nextWakeDelay() to untilHeartbeat
+        }
+
+        val (held, heldHeartbeat) = respawnedWake(FakeSteamOfferCreator(result = unanswered))
+        assertTrue(heldHeartbeat > 30.minutes, "the heartbeat is far away: $heldHeartbeat")
+        assertEquals(3.minutes, held, "a held create wakes on the active-offer poll, not the heartbeat $heldHeartbeat away")
+
+        val (settled, settledHeartbeat) = respawnedWake(FakeSteamOfferCreator())
+        assertEquals(settledHeartbeat, settled, "with nothing held a cache-less worker idles to its heartbeat")
     }
 
     @Test

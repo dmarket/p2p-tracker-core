@@ -1,5 +1,5 @@
-// A tracker with a prover, from the installed package: the child script and the prover's files are found from the
-// package itself, and a directory without them is refused when the tracker is built.
+// A tracker on a prover pool, from the installed package: the child script and the prover's files are found from the
+// package itself, and a directory without them is refused when the pool is built.
 import * as headless from '@dmarket/p2p-tracker-headless';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
@@ -13,16 +13,19 @@ setTimeout(() => {
 
 const temp = (name) => mkdtempSync(path.join(os.tmpdir(), `headless-smoke-${name}-`));
 
-const tracker = headless.createHeadlessTracker({ dataDir: temp('data'), prover: {} });
+const pool = headless.createProverPool({ size: 2 });
+assert.equal(headless.proverPoolState(pool).size, 2);
+const tracker = headless.createHeadlessTracker({ dataDir: temp('data'), proverPool: pool, accountLabel: 'smoke' });
 const state = headless.trackerState(tracker);
 assert.equal(state.hasTradingApiKey, false);
 assert.deepEqual(state.trackedDealIds, []);
 assert.deepEqual(state.dealDeadlines, {});
 await headless.stop(tracker);
+headless.setSteamWrites(tracker, false);
+await headless.closeProverPool(pool);
+assert.throws(() => headless.proverPoolState(pool), /unknown prover pool/);
+assert.throws(() => headless.createHeadlessTracker({ dataDir: temp('data'), prover: {} }), /prover moved to createProverPool/);
 
-assert.throws(
-  () => headless.createHeadlessTracker({ dataDir: temp('data'), prover: { assetsDir: temp('empty') } }),
-  /prover files not found/,
-);
+assert.throws(() => headless.createProverPool({ assetsDir: temp('empty') }), /prover files not found/);
 
 console.log('tracker: ok (default prover files found; an empty assetsDir refused)');

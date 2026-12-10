@@ -33,7 +33,7 @@ sealed class HttpCallFailureException(message: String) : RuntimeException(messag
 /**
  * A non-2xx reply. [redactedUrl] has been through [NetworkRedaction.redactUrl]; the message never carries
  * a body. [errorBody] is `null` unless the request opted in via [captureErrorBody], and is redacted and
- * capped when present. [serverDate] is the reply's `Date` header, as sent.
+ * capped when present. [serverDate] and [contentType] are the reply's `Date` and `Content-Type` headers, as sent.
  */
 class HttpStatusException internal constructor(
     val statusCode: Int,
@@ -42,6 +42,7 @@ class HttpStatusException internal constructor(
     val retryAfterSeconds: Long?,
     val errorBody: String?,
     val serverDate: String? = null,
+    val contentType: String? = null,
 ) : HttpCallFailureException("HTTP $statusCode on $method $redactedUrl")
 
 /**
@@ -139,6 +140,7 @@ fun HttpClientConfig<*>.sanitizeHttpFailures(
                     )
                 },
                 serverDate = response.headers[HttpHeaders.Date],
+                contentType = response.headers[HttpHeaders.ContentType],
             )
         }
         handleResponseExceptionWithRequest { cause, request ->
@@ -158,6 +160,7 @@ fun HttpClientConfig<*>.sanitizeHttpFailures(
                     retryAfterSeconds = cause.response.headers[HttpHeaders.RetryAfter]?.toLongOrNull(),
                     errorBody = null,
                     serverDate = cause.response.headers[HttpHeaders.Date],
+                    contentType = cause.response.headers[HttpHeaders.ContentType],
                 )
                 else -> {
                     val detail = cause.transportCause() ?: return@handleResponseExceptionWithRequest
