@@ -41,7 +41,7 @@ class ProofDemandRaceTest {
 
         override fun cancel(dealId: DealId) = Unit
 
-        override fun withdraw(session: ProofSession) = Unit
+        override fun withdraw(dealId: DealId, session: ProofSession) = Unit
     }
 
     /** The journal as it stood when the cycle read it, with a hook that runs right after, as a verdict landing would. */

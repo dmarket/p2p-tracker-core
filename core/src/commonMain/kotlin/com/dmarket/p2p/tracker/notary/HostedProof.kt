@@ -86,6 +86,15 @@ sealed interface HostedProofOutcome {
  * Every text here is safe to log: it comes from the prover, the notary or Steam, and carries no credential. A
  * host should still pass it through its log redaction, as for any text from the other side of a wire.
  */
+/**
+ * [ProofFailure.NotStarted]'s reason for a request its own scheduler withdrew as the slot was granted
+ * ([HostedProofRequest.refuseAtGrant]): a decision of the loop, not a failure, so it is reported as neither.
+ */
+const val PROOF_WITHDRAWN_REASON: String = "withdrawn: the deal's latest watch no longer admits this proof's axis"
+
+/** Whether this ends a request its scheduler withdrew ([PROOF_WITHDRAWN_REASON]): there is no failure to report. */
+fun ProofFailure.isWithdrawal(): Boolean = this is ProofFailure.NotStarted && reason == PROOF_WITHDRAWN_REASON
+
 @Serializable
 sealed interface ProofFailure {
     /** One line for logs and for the loop's `ProofFailed` event. */

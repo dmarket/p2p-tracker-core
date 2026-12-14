@@ -14,8 +14,15 @@ import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.model.steam.SteamCredential
 import com.dmarket.p2p.tracker.model.steam.SteamTransfer
+import com.dmarket.p2p.tracker.notary.HostedProofException
+import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProvenReadBinding
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import com.dmarket.p2p.tracker.port.host.EventObserver
+import com.dmarket.p2p.tracker.port.notary.NotaryProver
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeCredentialVault
 import com.dmarket.p2p.tracker.support.FakeDeviceIdStore
@@ -57,7 +64,7 @@ class ProofOffCycleTest {
 
         val withdrawn = mutableListOf<ProofSession>()
 
-        override fun withdraw(session: ProofSession) {
+        override fun withdraw(dealId: DealId, session: ProofSession) {
             withdrawn += session
         }
 
@@ -91,7 +98,7 @@ class ProofOffCycleTest {
         progress: TrackerProgressStore = InMemoryTrackerProgressStore(),
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
         steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
-        notary: FakeNotaryProver = FakeNotaryProver(),
+        notary: NotaryProver = FakeNotaryProver(),
     ) = TradeTrackerLoop(
         config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
         marketplace = marketplace,
@@ -284,13 +291,32 @@ class ProofOffCycleTest {
         assertEquals(2, held.requests.size, "the history request stands: it is not asked again, nor left an orphan")
 
         // A slot granted to the withdrawn request anyway is refused before any prover starts.
-        assertEquals("the deal's latest watch no longer admits a proof on this axis", offer.session.refuseAtGrant())
+        assertEquals(ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON), offer.session.refuseAtGrant())
         assertFailsWith<RuntimeException> { offer.session.prove() }
         assertNull(history.session.refuseAtGrant(), "the admitted axis is granted its slot")
         history.session.onOutcome(ProofOutcome.Proved(history.session.prove()))
         advanceUntilIdle()
         assertEquals(1, mp.proofsSubmitted.size, "the history proof goes; the offer one never ran")
         assertEquals(1, notary.proven.size)
+    }
+
+    @Test
+    fun a_proof_its_scheduler_withdrew_at_grant_is_no_failure() = runTest {
+        val clock = FakeClock()
+        val held = HeldScheduler()
+        val events = RecordingEventObserver()
+        // The host refused the request as its slot was granted, as the pool does when the session asks it to.
+        val withdrawing = object : NotaryProver {
+            override val maxConcurrency = 1
+
+            override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission =
+                throw HostedProofException(ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON))
+        }
+        loop(marketplace(deal()), held, backgroundScope, clock, events = events, notary = withdrawing).runOnce()
+
+        assertFailsWith<RuntimeException> { held.requests.single().session.prove() }
+        advanceUntilIdle()
+        assertTrue(events.events.none { it is LifecycleEvent.ProofFailed }, "a withdrawal is no proof failure: ${events.events}")
     }
 
     @Test

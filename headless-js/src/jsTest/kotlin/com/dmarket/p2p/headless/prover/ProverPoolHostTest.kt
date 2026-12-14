@@ -7,11 +7,14 @@ import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeProcess
 import com.dmarket.p2p.headless.node.tempDir
 import com.dmarket.p2p.headless.steamToken
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
+import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.notary.HostedProofOutcome
 import com.dmarket.p2p.tracker.notary.HostedProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
+import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -178,6 +181,22 @@ class ProverPoolHostTest {
             assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { history.await() }, "the other axis is its own request")
         }
         assertEquals(listOf("mid-0", "deal-1"), order(), "only the history proof of deal-1 ran")
+    }
+
+    @Test
+    fun a_request_its_scheduler_withdraws_at_grant_starts_no_prover_and_reaches_the_host_as_no_failure() = runTest {
+        val pool = pool(size = 1)
+        val heard = mutableListOf<Pair<String, ProofFailure?>>()
+        val host = PooledProofHost(pool, "acct-a", onOutcome = { deal, failure -> heard += deal to failure })
+        val withdrawn = ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
+        val scheduled = ProofRequestContext(ProofRequestKind.Status, deadlineMs = 1_000, refuseAtGrant = { withdrawn })
+        val outcome = withContext(Dispatchers.Default + scheduled) {
+            withTimeout(10_000) { host.prove(proof("deal-1", refuseAtGrant = { scheduled.refuseAtGrant() }), upgrade) }
+        }
+
+        assertEquals(withdrawn, assertIs<HostedProofOutcome.Failed>(outcome).failure)
+        assertTrue(heard.isEmpty(), "the host's onProofOutcome hears no failure: $heard")
+        assertTrue(pids().isEmpty(), "no prover process was started")
     }
 
     @Test

@@ -6,6 +6,8 @@ import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.loop.ProofSession
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
+import com.dmarket.p2p.tracker.notary.ProofFailure
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -16,12 +18,12 @@ import kotlin.test.assertTrue
 
 /** The loop's proof port over the pool (T5): a request returns at once, and the proof is made and told off the caller. */
 class PoolProofSchedulerTest {
-    private class Session(private val refusal: String? = null, private val proving: suspend () -> ProofSubmission) : ProofSession {
+    private class Session(private val refusal: ProofFailure? = null, private val proving: suspend () -> ProofSubmission) : ProofSession {
         val outcomes = mutableListOf<ProofOutcome>()
 
         override suspend fun prove(): ProofSubmission = proving()
 
-        override fun refuseAtGrant(): String? = refusal
+        override fun refuseAtGrant(): ProofFailure? = refusal
 
         override fun onOutcome(outcome: ProofOutcome) {
             outcomes += outcome
@@ -71,7 +73,7 @@ class PoolProofSchedulerTest {
         scheduler.request(DealId("d1"), ProofRequestKind.HoldExpiry, deadlineMs = null, session = sibling)
         testScheduler.runCurrent()
 
-        scheduler.withdraw(withdrawn)
+        scheduler.withdraw(DealId("d1"), withdrawn)
         first.complete(proof)
         second.complete(proof)
         testScheduler.runCurrent()
@@ -82,8 +84,9 @@ class PoolProofSchedulerTest {
 
     @Test
     fun the_host_that_grants_the_slot_asks_the_session_through_the_request_context() = runTest {
-        val asked = CompletableDeferred<String?>()
-        val session = Session(refusal = "withdrawn") {
+        val asked = CompletableDeferred<ProofFailure?>()
+        val withdrawn = ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
+        val session = Session(refusal = withdrawn) {
             asked.complete(currentCoroutineContext()[ProofRequestContext]?.refuseAtGrant?.invoke())
             proof
         }
@@ -92,6 +95,6 @@ class PoolProofSchedulerTest {
         }).request(DealId("d1"), ProofRequestKind.Status, deadlineMs = null, session = session)
         testScheduler.runCurrent()
 
-        assertEquals("withdrawn", asked.await())
+        assertEquals(withdrawn, asked.await())
     }
 }

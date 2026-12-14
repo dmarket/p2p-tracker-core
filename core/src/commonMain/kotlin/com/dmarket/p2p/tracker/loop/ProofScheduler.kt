@@ -2,6 +2,8 @@ package com.dmarket.p2p.tracker.loop
 
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.isWithdrawal
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -47,10 +49,11 @@ interface ProofSession {
     fun onOutcome(outcome: ProofOutcome)
 
     /**
-     * Asked when the request is granted a slot, before its prover starts: a reason not to start it after all, or `null`.
-     * A refused request ends with no proof. Never suspends and never throws.
+     * Asked when the request is granted a slot, before its prover starts: why not to start it after all, or `null`. A
+     * refused request ends with no proof; a withdrawal ([isWithdrawal]) is reported as no failure. Never suspends and
+     * never throws.
      */
-    fun refuseAtGrant(): String? = null
+    fun refuseAtGrant(): ProofFailure? = null
 }
 
 /**
@@ -73,10 +76,14 @@ interface ProofScheduler {
     fun cancel(dealId: DealId)
 
     /**
-     * Drops [session]'s request alone, queued or running: the loop no longer wants it. A running proof is stopped and a
-     * late proof is never told through [ProofSession.onOutcome]. The deal's other requests are not touched.
+     * Drops [session]'s request of [dealId] alone, queued or running: the loop no longer wants it. A running proof is
+     * stopped and a late proof is never told through [ProofSession.onOutcome].
+     *
+     * By default it falls back to [cancel] of the whole deal, which a scheduler written before this method keeps: the
+     * deal's other requests then end too, and the loop asks again for those it still wants. Override it to drop the one
+     * request alone, as the pool's scheduler does.
      */
-    fun withdraw(session: ProofSession)
+    fun withdraw(dealId: DealId, session: ProofSession) = cancel(dealId)
 }
 
 /**
@@ -100,7 +107,7 @@ class ProofRequestContext(
     val onStarted: () -> Unit = {},
     val onFailing: () -> Unit = {},
     val onAttemptFailed: () -> Unit = {},
-    val refuseAtGrant: () -> String? = { null },
+    val refuseAtGrant: () -> ProofFailure? = { null },
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ProofRequestContext>
 }

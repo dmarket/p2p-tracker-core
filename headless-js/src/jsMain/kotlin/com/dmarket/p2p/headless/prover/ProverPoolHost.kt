@@ -9,6 +9,7 @@ import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.isWithdrawal
 import com.dmarket.p2p.tracker.port.host.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -585,7 +586,9 @@ class PooledProofHost(
             },
             onAttemptFailed = { request?.onAttemptFailed?.invoke() },
         )
-        onOutcome(dealId, (outcome as? HostedProofOutcome.Failed)?.failure)
+        val failure = (outcome as? HostedProofOutcome.Failed)?.failure
+        // A request its scheduler withdrew at grant is no failure: the host hears nothing of it.
+        if (failure?.isWithdrawal() != true) onOutcome(dealId, failure)
         return outcome
     }
 

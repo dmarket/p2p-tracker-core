@@ -10,6 +10,7 @@ import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.isWithdrawal
 import com.dmarket.p2p.tracker.port.host.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -112,7 +113,8 @@ class ForkedProofHost(
             return HostedProofOutcome.Failed(refused)
         }
         proof.refuseAtGrant?.invoke()?.let { refused ->
-            onOutcome(dealId, refused)
+            // A request its scheduler withdrew is no failure: the host hears nothing of it.
+            if (!refused.isWithdrawal()) onOutcome(dealId, refused)
             return HostedProofOutcome.Failed(refused)
         }
         val (child, id) = lock.withLock { (takeIdle() ?: fork()) to nextProofId++ }

@@ -95,8 +95,10 @@ import com.dmarket.p2p.tracker.notary.HostedProofException
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotarySessionCutException
 import com.dmarket.p2p.tracker.notary.OnlineBudgetLesson
+import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.notary.ProvenReadBinding
+import com.dmarket.p2p.tracker.notary.isWithdrawal
 import com.dmarket.p2p.tracker.policy.CadencePolicy
 import com.dmarket.p2p.tracker.policy.CreateChain
 import com.dmarket.p2p.tracker.policy.CreateChainPlanner
@@ -4365,26 +4367,30 @@ class TradeTrackerLoop(
         fun axisAdmitted(): Boolean = demanded || axisStillAdmitted(dealId, source)
 
         /** Leaves the loop and the scheduler, this request alone, and says why. */
-        suspend fun withdrawOffAxis() {
-            release()
-            proofScheduler?.withdraw(this)
-            suppressOffAxis()
+        fun withdrawOffAxis() {
+            endOffAxis()
+            proofScheduler?.withdraw(dealId, this)
         }
 
-        private suspend fun suppressOffAxis() = emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+        /**
+         * Ends this request for its axis, once: it leaves the loop and `ProofSuppressed` says why. Every place that finds
+         * the deal moved to the other axis goes through here; the scheduler's own end of it is the caller's.
+         */
+        private fun endOffAxis() {
+            if (!pending) return
+            release()
+            launchReport { emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED)) }
+        }
 
         /**
          * Asked by a scheduler as it grants this request a slot, before any prover starts: the latest heartbeat may have
          * moved the deal to the other axis while it waited. A refused request leaves the loop and is said here; the
          * scheduler ends it.
          */
-        override fun refuseAtGrant(): String? {
+        override fun refuseAtGrant(): ProofFailure? {
             if (axisAdmitted()) return null
-            if (pending) {
-                release()
-                launchReport { suppressOffAxis() }
-            }
-            return AXIS_NO_LONGER_WATCHED
+            endOffAxis()
+            return ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
         }
 
         override fun onAttemptFailed() {
@@ -4404,10 +4410,7 @@ class TradeTrackerLoop(
             // Checked again when the scheduler runs it, against the latest heartbeat. Only this request ends: the scheduler
             // hears the throw, and the deal's other requests stand.
             if (!axisAdmitted()) {
-                if (pending) {
-                    release()
-                    suppressOffAxis()
-                }
+                endOffAxis()
                 throw ProofNotMadeException(dealId)
             }
             startedAt = clock.now()
@@ -4439,7 +4442,7 @@ class TradeTrackerLoop(
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
             // And once more before the bytes go: the deal may have moved to the other axis while the proof ran.
             if (!axisAdmitted()) {
-                suppressOffAxis()
+                endOffAxis()
                 return
             }
             val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
@@ -4510,6 +4513,8 @@ class TradeTrackerLoop(
         val outcome = runCatching { notary.proveTransition(binding, source, credential) }
         if (spentNotarySession(outcome.exceptionOrNull())) onNotarySession?.invoke(binding.dealId)
         return outcome.getOrElse { failure ->
+            // Withdrawn by this loop as the slot was granted: said once, as ProofSuppressed, and no failure of any kind.
+            if ((failure as? HostedProofException)?.failure?.isWithdrawal() == true) return null
             // DMarket's 429 (the notary token's own call): the prover did its part and the notary is not at fault.
             if (failure is RateLimitedException) {
                 notaryThrottle.onResult(generated = true, now = now)

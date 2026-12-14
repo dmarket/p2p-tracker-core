@@ -166,7 +166,9 @@ class HostedNotaryProverTest {
         val host = RecordingHost()
         var wanted = true
         val scheduled =
-            ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = { if (wanted) null else "withdrawn" })
+            ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = {
+                if (wanted) null else ProofFailure.NotStarted("withdrawn")
+            })
         withContext(scheduled) { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes)) }
         val refuseAtGrant = assertNotNull(host.proofs.single().refuseAtGrant)
 

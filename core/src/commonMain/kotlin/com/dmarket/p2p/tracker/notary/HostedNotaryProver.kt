@@ -86,7 +86,7 @@ class HostedNotaryProver(
                 host.prove(
                     HostedProofRequest(request, credential.token, steamSessionId, proxy, proxyRequired, {
                         tokenExpiringFailure(credential)
-                            ?: scheduled?.refuseAtGrant?.invoke()?.let { ProofFailure.NotStarted(it) }
+                            ?: scheduled?.refuseAtGrant?.invoke()
                     }),
                     upgrade,
                 )
