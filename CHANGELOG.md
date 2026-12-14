@@ -14,6 +14,8 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [2.0.1-beta] - 2026-12-15
+
 ### Added
 
 - Headless (JS): `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another; the typings declare it as `TrackedDealRef[]` (DMA-1083).
@@ -782,7 +784,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.1-beta...HEAD
+[2.0.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...v2.0.1-beta
 [2.0.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0-beta
 [1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta
