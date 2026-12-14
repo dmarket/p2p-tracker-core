@@ -16,12 +16,12 @@ GitHub Release.
 
 ### Added
 
-- Headless: `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another.
+- Headless (JS): `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another; the typings declare it as `TrackedDealRef[]`.
+- Kotlin: `HeadlessTracker.trackedDeals()` returns the tracked deals as the backend named them, the source of the JS field. `HeadlessTrackerState` is unchanged.
 - `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s) on every path that drops one, and `DirectiveExecuted` of a `cancel_offer` refused for the buyer's role or another Steam account names it too, for the same reason.
 
 ### Changed
 
-- Kotlin API: `TrackedDealRef` names a deal record by a `TransactionId`; `TrackedDeal.transactionId` stays a `String`.
 - `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others; its default falls back to `cancel(dealId)`, so an existing implementer still compiles. `ProofSession` and `ProofRequestContext` gain `refuseAtGrant`, which a host asks as it grants a slot; a request withdrawn there ends as `ProofFailure.NotStarted` with `PROOF_WITHDRAWN_REASON` (`isWithdrawal()`), reported as no failure.
 
 ### Fixed

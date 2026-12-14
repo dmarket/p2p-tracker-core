@@ -2,6 +2,7 @@ package com.dmarket.p2p.headless
 
 import com.dmarket.p2p.tracker.credential.marketplace.TradingKeyPushResult
 import com.dmarket.p2p.tracker.credential.steam.SteamPushResult
+import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.runtime.HeadlessTrackerState
 import com.dmarket.p2p.tracker.runtime.TradingApiKeyCheck
 import kotlin.time.Instant
@@ -87,8 +88,11 @@ internal fun SteamPushResult.toJs(): dynamic {
     return o
 }
 
-/** The tracker's state without any secret. `dealDeadlines` maps each deal id to its deadline. */
-internal fun HeadlessTrackerState.toJs(): dynamic {
+/**
+ * The tracker's state without any secret. `dealDeadlines` maps each deal id to its deadline; `trackedDeals` names each
+ * tracked deal with its offer and deal record, `null` when unset, from [tracked].
+ */
+internal fun HeadlessTrackerState.toJs(tracked: List<TrackedDeal>): dynamic {
     val o = plainObject()
     o.hasTradingApiKey = hasTradingApiKey
     o.steamTokenSteamId = steamTokenSteamId?.value
@@ -96,11 +100,11 @@ internal fun HeadlessTrackerState.toJs(): dynamic {
     o.linkedSteamId = linkedSteamId?.value
     o.readySinceMs = readySince.epochMs()
     o.trackedDealIds = trackedDealIds.map { it.value }.toTypedArray()
-    o.trackedDeals = trackedDeals.map { deal ->
+    o.trackedDeals = tracked.map { deal ->
         val d = plainObject()
         d.dealId = deal.dealId.value
         d.steamOfferId = deal.steamOfferId?.value
-        d.transactionId = deal.transactionId?.value
+        d.transactionId = deal.transactionId
         d
     }.toTypedArray()
     o.clockOffsetMs = clockOffset?.inWholeMilliseconds?.toDouble()

@@ -441,7 +441,7 @@ private fun IllegalArgumentException.proxyInvalid(): IllegalArgumentException = 
 @JsExport
 fun trackerState(handle: Any): dynamic {
     val entry = entryOf(handle)
-    val o = entry.tracker.state().toJs()
+    val o = entry.tracker.state().toJs(entry.tracker.trackedDeals())
     o.accountLabel = entry.accountLabel
     // The pool's own view of this tracker's requests, as `proverPoolState` shows them; another tracker's are never here.
     o.proofs = entry.pool?.host?.requests().orEmpty().filter { it.accountLabel == entry.accountLabel }.map { it.toJs() }.toTypedArray()
