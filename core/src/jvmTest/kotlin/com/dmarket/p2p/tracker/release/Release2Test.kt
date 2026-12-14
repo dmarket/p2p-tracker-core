@@ -30,8 +30,8 @@ class Release2Test {
 
     @Test
     fun unreleased_is_turned_into_the_2_0_0_entry() {
-        val unreleased = section("Unreleased")
-        assertTrue(unreleased.lines().drop(1).all { it.isBlank() }, "[Unreleased] must be empty after the release")
+        // That [Unreleased] was empty held at the release only: the next version's entries go there now.
+        section("Unreleased")
         assertTrue(Regex("""## \[2\.0\.0-beta] - \d{4}-\d{2}-\d{2}""").containsMatchIn(changelog), "dated 2.0.0-beta heading")
         assertTrue(changelog.indexOf("## [2.0.0-beta]") < changelog.indexOf("## [1.6.1-beta]"), "2.0.0-beta sits above 1.6.1-beta")
     }
