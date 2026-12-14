@@ -18,7 +18,7 @@ GitHub Release.
 
 - Headless (JS): `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another; the typings declare it as `TrackedDealRef[]`.
 - Kotlin: `HeadlessTracker.trackedDeals()` returns the tracked deals as the backend named them, the source of the JS field. `HeadlessTrackerState` is unchanged.
-- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s) on every path that drops one, and `DirectiveExecuted` of a `cancel_offer` refused for the buyer's role or another Steam account names it too, for the same reason.
+- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s) on every path that drops one, `SteamWriteDeferred` of a `cancel_offer` carries it too, and `DirectiveExecuted` of a `cancel_offer` refused for the buyer's role or another Steam account names it, for the same reason (DMA-1083).
 
 ### Changed
 

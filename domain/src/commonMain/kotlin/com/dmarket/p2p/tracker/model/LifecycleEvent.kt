@@ -146,6 +146,8 @@ sealed interface LifecycleEvent {
         val reason: String,
         val dealId: String? = null,
         val retryAfterSeconds: Int? = null,
+        /** The Steam offer the write names (a `cancel_offer`'s), which tells one attempt of a reused deal id from another. */
+        val steamOfferId: String? = null,
     ) : LifecycleEvent
 
     /**

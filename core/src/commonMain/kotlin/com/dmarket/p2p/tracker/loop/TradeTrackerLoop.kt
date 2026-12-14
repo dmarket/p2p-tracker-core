@@ -1199,6 +1199,7 @@ class TradeTrackerLoop(
                 reason = reason,
                 dealId = directive.dealId?.value,
                 retryAfterSeconds = retryAfterSeconds,
+                steamOfferId = directive.steamOfferId?.value,
             ),
         )
     }
