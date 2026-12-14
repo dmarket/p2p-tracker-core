@@ -1029,7 +1029,7 @@ class TradeTrackerLoop(
         // A create that never reached Steam is not answered FAILED where that would fault the seller.
         val report = directive.action != DirectiveAction.CREATE_OFFER || config.reportUnsentCreates
         if (report) reportOutcome(directive.outcome(DirectiveStatus.FAILED, error = BUYER_ROLE_WRITE_ERROR))
-        emit(directive.dropped(BUYER_ROLE_WRITE_ERROR, namingDeal = false))
+        emit(directive.dropped(BUYER_ROLE_WRITE_ERROR))
         if (!report) return false
         emit(directive.executedFailed(BUYER_ROLE_WRITE_ERROR))
         return false
@@ -1151,22 +1151,16 @@ class TradeTrackerLoop(
         ),
     )
 
-    /** A leased offer write this client does not run, told with its deal. */
-    private suspend fun emitDropped(directive: Directive, reason: String) = emit(directive.dropped(reason))
-
     /**
-     * The [LifecycleEvent.DirectiveDropped] of this directive, the one way every path builds it: its offer always, its
-     * deal when [namingDeal] (the paths that predate the field keep their events as they were), and [kind] for a
-     * directive whose action this build does not know.
+     * The [LifecycleEvent.DirectiveDropped] of this directive, with its offer and without its deal, as the paths that
+     * predate the deal field build it; [kind] for a directive whose action this build does not know.
      */
-    private fun Directive.dropped(reason: String, namingDeal: Boolean = true, kind: String = action.wireName) =
-        LifecycleEvent.DirectiveDropped(
-            kind,
-            directiveId.value,
-            reason,
-            dealId = if (namingDeal) dealId?.value else null,
-            steamOfferId = steamOfferId?.value,
-        )
+    private fun Directive.dropped(reason: String, kind: String = action.wireName) =
+        LifecycleEvent.DirectiveDropped(kind, directiveId.value, reason, steamOfferId = steamOfferId?.value)
+
+    /** A leased offer write this client does not run, as [dropped] with its deal. */
+    private fun Directive.droppedForDeal(reason: String) =
+        LifecycleEvent.DirectiveDropped(action.wireName, directiveId.value, reason, dealId?.value, steamOfferId?.value)
 
     /** The FAILED [LifecycleEvent.DirectiveExecuted] of a write this directive never sent, with its deal and offer. */
     private fun Directive.executedFailed(error: String) = LifecycleEvent.DirectiveExecuted(
@@ -2128,7 +2122,7 @@ class TradeTrackerLoop(
             val plan = DirectivePlanner.plan(heartbeat, progress.loadHandledDirectives())
             resendHandledOutcomes(plan.alreadyHandled)
             val reason = if (config.writesSteam) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
-            (plan.creates + plan.cancels).forEach { emitDropped(it, reason) }
+            (plan.creates + plan.cancels).forEach { emit(it.droppedForDeal(reason)) }
         }
         return TickOutcome(watching = heartbeat.activeTracking.size)
     }
@@ -2516,7 +2510,7 @@ class TradeTrackerLoop(
      */
     private suspend fun announceDirectiveGate(heartbeat: HeartbeatResponse): Int {
         heartbeat.directives.forEach {
-            emit(it.dropped("directive execution is disabled on this client", namingDeal = false))
+            emit(it.dropped("directive execution is disabled on this client"))
         }
         return 0
     }
@@ -2528,11 +2522,11 @@ class TradeTrackerLoop(
         resendHandledOutcomes(plan.alreadyHandled)
         // Surface every directive this client refuses, then answer for the ones that are answerable.
         plan.dropped.forEach {
-            emit(it.directive.dropped(it.reason, namingDeal = false))
+            emit(it.directive.dropped(it.reason))
         }
         plan.unsupported.forEach {
             // The backend's own token, not our UNKNOWN placeholder — see DirectiveDropped.kind.
-            emit(it.dropped(UNSUPPORTED_ACTION_REASON, namingDeal = false, kind = it.rawAction ?: it.action.wireName))
+            emit(it.dropped(UNSUPPORTED_ACTION_REASON, kind = it.rawAction ?: it.action.wireName))
         }
         // ABOVE the executability gate on purpose: a heartbeat that leases nothing but refusals is
         // exactly the case this reporting exists for, and returning first would leave those leases held
@@ -2542,7 +2536,7 @@ class TradeTrackerLoop(
 
         var done = 0
         if (!config.writesSteam) {
-            (plan.creates + plan.cancels).forEach { emitDropped(it, OFFER_WRITES_DISABLED) }
+            (plan.creates + plan.cancels).forEach { emit(it.droppedForDeal(OFFER_WRITES_DISABLED)) }
             plan.creates.forEach { resolveCreateWaiter(it, CreateOfferResult.Failed(OFFER_WRITES_DISABLED)) }
             plan.inventoryScans.forEach { if (runInventory(it, credential)) done++ }
             return done
@@ -2625,7 +2619,7 @@ class TradeTrackerLoop(
         val (closed, open) = held.partition { (claim, unanswered) -> UnansweredCreateCheck.isClosed(claim, unanswered, now, ttl) }
         closed.forEach { (claim, _) ->
             claims.replace(claim, claim.copy(unanswered = null))
-            emitDropped(Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId), UNANSWERED_CREATE_UNSETTLED)
+            emit(Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId).droppedForDeal(UNANSWERED_CREATE_UNSETTLED))
         }
         if (open.isEmpty()) return null
         val read = runCatching { readOffers(credential) }.getOrElse {
@@ -2644,7 +2638,7 @@ class TradeTrackerLoop(
                     // seller failed: the claim goes, nothing is reported, and the lease lapses to the next serve.
                     if (!config.reportUnsentCreates && leaseClock != null) {
                         val directive = Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId)
-                        if (claims.replace(claim, null)) emitDropped(directive, UNANSWERED_CREATE_ABSENT)
+                        if (claims.replace(claim, null)) emit(directive.droppedForDeal(UNANSWERED_CREATE_ABSENT))
                         continue
                     }
                     CreateOfferResult.Failed(UNANSWERED_CREATE_ABSENT)
@@ -3102,7 +3096,7 @@ class TradeTrackerLoop(
                 CreateOfferResult.AccountMismatch(linkedSteamId ?: credential.subjectSteamId, credential.subjectSteamId),
             )
             if (!config.reportUnsentCreates) {
-                emit(directive.dropped(ACCOUNT_MISMATCH_ERROR, namingDeal = false))
+                emit(directive.dropped(ACCOUNT_MISMATCH_ERROR))
                 return WriteAttempt(stopChain = true, reason = ACCOUNT_MISMATCH_ERROR)
             }
             emit(directive.executedFailed(ACCOUNT_MISMATCH_ERROR))
@@ -3147,13 +3141,13 @@ class TradeTrackerLoop(
             // Checked past the claim guard, so a create this device already made is still restated above. The claim
             // is released: nothing was written, and the backend re-leases the create once the pause is lifted.
             if (createsPaused) {
-                emitDropped(directive, CREATES_PAUSED_DROP_REASON)
+                emit(directive.droppedForDeal(CREATES_PAUSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.CreatesPaused)
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
             // Last before the POST. The rest of the chain was leased with this create, so it stops here too.
             if (!leaseAllowsWrite(directive, credential)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = LEASE_LAPSED_DROP_REASON) to ClaimEnd.Released
             }
@@ -3169,14 +3163,14 @@ class TradeTrackerLoop(
                     resolveCreateWaiter(directive, notSent)
                     return@withDealClaim WriteAttempt(stopChain = true, reason = notSent.reason, notSent = notSent) to ClaimEnd.Released
                 }
-                emitDropped(directive, BIND_READ_FAILED_DROP_REASON)
+                emit(directive.droppedForDeal(BIND_READ_FAILED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(BIND_READ_FAILED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = BIND_READ_FAILED_DROP_REASON) to ClaimEnd.Released
             }
             // The read may have waited for another chain's and taken a refresh: check the lease again before the POST,
             // with no renewal now. A bound offer writes nothing to Steam, so it needs no lease left.
             if (bound == null && !leaseStillAllowsWrite(directive)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = LEASE_LAPSED_DROP_REASON) to ClaimEnd.Released
             }
@@ -3282,7 +3276,7 @@ class TradeTrackerLoop(
             },
         ) {
             if (!leaseAllowsWrite(directive, credential)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
             // Steam's own (redacted) refusal travels with the FAILED outcome, exactly as it does on the
@@ -3318,7 +3312,7 @@ class TradeTrackerLoop(
             if (decision !is CancelDecision.Report) {
                 // Whether the write landed is unknown and the read did not tell: report nothing, keep nothing, and let
                 // the lease lapse. A `failed` would be an instruction to cancel again on the strength of nothing.
-                emitDropped(directive, CANCEL_UNANSWERED_UNREAD)
+                emit(directive.droppedForDeal(CANCEL_UNANSWERED_UNREAD))
                 checked?.let { emit(it) }
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
