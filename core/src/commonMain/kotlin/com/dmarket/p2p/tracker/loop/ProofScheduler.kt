@@ -45,6 +45,12 @@ interface ProofSession {
 
     /** Hears how the request ended or stands; never suspends and never throws. */
     fun onOutcome(outcome: ProofOutcome)
+
+    /**
+     * Asked when the request is granted a slot, before its prover starts: a reason not to start it after all, or `null`.
+     * A refused request ends with no proof. Never suspends and never throws.
+     */
+    fun refuseAtGrant(): String? = null
 }
 
 /**
@@ -65,6 +71,12 @@ interface ProofScheduler {
      * stopped and a late proof is never told through [ProofSession.onOutcome].
      */
     fun cancel(dealId: DealId)
+
+    /**
+     * Drops [session]'s request alone, queued or running: the loop no longer wants it. A running proof is stopped and a
+     * late proof is never told through [ProofSession.onOutcome]. The deal's other requests are not touched.
+     */
+    fun withdraw(session: ProofSession)
 }
 
 /**
@@ -79,6 +91,8 @@ interface ProofScheduler {
  *   ([ProofOutcome.Failing]).
  * @property onAttemptFailed the host calls it each time an attempt fails and the request is held for another one
  *   ([ProofSession.onAttemptFailed]).
+ * @property refuseAtGrant the host asks it as it grants the request a slot, before any prover starts: a reason not to
+ *   start it ([ProofSession.refuseAtGrant]), or `null`.
  */
 class ProofRequestContext(
     val kind: ProofRequestKind,
@@ -86,6 +100,7 @@ class ProofRequestContext(
     val onStarted: () -> Unit = {},
     val onFailing: () -> Unit = {},
     val onAttemptFailed: () -> Unit = {},
+    val refuseAtGrant: () -> String? = { null },
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ProofRequestContext>
 }

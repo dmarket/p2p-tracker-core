@@ -3572,10 +3572,8 @@ class TradeTrackerLoop(
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
         // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
-        val left = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } }
-        pendingProofs.values.removeAll { it.dealId !in trackedIds }
         // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
-        left.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        withdrawRequestsOf(pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } })
         withdrawOffAxisProofs()
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
@@ -4286,18 +4284,21 @@ class TradeTrackerLoop(
         }
     }
 
+    /** Withdraws every request of [deals], in the loop and in the scheduler: none is left behind to wait for nothing. */
+    private fun withdrawRequestsOf(deals: Set<DealId>) {
+        if (deals.isEmpty()) return
+        pendingProofs.values.removeAll { it.dealId in deals }
+        deals.forEach { dealId -> proofScheduler?.cancel(dealId) }
+    }
+
     /**
-     * Withdraws every request whose deal's latest watch no longer admits its axis, the way a deal that left tracking
-     * is withdrawn: the scheduler drops the deal's requests, a proof still running is dropped with them, and the next
-     * pass asks anew for what the deal's phase verifies. A demanded proof is exempt, as it is from the gate itself.
+     * Withdraws, one by one, the requests whose deal's latest watch no longer admits their axis: each leaves the loop and
+     * the scheduler ([ProofScheduler.withdraw]), a prover running for it is stopped, and the next pass asks anew for what
+     * the deal's phase verifies. The deal's other requests, an admitted axis's or a demanded proof, are not touched.
      */
     private suspend fun withdrawOffAxisProofs() {
         val offAxis = pendingProofs.values.filter { !it.axisAdmitted() }
-        if (offAxis.isEmpty()) return
-        val deals = offAxis.mapTo(LinkedHashSet()) { it.dealId }
-        pendingProofs.values.removeAll { it.dealId in deals }
-        deals.forEach { dealId -> proofScheduler?.cancel(dealId) }
-        offAxis.forEach { emit(LifecycleEvent.ProofSuppressed(it.dealId.value, it.sourceWireName, AXIS_NO_LONGER_WATCHED)) }
+        offAxis.forEach { it.withdrawOffAxis() }
     }
 
     /**
@@ -4335,10 +4336,31 @@ class TradeTrackerLoop(
         var attemptFailed = false
             private set
 
-        val sourceWireName: String get() = source.wireName
-
         /** Whether the deal's latest heartbeat still admits this proof's axis; a demanded proof always is. */
         fun axisAdmitted(): Boolean = demanded || axisStillAdmitted(dealId, source)
+
+        /** Leaves the loop and the scheduler, this request alone, and says why. */
+        suspend fun withdrawOffAxis() {
+            release()
+            proofScheduler?.withdraw(this)
+            suppressOffAxis()
+        }
+
+        private suspend fun suppressOffAxis() = emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+
+        /**
+         * Asked by a scheduler as it grants this request a slot, before any prover starts: the latest heartbeat may have
+         * moved the deal to the other axis while it waited. A refused request leaves the loop and is said here; the
+         * scheduler ends it.
+         */
+        override fun refuseAtGrant(): String? {
+            if (axisAdmitted()) return null
+            if (pending) {
+                release()
+                launchReport { suppressOffAxis() }
+            }
+            return AXIS_NO_LONGER_WATCHED
+        }
 
         override fun onAttemptFailed() {
             attemptFailed = true
@@ -4354,13 +4376,12 @@ class TradeTrackerLoop(
         }
 
         override suspend fun prove(): ProofSubmission {
-            // Checked again as the slot is granted, against the latest heartbeat: a request whose deal moved to the other
-            // axis since it was asked starts no prover for a proof the backend would refuse as the wrong read.
+            // Checked again when the scheduler runs it, against the latest heartbeat. Only this request ends: the scheduler
+            // hears the throw, and the deal's other requests stand.
             if (!axisAdmitted()) {
                 if (pending) {
                     release()
-                    proofScheduler?.cancel(dealId)
-                    emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+                    suppressOffAxis()
                 }
                 throw ProofNotMadeException(dealId)
             }
@@ -4393,7 +4414,7 @@ class TradeTrackerLoop(
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
             // And once more before the bytes go: the deal may have moved to the other axis while the proof ran.
             if (!axisAdmitted()) {
-                emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+                suppressOffAxis()
                 return
             }
             val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
@@ -4720,11 +4741,11 @@ class TradeTrackerLoop(
         // among them (a freshness demand) is asked again on the next one, its standing kept. A deal first seen, whose
         // requests were all made for the offer it has now, keeps them.
         val offerOf = tracking.associate { it.dealId to it.steamOfferId }
-        val withdrawn = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
-            request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
-        }
-        pendingProofs.values.removeAll { it.dealId in withdrawn }
-        withdrawn.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        withdrawRequestsOf(
+            pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
+                request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
+            },
+        )
         runCatching { progress.loadAcceptedProofs() }.getOrNull()
             ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
             ?.let { clearAcceptedProofs(it) }

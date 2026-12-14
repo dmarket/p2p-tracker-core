@@ -599,6 +599,7 @@ internal class PoolProofScheduler(
     private val drop: (dealId: String) -> Unit = {},
 ) : ProofScheduler {
     private val jobs = mutableMapOf<DealId, MutableList<Job>>()
+    private val jobOf = mutableMapOf<ProofSession, Job>()
 
     /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
     override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
@@ -609,6 +610,7 @@ internal class PoolProofScheduler(
             onStarted = session::onStarted,
             onFailing = { session.onOutcome(ProofOutcome.Failing) },
             onAttemptFailed = session::onAttemptFailed,
+            refuseAtGrant = session::refuseAtGrant,
         )
         val job = scope.launch(context) {
             val outcome = try {
@@ -623,11 +625,13 @@ internal class PoolProofScheduler(
             session.onOutcome(outcome)
         }
         jobs.getOrPut(dealId) { mutableListOf() } += job
+        jobOf[session] = job
         job.invokeOnCompletion {
             jobs[dealId]?.let { list ->
                 list.remove(job)
                 if (list.isEmpty()) jobs.remove(dealId)
             }
+            if (jobOf[session] === job) jobOf.remove(session)
         }
         return position
     }
@@ -636,6 +640,11 @@ internal class PoolProofScheduler(
     override fun cancel(dealId: DealId) {
         jobs[dealId]?.toList()?.forEach { it.cancel() }
         drop(dealId.value)
+    }
+
+    /** One request is no longer wanted: its coroutine is cancelled, which takes it out of the pool, queued or running. */
+    override fun withdraw(session: ProofSession) {
+        jobOf[session]?.cancel()
     }
 }
 

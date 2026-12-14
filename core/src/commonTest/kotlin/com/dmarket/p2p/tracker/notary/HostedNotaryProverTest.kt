@@ -1,5 +1,7 @@
 package com.dmarket.p2p.tracker.notary
 
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
+import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.SteamId
@@ -12,6 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -156,6 +159,20 @@ class HostedNotaryProverTest {
         assertEquals(null, refuseAtGrant())
         clock.advance(2.minutes)
         assertEquals(ProofFailure.NotStarted(PROOF_TOKEN_EXPIRING_REASON), refuseAtGrant(), "the wait for a slot used the token's life up")
+    }
+
+    @Test
+    fun the_scheduler_that_asked_is_asked_too_when_the_host_grants_a_slot() = runTest {
+        val host = RecordingHost()
+        var wanted = true
+        val scheduled =
+            ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = { if (wanted) null else "withdrawn" })
+        withContext(scheduled) { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes)) }
+        val refuseAtGrant = assertNotNull(host.proofs.single().refuseAtGrant)
+
+        assertEquals(null, refuseAtGrant(), "still wanted: the slot is taken")
+        wanted = false
+        assertEquals(ProofFailure.NotStarted("withdrawn"), refuseAtGrant(), "no longer wanted: no prover starts")
     }
 
     @Test

@@ -14,6 +14,7 @@ import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.model.steam.SteamTransfer
 import com.dmarket.p2p.tracker.port.host.EventObserver
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeCredentialVault
@@ -52,6 +53,12 @@ class ProofOffCycleTest {
 
         override fun cancel(dealId: DealId) {
             cancelled += dealId
+        }
+
+        val withdrawn = mutableListOf<ProofSession>()
+
+        override fun withdraw(session: ProofSession) {
+            withdrawn += session
         }
 
         override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
@@ -246,32 +253,44 @@ class ProofOffCycleTest {
     }
 
     @Test
-    fun a_deal_that_moves_to_both_axes_withdraws_its_offer_proof_and_a_late_one_is_neither_made_nor_sent() = runTest {
+    fun a_deal_that_moves_to_both_axes_withdraws_its_offer_proof_alone_and_keeps_its_history_proof() = runTest {
         val clock = FakeClock()
         val mp = marketplace(deal())
         val held = HeldScheduler()
         val notary = FakeNotaryProver()
         val events = RecordingEventObserver()
-        val loop = loop(mp, held, backgroundScope, clock, events = events, notary = notary)
+        // Steam shows the offer accepted and its trade complete: an offer proof first, then the history one.
+        val reader = FakeSteamReadClient(
+            initialOffers = mapOf(OfferId("offer-1") to 3),
+            initialTransfers = listOf(SteamTransfer(partnerSteamId = null, assetIds = emptySet(), status = 3, tradeId = TradeId("t-1"))),
+        ).apply { offerTradeIds = mapOf(OfferId("offer-1") to TradeId("t-1")) }
+        val loop = loop(mp, held, backgroundScope, clock, events = events, notary = notary, steamReader = reader)
         loop.runOnce()
-        val request = held.requests.single()
+        val offer = held.requests.single()
 
         // Steam's hold took the trade: the backend now watches both axes and verifies the transfer axis only.
         val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
         mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
         loop.cycle(clock)
 
-        assertEquals(listOf(DealId("d1")), held.cancelled, "withdrawn in the same pass as the heartbeat that moved it")
-        assertEquals(1, held.requests.size, "no offer proof is asked for again on the transfer-axis phase")
+        assertEquals(listOf(offer.session), held.withdrawn, "the offer request alone is withdrawn")
+        assertTrue(held.cancelled.isEmpty(), "the deal's requests are not cancelled as a whole")
+        val history = held.requests.drop(1).single()
         assertTrue(
             events.events.filterIsInstance<LifecycleEvent.ProofSuppressed>().any { it.dealId == "d1" && it.source == "offer" },
             "the withdrawal is said",
         )
-        // A slot granted to the withdrawn request anyway starts no prover, and its bytes, if any, are not sent.
-        assertFailsWith<RuntimeException> { request.session.prove() }
-        assertTrue(notary.proven.isEmpty(), "no MPC session is spent on a proof the backend would refuse")
+        loop.cycle(clock)
+        assertEquals(2, held.requests.size, "the history request stands: it is not asked again, nor left an orphan")
+
+        // A slot granted to the withdrawn request anyway is refused before any prover starts.
+        assertEquals("the deal's latest watch no longer admits a proof on this axis", offer.session.refuseAtGrant())
+        assertFailsWith<RuntimeException> { offer.session.prove() }
+        assertNull(history.session.refuseAtGrant(), "the admitted axis is granted its slot")
+        history.session.onOutcome(ProofOutcome.Proved(history.session.prove()))
         advanceUntilIdle()
-        assertTrue(mp.proofsSubmitted.isEmpty())
+        assertEquals(1, mp.proofsSubmitted.size, "the history proof goes; the offer one never ran")
+        assertEquals(1, notary.proven.size)
     }
 
     @Test
