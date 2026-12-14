@@ -84,7 +84,10 @@ sealed interface LifecycleEvent {
         val directiveId: String,
         val reason: String,
         val dealId: String? = null,
-        /** The Steam offer the directive names (a `cancel_offer`'s), which tells one attempt of a reused deal id from another. */
+        /**
+         * The Steam offer the directive names (a `cancel_offer`'s), on every path that drops one, which tells one attempt of
+         * a reused deal id from another; `null` when the directive names none (a `create_offer`).
+         */
         val steamOfferId: String? = null,
     ) : LifecycleEvent
 

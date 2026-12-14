@@ -829,6 +829,14 @@ class TradeTrackerLoopTest {
         assertEquals("dir-1", dropped.single().directiveId)
     }
 
+    @Test
+    fun a_cancel_dropped_while_directives_are_disabled_names_its_offer() = runTest {
+        val events = RecordingEventObserver()
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(directives = listOf(cancelDirective()), ttlSeconds = 60))
+        loop(marketplace = mp, directivesEnabled = false, eventObserver = events).runOnce()
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveDropped>().single().steamOfferId)
+    }
+
     // ---- directives (enabled) --------------------------------------------------------------
 
     @Test
@@ -986,9 +994,13 @@ class TradeTrackerLoopTest {
                 ttlSeconds = 60,
             ),
         )
-        loop(marketplace = mp, canceller = canceller, directivesEnabled = true).runOnce()
+        val events = RecordingEventObserver()
+        loop(marketplace = mp, canceller = canceller, directivesEnabled = true, eventObserver = events).runOnce()
         assertTrue(canceller.cancelledOffers.isEmpty(), "the buyer cancelling the seller's offer would abort a live delivery")
         assertEquals(DirectiveStatus.FAILED, mp.directiveOutcomes.single().status)
+        // Both events name the offer, so a host keeping the cancel per attempt can settle it.
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveDropped>().single().steamOfferId)
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single().steamOfferId)
     }
 
     @Test

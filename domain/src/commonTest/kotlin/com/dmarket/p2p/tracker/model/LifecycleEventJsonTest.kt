@@ -199,6 +199,17 @@ class LifecycleEventJsonTest {
 
         val withDeal = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d5", "not run", "deal-5"))
         assertEquals("deal-5", withDeal["dealId"]?.jsonPrimitive?.content)
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId"), withDeal.keys, "no offer, no steamOfferId key")
+    }
+
+    @Test
+    fun a_dropped_directive_names_its_offer_only_when_it_has_one() {
+        val withOffer = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d6", "not run", "deal-6", steamOfferId = "555"))
+        assertEquals("555", withOffer["steamOfferId"]?.jsonPrimitive?.content)
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId", "steamOfferId"), withOffer.keys)
+
+        val offerOnly = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d7", "disabled", steamOfferId = "556"))
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "steamOfferId"), offerOnly.keys)
     }
 
     @Test

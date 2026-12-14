@@ -17,7 +17,7 @@ GitHub Release.
 ### Added
 
 - Headless: `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another.
-- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s), for the same reason.
+- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s) on every path that drops one, and `DirectiveExecuted` of a `cancel_offer` refused for the buyer's role or another Steam account names it too, for the same reason.
 
 ### Changed
 
