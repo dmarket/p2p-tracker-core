@@ -29,9 +29,11 @@ class Release2Test {
     }
 
     @Test
-    fun unreleased_is_turned_into_the_2_0_0_entry() {
-        // That [Unreleased] was empty held at the release only: the next version's entries go there now.
-        section("Unreleased")
+    fun the_2_0_0_entry_is_dated_and_follows_unreleased() {
+        assertTrue(
+            changelog.indexOf("## [Unreleased]") in 0 until changelog.indexOf("## [2.0.0-beta]"),
+            "[Unreleased] sits above 2.0.0-beta",
+        )
         assertTrue(Regex("""## \[2\.0\.0-beta] - \d{4}-\d{2}-\d{2}""").containsMatchIn(changelog), "dated 2.0.0-beta heading")
         assertTrue(changelog.indexOf("## [2.0.0-beta]") < changelog.indexOf("## [1.6.1-beta]"), "2.0.0-beta sits above 1.6.1-beta")
     }

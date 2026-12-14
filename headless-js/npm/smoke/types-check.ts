@@ -41,6 +41,7 @@ import {
     type SteamTokenPushOptions,
     type SteamTokenPushResult,
     type TrackerHandle,
+    type TrackedDealRef,
     type TrackerState,
     type TradingApiKeyPushResult,
 } from "@dmarket/p2p-tracker-headless";
@@ -232,6 +233,11 @@ async function host(): Promise<void> {
     const linkedSteamId: string | null = state.linkedSteamId;
     const readySinceMs: number | null = state.readySinceMs;
     const trackedDealIds: readonly string[] = state.trackedDealIds;
+    const trackedDeals: readonly TrackedDealRef[] = state.trackedDeals;
+    const firstDeal: TrackedDealRef | undefined = trackedDeals[0];
+    const offerOfFirst: string | null | undefined = firstDeal?.steamOfferId;
+    const recordOfFirst: string | null | undefined = firstDeal?.transactionId;
+    const idOfFirst: string | undefined = firstDeal?.dealId;
     const clockOffsetMs: number | null = state.clockOffsetMs;
     const clockSkewed: boolean = state.clockSkewed;
     const steamNotLinked: boolean = state.steamNotLinked;
@@ -253,6 +259,10 @@ async function host(): Promise<void> {
         linkedSteamId,
         readySinceMs,
         trackedDealIds,
+        trackedDeals,
+        offerOfFirst,
+        recordOfFirst,
+        idOfFirst,
         clockOffsetMs,
         clockSkewed,
         steamNotLinked,
