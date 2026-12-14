@@ -26,6 +26,7 @@ GitHub Release.
 
 ### Fixed
 
+- Headless: the prover pool keeps two proofs of one deal and kind on different Steam reads (axes) as two requests. They were merged into one: the second was answered with the first one's proof, only the first one's grant check was asked, and withdrawing one ended both.
 - A deal the backend watches on both axes (an escrowed trade, and the freeze that comes out of it) is proved on the transfer axis only: the offer proof of Steam's hold clearing was refused as the wrong read every time, at the cost of one notary session.
 - A queued proof whose deal the latest heartbeat moves to the other axis is withdrawn alone (`ProofSuppressed`): the pool refuses it when it grants its slot, before any prover starts, and it is not sent if it was made meanwhile. The deal's other requests, an admitted axis's or a demanded proof, stand; its transition is asked for anew on the axis that counts.
 

@@ -21,11 +21,16 @@ data class ProofRequest(
     val atRisk: Boolean,
     /** When the request entered the queue. */
     val sinceMs: Long,
+    /**
+     * The Steam read the proof is of (its axis), part of the request's identity: two proofs of one deal and [kind] on
+     * different axes are two requests. Empty when the caller names none.
+     */
+    val read: String = "",
 )
 
 /**
  * The in-memory queue the prover pool grants slots from: earliest deadline first, ties by arrival, requests without a
- * deadline last, one request per (account, deal, kind). Waiting never expires, fails or removes a request; nothing is
+ * deadline last, one request per (account, deal, kind, read). Waiting never expires, fails or removes a request; nothing is
  * persisted. Not thread-safe; the host serialises access.
  */
 class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
@@ -33,13 +38,14 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
         val accountLabel: String,
         val dealId: String,
         val kind: ProofKind,
+        val read: String,
         val deadlineMs: Long?,
         val sinceMs: Long,
         val arrival: Long,
         var state: ProofState = ProofState.Queued,
     ) {
-        fun matches(accountLabel: String, dealId: String, kind: ProofKind) =
-            this.accountLabel == accountLabel && this.dealId == dealId && this.kind == kind
+        fun matches(accountLabel: String, dealId: String, kind: ProofKind, read: String) =
+            this.accountLabel == accountLabel && this.dealId == dealId && this.kind == kind && this.read == read
     }
 
     private val entries = mutableListOf<Entry>()
@@ -62,10 +68,10 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
             return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2
         }
 
-    /** Adds the request, or answers with the existing one for the same (account, deal, kind). */
-    fun enqueue(accountLabel: String, dealId: String, kind: ProofKind, deadlineMs: Long?): ProofRequest {
-        val entry = find(accountLabel, dealId, kind) ?: Entry(accountLabel, dealId, kind, deadlineMs, nowMs(), arrivals++)
-            .also { entries += it }
+    /** Adds the request, or answers with the existing one for the same (account, deal, kind, read). */
+    fun enqueue(accountLabel: String, dealId: String, kind: ProofKind, deadlineMs: Long?, read: String = ""): ProofRequest {
+        val entry = find(accountLabel, dealId, kind, read)
+            ?: Entry(accountLabel, dealId, kind, read, deadlineMs, nowMs(), arrivals++).also { entries += it }
         return snapshot(entry)
     }
 
@@ -79,20 +85,21 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
     private fun snapshot(entry: Entry) = requests().first {
         it.accountLabel == entry.accountLabel &&
             it.dealId == entry.dealId &&
-            it.kind == entry.kind
+            it.kind == entry.kind &&
+            it.read == entry.read
     }
 
-    fun markProving(accountLabel: String, dealId: String, kind: ProofKind) {
-        find(accountLabel, dealId, kind)?.state = ProofState.Proving
+    fun markProving(accountLabel: String, dealId: String, kind: ProofKind, read: String = "") {
+        find(accountLabel, dealId, kind, read)?.state = ProofState.Proving
     }
 
-    fun markFailing(accountLabel: String, dealId: String, kind: ProofKind) {
-        find(accountLabel, dealId, kind)?.state = ProofState.Failing
+    fun markFailing(accountLabel: String, dealId: String, kind: ProofKind, read: String = "") {
+        find(accountLabel, dealId, kind, read)?.state = ProofState.Failing
     }
 
     /** Removes the finished request and records how long its proof took. */
-    fun complete(accountLabel: String, dealId: String, kind: ProofKind, durationMs: Long) {
-        val entry = find(accountLabel, dealId, kind) ?: return
+    fun complete(accountLabel: String, dealId: String, kind: ProofKind, durationMs: Long, read: String = "") {
+        val entry = find(accountLabel, dealId, kind, read) ?: return
         entries -= entry
         durations.addLast(durationMs)
         while (durations.size > MAX_DURATIONS) durations.removeFirst()
@@ -105,9 +112,9 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
         return dropped
     }
 
-    /** Drops the one request of [kind] for the deal. */
-    fun remove(accountLabel: String, dealId: String, kind: ProofKind) {
-        entries.removeAll { it.matches(accountLabel, dealId, kind) }
+    /** Drops the one request of [kind] and [read] for the deal. */
+    fun remove(accountLabel: String, dealId: String, kind: ProofKind, read: String = "") {
+        entries.removeAll { it.matches(accountLabel, dealId, kind, read) }
     }
 
     /** Drops the deal's requests, whatever their kind or state (the deal left active tracking). */
@@ -130,7 +137,8 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
         }
     }
 
-    private fun find(accountLabel: String, dealId: String, kind: ProofKind) = entries.firstOrNull { it.matches(accountLabel, dealId, kind) }
+    private fun find(accountLabel: String, dealId: String, kind: ProofKind, read: String) =
+        entries.firstOrNull { it.matches(accountLabel, dealId, kind, read) }
 
     private fun queuedInGrantOrder() = inGrantOrder(entries.filter { it.state == ProofState.Queued })
 
@@ -146,7 +154,7 @@ class ProofQueue(private val poolSize: Int, private val nowMs: () -> Long) {
     }
 
     private fun Entry.toRequest(position: Int?, predictedFinishMs: Long?, atRisk: Boolean) =
-        ProofRequest(accountLabel, dealId, kind, state, deadlineMs, position, predictedFinishMs, atRisk, sinceMs)
+        ProofRequest(accountLabel, dealId, kind, state, deadlineMs, position, predictedFinishMs, atRisk, sinceMs, read)
 
     private companion object {
         const val MAX_DURATIONS = 20

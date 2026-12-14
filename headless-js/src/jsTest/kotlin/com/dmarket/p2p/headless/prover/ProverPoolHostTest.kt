@@ -109,10 +109,16 @@ class ProverPoolHostTest {
     /** What the children reported of [kind], as one text. */
     private fun seen(kind: String): String = reported(kind).joinToString("\n") { it.value }
 
-    private fun proof(deal: String, account: String = "acct-a") = HostedProofRequest(
-        NotaryProofRequest(dealId = deal, subjectSteamId = STEAM_ID, steamOfferId = "555", kind = "TRADE_OFFER"),
+    private fun proof(
+        deal: String,
+        account: String = "acct-a",
+        read: String = "TRADE_OFFER",
+        refuseAtGrant: (() -> ProofFailure?)? = null,
+    ) = HostedProofRequest(
+        NotaryProofRequest(dealId = deal, subjectSteamId = STEAM_ID, steamOfferId = "555", kind = read),
         steamAccessToken = steamToken(),
         steamSessionId = account,
+        refuseAtGrant = refuseAtGrant,
     )
 
     private fun alive(pid: String): Boolean = try {
@@ -151,6 +157,27 @@ class ProverPoolHostTest {
         assertTrue(sampled.isNotEmpty())
         assertTrue(sampled.max() <= 4, "prover processes alive at once: ${sampled.max()}")
         assertTrue(pool.liveChildren <= 4)
+    }
+
+    @Test
+    fun two_axes_of_one_deal_and_kind_are_two_requests_each_asked_at_grant_and_withdrawn_alone() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val first = async { pool.prove("acct-a", 1_000, proof("mid-0"), upgrade) }
+            until("the first proof to hold the slot") { "mid-0" in order() }
+            // Two Status requests of one deal on the two axes, queued behind it: one is refused at grant, one withdrawn.
+            val refused = ProofFailure.NotStarted("refused at grant")
+            val offer = async { pool.prove("acct-a", 2_000, proof("deal-1", refuseAtGrant = { refused }), upgrade) }
+            val history = async { pool.prove("acct-a", 3_000, proof("deal-1", read = "TRADE_STATUS"), upgrade) }
+            val withdrawn = async { pool.prove("acct-a", 4_000, proof("deal-1", read = "PROFILE"), upgrade) }
+            until("the three to be queued") { pool.requests().count { it.dealId == "deal-1" } == 3 }
+            withdrawn.cancel()
+
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { first.await() })
+            assertEquals(refused, assertIs<HostedProofOutcome.Failed>(withTimeout(10_000) { offer.await() }).failure)
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { history.await() }, "the other axis is its own request")
+        }
+        assertEquals(listOf("mid-0", "deal-1"), order(), "only the history proof of deal-1 ran")
     }
 
     @Test

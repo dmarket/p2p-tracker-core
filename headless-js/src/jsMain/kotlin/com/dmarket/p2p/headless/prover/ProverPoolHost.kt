@@ -111,10 +111,16 @@ class ProverPoolHost(
         /** Retries kept failing past the deadline: said once, the request stays held. */
         var failing = false
         val dealId: String get() = proof.request.dealId
-        val key: Triple<String, String, ProofKind> get() = Triple(label, dealId, kind)
+
+        /** The Steam read the proof is of: its axis, so two axes of one deal and kind are two requests. */
+        val read: String get() = proof.request.kind
+        val key: WaiterKey get() = WaiterKey(label, dealId, kind, read)
         val result = CompletableDeferred<HostedProofOutcome>()
         var child: PoolChild? = null
     }
+
+    /** One request's identity: account, deal, kind and the Steam read it proves. */
+    private data class WaiterKey(val label: String, val dealId: String, val kind: ProofKind, val read: String)
 
     private class PoolChild(val process: ForkedChild) {
         /** The account of the proof it last served: it serves no other. */
@@ -131,7 +137,7 @@ class ProverPoolHost(
     private val childSettings = if (confineChildren) settings.copy(assetsDir = realPath(settings.assetsDir)) else settings
 
     private val queue = ProofQueue(size) { clock.now().toEpochMilliseconds() }
-    private val waiters = mutableMapOf<Triple<String, String, ProofKind>, Waiter>()
+    private val waiters = mutableMapOf<WaiterKey, Waiter>()
     private val children = mutableListOf<PoolChild>()
     private val backoff = ProverBackoff()
     private val started = TimeSource.Monotonic.markNow()
@@ -178,7 +184,8 @@ class ProverPoolHost(
 
     /**
      * Proves [proof] for [accountLabel]: waits for a slot in the order of [deadlineMs] (`null`: last), then runs it.
-     * One request stands per ([accountLabel], deal, [kind]): a repeated one is answered with the existing request's outcome.
+     * One request stands per ([accountLabel], deal, [kind], the Steam read): a repeated one is answered with the existing
+     * request's outcome.
      * A cancelled request ends as [ProofFailure.NotStarted] with [PROOF_CANCELLED_DETAIL]. Cancelling the caller
      * stops the proof and frees the slot. [onStarted] is called each time the request is granted a slot; [onFailing],
      * once, when a retryable failure comes back at or after [deadlineMs]: the request turns [ProofState.Failing], stays
@@ -197,11 +204,11 @@ class ProverPoolHost(
     ): HostedProofOutcome {
         check(!closed) { UNKNOWN_PROVER_POOL }
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
-        val key = Triple(accountLabel, proof.request.dealId, kind)
+        val key = WaiterKey(accountLabel, proof.request.dealId, kind, proof.request.kind)
         val waiter = waiters.getOrPut(key) {
             Waiter(accountLabel, kind, deadlineMs, proof, upgrade, onStarted, onFailing, onAttemptFailed).also {
                 enqueue(it)
-                val queued = queue.requests().firstOrNull { r -> r.accountLabel == accountLabel && r.dealId == it.dealId && r.kind == kind }
+                val queued = queue.requests().firstOrNull { r -> it.key == keyOf(r) }
                 onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position))
             }
         }
@@ -312,9 +319,9 @@ class ProverPoolHost(
                 scheduleRetry()
                 return
             }
-            val waiter = waiters[Triple(next.accountLabel, next.dealId, next.kind)]
+            val waiter = waiters[keyOf(next)]
             if (waiter == null) {
-                queue.remove(next.accountLabel, next.dealId, next.kind)
+                queue.remove(next.accountLabel, next.dealId, next.kind, next.read)
                 continue
             }
             val reusable = children.firstOrNull { it.idle && it.label == waiter.label }
@@ -353,15 +360,15 @@ class ProverPoolHost(
     }
 
     private fun enqueue(waiter: Waiter) {
-        queue.remove(waiter.label, waiter.dealId, waiter.kind)
-        queue.enqueue(waiter.label, waiter.dealId, waiter.kind, waiter.deadlineMs)
+        queue.remove(waiter.label, waiter.dealId, waiter.kind, waiter.read)
+        queue.enqueue(waiter.label, waiter.dealId, waiter.kind, waiter.deadlineMs, waiter.read)
     }
 
     private fun grant(waiter: Waiter, child: PoolChild) {
         val waitedMs =
-            queue.requests().firstOrNull { it.accountLabel == waiter.label && it.dealId == waiter.dealId && it.kind == waiter.kind }
+            queue.requests().firstOrNull { keyOf(it) == waiter.key }
                 ?.let { clock.now().toEpochMilliseconds() - it.sinceMs } ?: 0L
-        queue.markProving(waiter.label, waiter.dealId, waiter.kind)
+        queue.markProving(waiter.label, waiter.dealId, waiter.kind, waiter.read)
         child.label = waiter.label
         child.running = waiter
         waiter.child = child
@@ -408,7 +415,7 @@ class ProverPoolHost(
             keyBackoffs.remove(waiter.label)
             unauthorizedSinceSuccess.clear()
             proxyBackoffs[waiter.label]?.succeeded()
-            queue.complete(waiter.label, waiter.dealId, waiter.kind, started.elapsedNow().inWholeMilliseconds)
+            queue.complete(waiter.label, waiter.dealId, waiter.kind, started.elapsedNow().inWholeMilliseconds, waiter.read)
             onNotice("proof made", false, listOf("dealId" to waiter.dealId, "pid" to pid))
             finish(waiter, outcome)
         } else {
@@ -436,7 +443,7 @@ class ProverPoolHost(
             waiter.failing = true
             waiter.onFailing(failure)
         }
-        if (waiter.failing) queue.markFailing(waiter.label, waiter.dealId, waiter.kind)
+        if (waiter.failing) queue.markFailing(waiter.label, waiter.dealId, waiter.kind, waiter.read)
     }
 
     /**
@@ -487,7 +494,7 @@ class ProverPoolHost(
 
     private fun finish(waiter: Waiter, outcome: HostedProofOutcome) {
         waiters.remove(waiter.key)
-        queue.remove(waiter.label, waiter.dealId, waiter.kind)
+        queue.remove(waiter.label, waiter.dealId, waiter.kind, waiter.read)
         waiter.result.complete(outcome)
     }
 
@@ -504,6 +511,8 @@ class ProverPoolHost(
         drop(waiter)
         pump()
     }
+
+    private fun keyOf(request: ProofRequest) = WaiterKey(request.accountLabel, request.dealId, request.kind, request.read)
 
     private fun stop(child: PoolChild): ForkedChild {
         child.retiring = true
