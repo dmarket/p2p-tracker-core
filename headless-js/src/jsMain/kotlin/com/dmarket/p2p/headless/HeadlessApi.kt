@@ -41,6 +41,7 @@ import com.dmarket.p2p.tracker.net.SteamProxy
 import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.runtime.HeadlessPlatform
 import com.dmarket.p2p.tracker.runtime.HeadlessProving
@@ -718,6 +719,7 @@ internal fun PoolEvent.toJson(): String {
             o.event = "ProofQueued"
             o.dealId = dealId
             o.kind = kind.wire()
+            o.read = read?.wire()
             o.deadlineMs = deadlineMs?.toDouble()
             o.position = position
         }
@@ -729,6 +731,7 @@ internal fun PoolEvent.toJson(): String {
         is PoolEvent.Cancelled -> {
             o.event = "ProofCancelled"
             o.dealId = dealId
+            o.read = read?.wire()
         }
     }
     o.accountLabel = accountLabel
@@ -746,6 +749,7 @@ private fun ProofRequest.toJs(): dynamic {
     o.accountLabel = accountLabel
     o.dealId = dealId
     o.kind = kind.wire()
+    o.read = read?.wire()
     o.state = when (state) {
         ProofState.Queued -> "queued"
         ProofState.Proving -> "proving"
@@ -796,3 +800,6 @@ private fun <T> call(handle: Any, block: suspend TrackerEntry.() -> T): Promise<
     }
     return entry.scope.promise { entry.block() }
 }
+
+/** A Steam read's wire name in the host's views: `trade_offer`, `trade_status`, … */
+private fun ProvenReadKind.wire(): String = name.lowercase()

@@ -9,6 +9,7 @@ import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import com.dmarket.p2p.tracker.notary.isWithdrawal
 import com.dmarket.p2p.tracker.port.host.Clock
 import kotlinx.coroutines.CancellationException
@@ -37,20 +38,26 @@ sealed interface PoolEvent {
     val accountLabel: String
     val dealId: String
 
-    /** The request entered the queue at [position] (1-based). */
+    /** The request entered the queue at [position] (1-based). [read] is the Steam read it proves, its axis. */
     data class Queued(
         override val accountLabel: String,
         override val dealId: String,
         val kind: ProofKind,
         val deadlineMs: Long?,
         val position: Int?,
+        val read: ProvenReadKind? = null,
     ) : PoolEvent
 
     /** The request was granted a slot after waiting [waitedMs]. */
     data class Started(override val accountLabel: String, override val dealId: String, val waitedMs: Long) : PoolEvent
 
     /** The request was dropped ([running]: its proof was running and its prover process was killed). */
-    data class Cancelled(override val accountLabel: String, override val dealId: String, val running: Boolean) : PoolEvent
+    data class Cancelled(
+        override val accountLabel: String,
+        override val dealId: String,
+        val running: Boolean,
+        val read: ProvenReadKind? = null,
+    ) : PoolEvent
 }
 
 /** What a call on a closed pool is refused with. */
@@ -113,15 +120,10 @@ class ProverPoolHost(
         var failing = false
         val dealId: String get() = proof.request.dealId
 
-        /** The Steam read the proof is of: its axis, so two axes of one deal and kind are two requests. */
-        val read: String get() = proof.request.kind
-        val key: WaiterKey get() = WaiterKey(label, dealId, kind, read)
+        val key: RequestKey get() = keyOf(label, kind, proof)
         val result = CompletableDeferred<HostedProofOutcome>()
         var child: PoolChild? = null
     }
-
-    /** One request's identity: account, deal, kind and the Steam read it proves. */
-    private data class WaiterKey(val label: String, val dealId: String, val kind: ProofKind, val read: String)
 
     private class PoolChild(val process: ForkedChild) {
         /** The account of the proof it last served: it serves no other. */
@@ -138,7 +140,7 @@ class ProverPoolHost(
     private val childSettings = if (confineChildren) settings.copy(assetsDir = realPath(settings.assetsDir)) else settings
 
     private val queue = ProofQueue(size) { clock.now().toEpochMilliseconds() }
-    private val waiters = mutableMapOf<WaiterKey, Waiter>()
+    private val waiters = mutableMapOf<RequestKey, Waiter>()
     private val children = mutableListOf<PoolChild>()
     private val backoff = ProverBackoff()
     private val started = TimeSource.Monotonic.markNow()
@@ -205,12 +207,12 @@ class ProverPoolHost(
     ): HostedProofOutcome {
         check(!closed) { UNKNOWN_PROVER_POOL }
         notStarted(accountLabel, proof)?.let { return HostedProofOutcome.Failed(it) }
-        val key = WaiterKey(accountLabel, proof.request.dealId, kind, proof.request.kind)
+        val key = keyOf(accountLabel, kind, proof)
         val waiter = waiters.getOrPut(key) {
             Waiter(accountLabel, kind, deadlineMs, proof, upgrade, onStarted, onFailing, onAttemptFailed).also {
                 enqueue(it)
-                val queued = queue.requests().firstOrNull { r -> it.key == keyOf(r) }
-                onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position))
+                val queued = queue.requests().firstOrNull { r -> r.key == it.key }
+                onEvent(PoolEvent.Queued(accountLabel, it.dealId, kind, deadlineMs, queued?.position, key.read))
             }
         }
         pump()
@@ -320,9 +322,9 @@ class ProverPoolHost(
                 scheduleRetry()
                 return
             }
-            val waiter = waiters[keyOf(next)]
+            val waiter = waiters[next.key]
             if (waiter == null) {
-                queue.remove(next.accountLabel, next.dealId, next.kind, next.read)
+                queue.remove(next.key)
                 continue
             }
             val reusable = children.firstOrNull { it.idle && it.label == waiter.label }
@@ -361,15 +363,15 @@ class ProverPoolHost(
     }
 
     private fun enqueue(waiter: Waiter) {
-        queue.remove(waiter.label, waiter.dealId, waiter.kind, waiter.read)
-        queue.enqueue(waiter.label, waiter.dealId, waiter.kind, waiter.deadlineMs, waiter.read)
+        queue.remove(waiter.key)
+        queue.enqueue(waiter.key, waiter.deadlineMs)
     }
 
     private fun grant(waiter: Waiter, child: PoolChild) {
         val waitedMs =
-            queue.requests().firstOrNull { keyOf(it) == waiter.key }
+            queue.requests().firstOrNull { it.key == waiter.key }
                 ?.let { clock.now().toEpochMilliseconds() - it.sinceMs } ?: 0L
-        queue.markProving(waiter.label, waiter.dealId, waiter.kind, waiter.read)
+        queue.markProving(waiter.key)
         child.label = waiter.label
         child.running = waiter
         waiter.child = child
@@ -416,7 +418,7 @@ class ProverPoolHost(
             keyBackoffs.remove(waiter.label)
             unauthorizedSinceSuccess.clear()
             proxyBackoffs[waiter.label]?.succeeded()
-            queue.complete(waiter.label, waiter.dealId, waiter.kind, started.elapsedNow().inWholeMilliseconds, waiter.read)
+            queue.complete(waiter.key, started.elapsedNow().inWholeMilliseconds)
             onNotice("proof made", false, listOf("dealId" to waiter.dealId, "pid" to pid))
             finish(waiter, outcome)
         } else {
@@ -444,7 +446,7 @@ class ProverPoolHost(
             waiter.failing = true
             waiter.onFailing(failure)
         }
-        if (waiter.failing) queue.markFailing(waiter.label, waiter.dealId, waiter.kind, waiter.read)
+        if (waiter.failing) queue.markFailing(waiter.key)
     }
 
     /**
@@ -495,13 +497,15 @@ class ProverPoolHost(
 
     private fun finish(waiter: Waiter, outcome: HostedProofOutcome) {
         waiters.remove(waiter.key)
-        queue.remove(waiter.label, waiter.dealId, waiter.kind, waiter.read)
+        queue.remove(waiter.key)
         waiter.result.complete(outcome)
     }
 
     /** Ends the request as cancelled and takes it out of the queue; a running child is [stop]ped by the caller. */
     private fun drop(waiter: Waiter) {
-        if (!waiter.result.isCompleted) onEvent(PoolEvent.Cancelled(waiter.label, waiter.dealId, running = waiter.child != null))
+        if (!waiter.result.isCompleted) {
+            onEvent(PoolEvent.Cancelled(waiter.label, waiter.dealId, running = waiter.child != null, read = waiter.key.read))
+        }
         finish(waiter, HostedProofOutcome.Failed(ProofFailure.NotStarted(PROOF_CANCELLED_DETAIL)))
     }
 
@@ -512,8 +516,6 @@ class ProverPoolHost(
         drop(waiter)
         pump()
     }
-
-    private fun keyOf(request: ProofRequest) = WaiterKey(request.accountLabel, request.dealId, request.kind, request.read)
 
     private fun stop(child: PoolChild): ForkedChild {
         child.retiring = true
@@ -612,3 +614,11 @@ private const val TOO_MANY_REQUESTS = 429
 private fun ProofFailure.isUnauthorized(): Boolean = this is ProofFailure.UpgradeRefused && status == UNAUTHORIZED
 
 private const val UNAUTHORIZED = 401
+
+/** The identity of [proof] for [accountLabel] and [kind]: its deal and the Steam read it proves ([RequestKey]). */
+private fun keyOf(accountLabel: String, kind: ProofKind, proof: HostedProofRequest) = RequestKey(
+    accountLabel,
+    proof.request.dealId,
+    kind,
+    ProvenReadKind.entries.firstOrNull { it.name == proof.request.kind },
+)

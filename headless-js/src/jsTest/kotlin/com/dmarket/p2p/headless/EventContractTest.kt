@@ -11,6 +11,7 @@ import com.dmarket.p2p.tracker.model.toWireJson
 import com.dmarket.p2p.tracker.net.STEAM_PROXY_MISSING_DETAIL
 import com.dmarket.p2p.tracker.net.STEAM_PROXY_UNREACHABLE_REASON
 import com.dmarket.p2p.tracker.notary.PROOF_TOKEN_EXPIRING_REASON
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -75,16 +76,30 @@ class EventContractTest {
     fun every_pool_event_keeps_its_wire_json() = runTest {
         assertEquals(
             listOf(
-                """{"event":"ProofQueued","dealId":"deal-1","kind":"status","deadlineMs":1700000000000,"position":2,"accountLabel":"acct-1"}""",
-                """{"event":"ProofQueued","dealId":"deal-2","kind":"hold_expiry","deadlineMs":null,"position":null,"accountLabel":"acct-1"}""",
+                """{"event":"ProofQueued","dealId":"deal-1","kind":"status","read":"trade_offer","deadlineMs":1700000000000,"position":2,"accountLabel":"acct-1"}""",
+                """{"event":"ProofQueued","dealId":"deal-2","kind":"hold_expiry","read":"trade_status","deadlineMs":null,"position":null,"accountLabel":"acct-1"}""",
                 """{"event":"ProofStarted","dealId":"deal-1","waitedMs":1500,"accountLabel":"acct-1"}""",
-                """{"event":"ProofCancelled","dealId":"deal-1","accountLabel":"acct-1"}""",
+                """{"event":"ProofCancelled","dealId":"deal-1","read":"trade_offer","accountLabel":"acct-1"}""",
             ),
             listOf(
-                PoolEvent.Queued("acct-1", "deal-1", ProofKind.Status, deadlineMs = 1_700_000_000_000, position = 2),
-                PoolEvent.Queued("acct-1", "deal-2", ProofKind.HoldExpiry, deadlineMs = null, position = null),
+                PoolEvent.Queued(
+                    "acct-1",
+                    "deal-1",
+                    ProofKind.Status,
+                    deadlineMs = 1_700_000_000_000,
+                    position = 2,
+                    read = ProvenReadKind.TRADE_OFFER,
+                ),
+                PoolEvent.Queued(
+                    "acct-1",
+                    "deal-2",
+                    ProofKind.HoldExpiry,
+                    deadlineMs = null,
+                    position = null,
+                    read = ProvenReadKind.TRADE_STATUS,
+                ),
                 PoolEvent.Started("acct-1", "deal-1", waitedMs = 1_500),
-                PoolEvent.Cancelled("acct-1", "deal-1", running = true),
+                PoolEvent.Cancelled("acct-1", "deal-1", running = true, read = ProvenReadKind.TRADE_OFFER),
             ).map { it.toJson() },
         )
     }

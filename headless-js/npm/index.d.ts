@@ -66,6 +66,11 @@ export interface ProofRequestState {
     readonly accountLabel: string;
     readonly dealId: string;
     readonly kind: "status" | "hold_expiry";
+    /**
+     * The Steam read the proof is of, its axis (`trade_offer`, `trade_status`, …): two requests of one deal and kind on
+     * different axes are two requests. `null` for a read this version does not know.
+     */
+    readonly read: string | null;
     readonly state: "queued" | "proving" | "failing";
     /** When the deal behind the request is due; `null` when it has none (ordered last, never `atRisk`). */
     readonly deadlineMs: number | null;
