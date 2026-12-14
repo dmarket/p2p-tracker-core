@@ -14,6 +14,7 @@ import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.port.host.EventObserver
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeCredentialVault
 import com.dmarket.p2p.tracker.support.FakeDeviceIdStore
@@ -79,7 +80,7 @@ class ProofOffCycleTest {
         scheduler: ProofScheduler,
         scope: CoroutineScope,
         clock: FakeClock,
-        events: RecordingEventObserver = RecordingEventObserver(),
+        events: EventObserver = RecordingEventObserver(),
         progress: TrackerProgressStore = InMemoryTrackerProgressStore(),
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
         steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
@@ -271,6 +272,31 @@ class ProofOffCycleTest {
         assertTrue(notary.proven.isEmpty(), "no MPC session is spent on a proof the backend would refuse")
         advanceUntilIdle()
         assertTrue(mp.proofsSubmitted.isEmpty())
+    }
+
+    @Test
+    fun a_proof_told_as_the_heartbeat_moves_its_deal_to_the_other_axis_is_not_sent() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        var onHeartbeat: (() -> Unit)? = null
+        // HeartbeatSent is told once the new tracking is in and before the pass that would withdraw the request.
+        val observer = EventObserver { event ->
+            if (event is LifecycleEvent.HeartbeatSent) onHeartbeat?.also { onHeartbeat = null }?.invoke()
+        }
+        val loop = loop(mp, held, backgroundScope, clock, events = observer)
+        loop.runOnce()
+        val request = held.requests.single()
+        val proof = request.session.prove()
+
+        onHeartbeat = { request.session.onOutcome(ProofOutcome.Proved(proof)) }
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+        advanceUntilIdle()
+
+        assertTrue(onHeartbeat == null, "the proof was told between the heartbeat and the pass")
+        assertTrue(mp.proofsSubmitted.isEmpty(), "the backend would verify it on the transfer axis and refuse it")
     }
 
     @Test
