@@ -8,6 +8,7 @@ import com.dmarket.p2p.tracker.model.DirectiveId
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TradeId
+import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.model.WakeOutcome
 import com.dmarket.p2p.tracker.model.marketplace.CounterpartyBadges
 import com.dmarket.p2p.tracker.model.marketplace.Deal
@@ -90,7 +91,7 @@ fun TrackedDealDto.toDomain(): TrackedDeal = TrackedDeal(
     // Fail-open like a freshness mark: a malformed or zero deadline is no deadline, never a failed heartbeat.
     deadline = deadlineTime.toFreshnessMark(),
     assetId = assetId?.takeIf { it.isNotBlank() }?.let(::AssetId),
-    transactionId = transactionId?.takeIf { it.isNotBlank() },
+    transactionId = transactionId?.takeIf { it.isNotBlank() }?.let(::TransactionId),
 )
 
 /**

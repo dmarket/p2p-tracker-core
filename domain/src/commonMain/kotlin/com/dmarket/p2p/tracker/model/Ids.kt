@@ -23,6 +23,17 @@ value class SteamId(val value: String) {
     }
 }
 
+/**
+ * A deal record's id (`transaction_id`): one attempt of a deal, where a deal id is reused when a buyer buys the same
+ * offer again.
+ */
+@JvmInline
+value class TransactionId(val value: String) {
+    init {
+        require(value.isNotBlank()) { "TransactionId must not be blank" }
+    }
+}
+
 /** A Steam trade-offer id (the id of an in-flight offer). */
 @JvmInline
 value class OfferId(val value: String) {

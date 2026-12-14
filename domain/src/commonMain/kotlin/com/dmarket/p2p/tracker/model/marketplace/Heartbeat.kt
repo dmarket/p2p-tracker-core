@@ -6,6 +6,7 @@ import com.dmarket.p2p.tracker.model.DeviceId
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TradeId
+import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
 import kotlin.time.Instant
 
@@ -167,7 +168,7 @@ data class TrackedDeal(
      * The deal record's id (`transaction_id`), the handle a mobile wake names its deal by, or `null` from a backend
      * that does not send it. `P2pTracker` matches a proof wake to its deal by it.
      */
-    val transactionId: String? = null,
+    val transactionId: TransactionId? = null,
 )
 
 /**

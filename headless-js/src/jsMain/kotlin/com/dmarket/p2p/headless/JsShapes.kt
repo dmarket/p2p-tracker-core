@@ -100,7 +100,7 @@ internal fun HeadlessTrackerState.toJs(): dynamic {
         val d = plainObject()
         d.dealId = deal.dealId.value
         d.steamOfferId = deal.steamOfferId?.value
-        d.transactionId = deal.transactionId
+        d.transactionId = deal.transactionId?.value
         d
     }.toTypedArray()
     o.clockOffsetMs = clockOffset?.inWholeMilliseconds?.toDouble()

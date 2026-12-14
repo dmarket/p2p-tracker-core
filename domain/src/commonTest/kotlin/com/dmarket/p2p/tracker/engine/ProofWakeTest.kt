@@ -2,6 +2,7 @@ package com.dmarket.p2p.tracker.engine
 
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.PushSignal
+import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.model.Wake
 import com.dmarket.p2p.tracker.model.marketplace.DealRole
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
@@ -28,7 +29,7 @@ class ProofWakeTest {
         role = role,
         lastOfferCode = lastOfferCode,
         proveAfter = proveAfter,
-        transactionId = transactionId,
+        transactionId = transactionId?.let(::TransactionId),
     )
 
     @Test

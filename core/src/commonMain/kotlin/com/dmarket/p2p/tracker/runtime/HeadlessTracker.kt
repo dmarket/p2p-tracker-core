@@ -44,6 +44,7 @@ import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TrackerMode
+import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveOutcome
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatRequest
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
@@ -119,7 +120,7 @@ class HeadlessPlatform(
  * is), and its deal record ([transactionId], `null` from a backend that does not send it). A deal id is reused when a
  * buyer buys the same offer again; the record and the offer tell the attempts apart.
  */
-data class TrackedDealRef(val dealId: DealId, val steamOfferId: OfferId?, val transactionId: String?)
+data class TrackedDealRef(val dealId: DealId, val steamOfferId: OfferId?, val transactionId: TransactionId?)
 
 /**
  * What a [HeadlessTracker] holds right now, without either secret.
@@ -130,9 +131,9 @@ data class TrackedDealRef(val dealId: DealId, val steamOfferId: OfferId?, val tr
  * @property linkedSteamId the Steam account the last heartbeat named as linked to the DMarket account.
  * @property readySince since when, as of the last cycle, the tracker has owed heartbeats — a key held, and a live
  *   token or a bound account; `null` while it does not. A heartbeat is owed only from then.
- * @property trackedDealIds the deals the last heartbeat asked this device to track.
- * @property trackedDeals the same deals with what tells one attempt of a deal from another: the Steam offer the backend
- *   bound to it and its deal record ([TrackedDealRef]). A deal id is reused when a buyer buys the same offer again.
+ * @property trackedDeals the deals the last heartbeat asked this device to track, each with what tells one attempt of a
+ *   deal from another: the Steam offer the backend bound to it and its deal record ([TrackedDealRef]). A deal id is
+ *   reused when a buyer buys the same offer again.
  * @property clockOffset how far DMarket's clock (the `Date` of its last reply) is ahead of this host's; `null`
  *   before a reply. Past [HeadlessTracker.MAX_CLOCK_SKEW] the gateway refuses every signature.
  * @property steamNotLinked whether the last heartbeat was refused because the DMarket account links no Steam
@@ -159,7 +160,6 @@ data class HeadlessTrackerState(
     val steamTokenExpiresAt: Instant?,
     val linkedSteamId: SteamId?,
     val readySince: Instant?,
-    val trackedDealIds: List<DealId> = emptyList(),
     val trackedDeals: List<TrackedDealRef> = emptyList(),
     val clockOffset: Duration? = null,
     val steamNotLinked: Boolean = false,
@@ -174,6 +174,9 @@ data class HeadlessTrackerState(
     val lastCycleEndedAt: Instant? = null,
     val nextCycleDueAt: Instant? = null,
 ) {
+    /** The ids of [trackedDeals], in their order: derived, so the two never disagree. */
+    val trackedDealIds: List<DealId> get() = trackedDeals.map { it.dealId }
+
     /** Whether a proxy is required and none is held: nothing reaches Steam until a token is pushed with one. */
     val steamProxyMissing: Boolean get() = steamProxyRequired && !steamProxyHeld
 
@@ -569,7 +572,6 @@ class HeadlessTracker(
             steamTokenExpiresAt = credential?.expiresAt,
             linkedSteamId = loop.linkedSteamId,
             readySince = readySince,
-            trackedDealIds = loop.trackedDealIds,
             trackedDeals = loop.trackedDeals.map { TrackedDealRef(it.dealId, it.steamOfferId, it.transactionId) },
             clockOffset = clockOffset,
             steamNotLinked = steamNotLinked,

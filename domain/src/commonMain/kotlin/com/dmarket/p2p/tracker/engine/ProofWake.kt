@@ -28,7 +28,7 @@ fun Wake.dealsAwaitingProof(tracking: List<TrackedDeal>): Set<DealId> {
         else -> return emptySet()
     }
     val deals = if (transactionId != null && tracking.any { it.transactionId != null }) {
-        tracking.filter { it.transactionId == transactionId }
+        tracking.filter { it.transactionId?.value == transactionId }
     } else {
         tracking
     }

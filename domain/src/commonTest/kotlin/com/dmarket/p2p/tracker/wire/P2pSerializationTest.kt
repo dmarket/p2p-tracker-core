@@ -9,6 +9,7 @@ import com.dmarket.p2p.tracker.model.DirectiveId
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TradeId
+import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.model.marketplace.DealCounterparty
 import com.dmarket.p2p.tracker.model.marketplace.DealRole
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveAction
@@ -385,7 +386,7 @@ class P2pSerializationTest {
         """.trimIndent()
         val domain = TrackerJson.decodeFromString<HeartbeatResponseDto>(json).toDomain()
 
-        assertEquals("tx-1", domain.activeTracking[0].transactionId)
+        assertEquals(TransactionId("tx-1"), domain.activeTracking[0].transactionId)
         assertNull(domain.activeTracking[1].transactionId, "absent from a backend that does not send it")
         assertNull(domain.activeTracking[2].transactionId, "an unset proto3 string names no record")
     }

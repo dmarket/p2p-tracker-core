@@ -11,6 +11,7 @@ import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.runtime.HeadlessTrackerState
+import com.dmarket.p2p.tracker.runtime.TrackedDealRef
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -43,7 +44,7 @@ class HealthTrackerTest {
         steamTokenExpiresAt = tokenExpiresIn?.let { T0 + it },
         linkedSteamId = SteamId(STEAM_ID),
         readySince = readySince,
-        trackedDealIds = tracked.map(::DealId),
+        trackedDeals = tracked.map { TrackedDealRef(DealId(it), steamOfferId = null, transactionId = null) },
         clockOffset = clockOffset,
         steamNotLinked = steamNotLinked,
         updateRequired = updateRequired,

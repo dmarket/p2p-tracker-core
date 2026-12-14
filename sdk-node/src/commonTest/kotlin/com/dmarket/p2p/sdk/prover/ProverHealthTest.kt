@@ -12,6 +12,7 @@ import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.PROOF_TOKEN_EXPIRING_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.runtime.HeadlessTrackerState
+import com.dmarket.p2p.tracker.runtime.TrackedDealRef
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -32,7 +33,7 @@ class ProverHealthTest {
         steamTokenExpiresAt = T0 + tokenExpiresIn,
         linkedSteamId = SteamId(STEAM_ID),
         readySince = null,
-        trackedDealIds = listOf(DealId("deal-1")),
+        trackedDeals = listOf(TrackedDealRef(DealId("deal-1"), steamOfferId = null, transactionId = null)),
         clockOffset = clockOffset,
     )
 
