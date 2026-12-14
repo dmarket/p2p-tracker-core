@@ -21,7 +21,7 @@ GitHub Release.
 
 ### Changed
 
-- Kotlin API: a deal record's id is a `TransactionId` (`TrackedDeal.transactionId`, `TrackedDealRef.transactionId`), and `HeadlessTrackerState.trackedDealIds` is derived from `trackedDeals` rather than passed to its constructor. The headless state's JSON is unchanged.
+- Kotlin API: `TrackedDealRef` names a deal record by a `TransactionId`; `TrackedDeal.transactionId` stays a `String`.
 - `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others; its default falls back to `cancel(dealId)`, so an existing implementer still compiles. `ProofSession` and `ProofRequestContext` gain `refuseAtGrant`, which a host asks as it grants a slot; a request withdrawn there ends as `ProofFailure.NotStarted` with `PROOF_WITHDRAWN_REASON` (`isWithdrawal()`), reported as no failure.
 
 ### Fixed

@@ -16,7 +16,6 @@ import com.dmarket.p2p.tracker.model.RuntimeSurface
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TrackerMode
 import com.dmarket.p2p.tracker.model.TradeId
-import com.dmarket.p2p.tracker.model.TransactionId
 import com.dmarket.p2p.tracker.model.WakeCause
 import com.dmarket.p2p.tracker.model.WakeOutcome
 import com.dmarket.p2p.tracker.model.WakeOutcomeKind
@@ -94,7 +93,7 @@ class P2pTrackerWakeTest {
         watch = setOf(WatchTarget.GET_TRADE_OFFER),
         proofRequired = proofRequired,
         lastOfferCode = lastOfferCode,
-        transactionId = transactionId?.let(::TransactionId),
+        transactionId = transactionId,
         proveAfter = proveAfter,
         steamTradeId = steamTradeId,
     )

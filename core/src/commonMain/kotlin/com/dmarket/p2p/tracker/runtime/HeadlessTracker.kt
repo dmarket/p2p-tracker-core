@@ -572,7 +572,7 @@ class HeadlessTracker(
             steamTokenExpiresAt = credential?.expiresAt,
             linkedSteamId = loop.linkedSteamId,
             readySince = readySince,
-            trackedDeals = loop.trackedDeals.map { TrackedDealRef(it.dealId, it.steamOfferId, it.transactionId) },
+            trackedDeals = loop.trackedDeals.map { TrackedDealRef(it.dealId, it.steamOfferId, it.transactionId?.let(::TransactionId)) },
             clockOffset = clockOffset,
             steamNotLinked = steamNotLinked,
             updateRequired = updateRequired,
