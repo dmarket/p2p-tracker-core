@@ -17,10 +17,9 @@ import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
 import com.dmarket.p2p.tracker.model.steam.SteamCredential
 import com.dmarket.p2p.tracker.model.steam.SteamTransfer
 import com.dmarket.p2p.tracker.notary.HostedProofException
-import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
-import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.notary.ProvenReadBinding
 import com.dmarket.p2p.tracker.notary.ProvenReadKind
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import com.dmarket.p2p.tracker.port.host.EventObserver
 import com.dmarket.p2p.tracker.port.notary.NotaryProver
 import com.dmarket.p2p.tracker.support.FakeClock
@@ -64,8 +63,9 @@ class ProofOffCycleTest {
 
         val withdrawn = mutableListOf<ProofSession>()
 
-        override fun withdraw(dealId: DealId, session: ProofSession) {
+        override fun withdraw(dealId: DealId, session: ProofSession): Boolean {
             withdrawn += session
+            return false
         }
 
         override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
@@ -291,13 +291,47 @@ class ProofOffCycleTest {
         assertEquals(2, held.requests.size, "the history request stands: it is not asked again, nor left an orphan")
 
         // A slot granted to the withdrawn request anyway is refused before any prover starts.
-        assertEquals(ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON), offer.session.refuseAtGrant())
+        assertEquals(proofWithdrawn(), offer.session.refuseAtGrant())
         assertFailsWith<RuntimeException> { offer.session.prove() }
         assertNull(history.session.refuseAtGrant(), "the admitted axis is granted its slot")
         history.session.onOutcome(ProofOutcome.Proved(history.session.prove()))
         advanceUntilIdle()
         assertEquals(1, mp.proofsSubmitted.size, "the history proof goes; the offer one never ran")
         assertEquals(1, notary.proven.size)
+    }
+
+    /** A scheduler written before [ProofScheduler.withdraw]: it can only cancel a deal as a whole. */
+    private class DealOnlyScheduler : ProofScheduler {
+        val requests = mutableListOf<ProofSession>()
+        val cancelled = mutableListOf<DealId>()
+
+        override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
+            requests += session
+            return requests.size
+        }
+
+        override fun cancel(dealId: DealId) {
+            cancelled += dealId
+        }
+    }
+
+    @Test
+    fun with_a_scheduler_that_only_cancels_deals_a_withdrawal_leaves_no_request_of_the_deal_waiting() = runTest {
+        val clock = FakeClock()
+        // A demanded proof of the deal's trade beside its offer proof: two requests of one deal.
+        val marked = deal().copy(steamTradeId = TradeId("744935517744884653"), proveAfter = clock.now())
+        val mp = marketplace(marked)
+        val scheduler = DealOnlyScheduler()
+        val loop = loop(mp, scheduler, backgroundScope, clock)
+        loop.runOnce()
+        assertEquals(2, scheduler.requests.size, "the offer proof and the demand")
+
+        val escrowed = marked.copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertEquals(listOf(DealId("d1")), scheduler.cancelled, "the default withdraw cancels the deal, once")
+        assertEquals(3, scheduler.requests.size, "the demand the cancel took with it is asked for again, not left waiting")
     }
 
     @Test
@@ -310,7 +344,7 @@ class ProofOffCycleTest {
             override val maxConcurrency = 1
 
             override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission =
-                throw HostedProofException(ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON))
+                throw HostedProofException(proofWithdrawn())
         }
         loop(marketplace(deal()), held, backgroundScope, clock, events = events, notary = withdrawing).runOnce()
 

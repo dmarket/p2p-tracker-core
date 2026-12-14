@@ -178,6 +178,18 @@ class HostedNotaryProverTest {
     }
 
     @Test
+    fun a_withdrawal_at_grant_wins_over_a_token_close_to_its_expiry() = runTest {
+        val host = RecordingHost()
+        val scheduled = ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = { proofWithdrawn() })
+        withContext(scheduled) { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes)) }
+        clock.advance(2.minutes)
+
+        val refused = assertNotNull(host.proofs.single().refuseAtGrant)()
+        assertEquals(proofWithdrawn(), refused, "the scheduler's withdrawal, not the token's expiry")
+        assertTrue(assertNotNull(refused).isWithdrawal())
+    }
+
+    @Test
     fun a_failure_keeps_its_structure_and_says_it_in_the_message() = runTest {
         val host = RecordingHost(HostedProofOutcome.Failed(ProofFailure.UpgradeRefused(503)))
         val failure = assertFailsWith<HostedProofException> { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential()) }

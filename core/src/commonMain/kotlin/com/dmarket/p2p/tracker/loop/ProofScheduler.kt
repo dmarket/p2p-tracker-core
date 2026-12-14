@@ -76,14 +76,18 @@ interface ProofScheduler {
     fun cancel(dealId: DealId)
 
     /**
-     * Drops [session]'s request of [dealId] alone, queued or running: the loop no longer wants it. A running proof is
-     * stopped and a late proof is never told through [ProofSession.onOutcome].
+     * Drops [session]'s request of [dealId], queued or running: the loop no longer wants it. A running proof is stopped
+     * and a late proof is never told through [ProofSession.onOutcome]. Returns whether the deal's other requests were
+     * dropped with it.
      *
-     * By default it falls back to [cancel] of the whole deal, which a scheduler written before this method keeps: the
-     * deal's other requests then end too, and the loop asks again for those it still wants. Override it to drop the one
-     * request alone, as the pool's scheduler does.
+     * By default it falls back to [cancel] of the whole deal and returns `true`, for a scheduler written before this
+     * method: the loop then lets go of every request of the deal and asks again, on its next pass, for those it still
+     * wants. Override it to drop the one request alone and return `false`, as the pool's scheduler does.
      */
-    fun withdraw(dealId: DealId, session: ProofSession) = cancel(dealId)
+    fun withdraw(dealId: DealId, session: ProofSession): Boolean {
+        cancel(dealId)
+        return true
+    }
 }
 
 /**

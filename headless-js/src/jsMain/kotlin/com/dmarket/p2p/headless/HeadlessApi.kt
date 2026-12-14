@@ -643,8 +643,9 @@ internal class PoolProofScheduler(
     }
 
     /** One request is no longer wanted: its coroutine is cancelled, which takes it out of the pool, queued or running. */
-    override fun withdraw(dealId: DealId, session: ProofSession) {
+    override fun withdraw(dealId: DealId, session: ProofSession): Boolean {
         jobOf[session]?.cancel()
+        return false
     }
 }
 

@@ -22,7 +22,7 @@ GitHub Release.
 
 ### Changed
 
-- `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others; its default falls back to `cancel(dealId)`, so an existing implementer still compiles. `ProofSession` and `ProofRequestContext` gain `refuseAtGrant`, which a host asks as it grants a slot; a request withdrawn there ends as `ProofFailure.NotStarted` with `PROOF_WITHDRAWN_REASON` (`isWithdrawal()`), reported as no failure.
+- `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others and returns `false`; its default cancels the whole deal and returns `true`, and the loop then lets go of every request of the deal and asks again for those it still wants, so an existing implementer still compiles and works. `ProofSession` and `ProofRequestContext` gain `refuseAtGrant`, which a host asks as it grants a slot, before the token's own check; a request withdrawn there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`), reported as no failure (DMA-1083).
 
 ### Fixed
 

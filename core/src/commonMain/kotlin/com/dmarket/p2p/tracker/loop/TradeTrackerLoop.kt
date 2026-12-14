@@ -95,10 +95,10 @@ import com.dmarket.p2p.tracker.notary.HostedProofException
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.NotarySessionCutException
 import com.dmarket.p2p.tracker.notary.OnlineBudgetLesson
-import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.notary.ProvenReadBinding
 import com.dmarket.p2p.tracker.notary.isWithdrawal
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import com.dmarket.p2p.tracker.policy.CadencePolicy
 import com.dmarket.p2p.tracker.policy.CreateChain
 import com.dmarket.p2p.tracker.policy.CreateChainPlanner
@@ -4326,7 +4326,9 @@ class TradeTrackerLoop(
         /** Leaves the loop and the scheduler, this request alone, and says why. */
         fun withdrawOffAxis() {
             endOffAxis()
-            proofScheduler?.withdraw(dealId, this)
+            // A scheduler that cannot drop one request drops the deal's: the loop then lets go of all of them, so none
+            // is left waiting for an answer that will not come, and the next pass asks again for those it still wants.
+            if (proofScheduler?.withdraw(dealId, this) == true) pendingProofs.values.removeAll { it.dealId == dealId }
         }
 
         /**
@@ -4347,7 +4349,7 @@ class TradeTrackerLoop(
         override fun refuseAtGrant(): ProofFailure? {
             if (axisAdmitted()) return null
             endOffAxis()
-            return ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
+            return proofWithdrawn()
         }
 
         override fun onAttemptFailed() {

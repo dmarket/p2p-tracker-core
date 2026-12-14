@@ -6,8 +6,8 @@ import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.loop.ProofSession
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
-import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -85,7 +85,7 @@ class PoolProofSchedulerTest {
     @Test
     fun the_host_that_grants_the_slot_asks_the_session_through_the_request_context() = runTest {
         val asked = CompletableDeferred<ProofFailure?>()
-        val withdrawn = ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
+        val withdrawn = proofWithdrawn()
         val session = Session(refusal = withdrawn) {
             asked.complete(currentCoroutineContext()[ProofRequestContext]?.refuseAtGrant?.invoke())
             proof

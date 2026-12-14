@@ -14,8 +14,8 @@ import com.dmarket.p2p.tracker.notary.HostedProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
-import com.dmarket.p2p.tracker.notary.PROOF_WITHDRAWN_REASON
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.await
@@ -188,7 +188,7 @@ class ProverPoolHostTest {
         val pool = pool(size = 1)
         val heard = mutableListOf<Pair<String, ProofFailure?>>()
         val host = PooledProofHost(pool, "acct-a", onOutcome = { deal, failure -> heard += deal to failure })
-        val withdrawn = ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON)
+        val withdrawn = proofWithdrawn()
         val scheduled = ProofRequestContext(ProofRequestKind.Status, deadlineMs = 1_000, refuseAtGrant = { withdrawn })
         val outcome = withContext(Dispatchers.Default + scheduled) {
             withTimeout(10_000) { host.prove(proof("deal-1", refuseAtGrant = { scheduled.refuseAtGrant() }), upgrade) }

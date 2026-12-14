@@ -85,8 +85,8 @@ class HostedNotaryProver(
             val outcome = try {
                 host.prove(
                     HostedProofRequest(request, credential.token, steamSessionId, proxy, proxyRequired, {
-                        tokenExpiringFailure(credential)
-                            ?: scheduled?.refuseAtGrant?.invoke()
+                        // The scheduler first: a withdrawn request is no failure, however short the token.
+                        scheduled?.refuseAtGrant?.invoke() ?: tokenExpiringFailure(credential)
                     }),
                     upgrade,
                 )
