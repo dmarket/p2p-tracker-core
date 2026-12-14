@@ -1029,24 +1029,9 @@ class TradeTrackerLoop(
         // A create that never reached Steam is not answered FAILED where that would fault the seller.
         val report = directive.action != DirectiveAction.CREATE_OFFER || config.reportUnsentCreates
         if (report) reportOutcome(directive.outcome(DirectiveStatus.FAILED, error = BUYER_ROLE_WRITE_ERROR))
-        emit(
-            LifecycleEvent.DirectiveDropped(
-                directive.action.wireName,
-                directive.directiveId.value,
-                BUYER_ROLE_WRITE_ERROR,
-                steamOfferId = directive.steamOfferId?.value,
-            ),
-        )
+        emit(directive.dropped(BUYER_ROLE_WRITE_ERROR, namingDeal = false))
         if (!report) return false
-        emit(
-            LifecycleEvent.DirectiveExecuted(
-                directive.action.wireName,
-                DirectiveStatus.FAILED.name,
-                steamOfferId = directive.steamOfferId?.value,
-                dealId = directive.dealId?.value,
-                error = BUYER_ROLE_WRITE_ERROR,
-            ),
-        )
+        emit(directive.executedFailed(BUYER_ROLE_WRITE_ERROR))
         return false
     }
 
@@ -1167,14 +1152,29 @@ class TradeTrackerLoop(
     )
 
     /** A leased offer write this client does not run, told with its deal. */
-    private suspend fun emitDropped(directive: Directive, reason: String) = emit(
+    private suspend fun emitDropped(directive: Directive, reason: String) = emit(directive.dropped(reason))
+
+    /**
+     * The [LifecycleEvent.DirectiveDropped] of this directive, the one way every path builds it: its offer always, its
+     * deal when [namingDeal] (the paths that predate the field keep their events as they were), and [kind] for a
+     * directive whose action this build does not know.
+     */
+    private fun Directive.dropped(reason: String, namingDeal: Boolean = true, kind: String = action.wireName) =
         LifecycleEvent.DirectiveDropped(
-            directive.action.wireName,
-            directive.directiveId.value,
+            kind,
+            directiveId.value,
             reason,
-            directive.dealId?.value,
-            directive.steamOfferId?.value,
-        ),
+            dealId = if (namingDeal) dealId?.value else null,
+            steamOfferId = steamOfferId?.value,
+        )
+
+    /** The FAILED [LifecycleEvent.DirectiveExecuted] of a write this directive never sent, with its deal and offer. */
+    private fun Directive.executedFailed(error: String) = LifecycleEvent.DirectiveExecuted(
+        action.wireName,
+        DirectiveStatus.FAILED.name,
+        steamOfferId = steamOfferId?.value,
+        dealId = dealId?.value,
+        error = error,
     )
 
     /**
@@ -2516,14 +2516,7 @@ class TradeTrackerLoop(
      */
     private suspend fun announceDirectiveGate(heartbeat: HeartbeatResponse): Int {
         heartbeat.directives.forEach {
-            emit(
-                LifecycleEvent.DirectiveDropped(
-                    it.action.wireName,
-                    it.directiveId.value,
-                    "directive execution is disabled on this client",
-                    steamOfferId = it.steamOfferId?.value,
-                ),
-            )
+            emit(it.dropped("directive execution is disabled on this client", namingDeal = false))
         }
         return 0
     }
@@ -2535,25 +2528,11 @@ class TradeTrackerLoop(
         resendHandledOutcomes(plan.alreadyHandled)
         // Surface every directive this client refuses, then answer for the ones that are answerable.
         plan.dropped.forEach {
-            emit(
-                LifecycleEvent.DirectiveDropped(
-                    it.directive.action.wireName,
-                    it.directive.directiveId.value,
-                    it.reason,
-                    steamOfferId = it.directive.steamOfferId?.value,
-                ),
-            )
+            emit(it.directive.dropped(it.reason, namingDeal = false))
         }
         plan.unsupported.forEach {
-            emit(
-                LifecycleEvent.DirectiveDropped(
-                    // The backend's own token, not our UNKNOWN placeholder — see DirectiveDropped.kind.
-                    kind = it.rawAction ?: it.action.wireName,
-                    directiveId = it.directiveId.value,
-                    reason = UNSUPPORTED_ACTION_REASON,
-                    steamOfferId = it.steamOfferId?.value,
-                ),
-            )
+            // The backend's own token, not our UNKNOWN placeholder — see DirectiveDropped.kind.
+            emit(it.dropped(UNSUPPORTED_ACTION_REASON, namingDeal = false, kind = it.rawAction ?: it.action.wireName))
         }
         // ABOVE the executability gate on purpose: a heartbeat that leases nothing but refusals is
         // exactly the case this reporting exists for, and returning first would leave those leases held
@@ -3123,24 +3102,10 @@ class TradeTrackerLoop(
                 CreateOfferResult.AccountMismatch(linkedSteamId ?: credential.subjectSteamId, credential.subjectSteamId),
             )
             if (!config.reportUnsentCreates) {
-                emit(
-                    LifecycleEvent.DirectiveDropped(
-                        directive.action.wireName,
-                        directive.directiveId.value,
-                        ACCOUNT_MISMATCH_ERROR,
-                        steamOfferId = directive.steamOfferId?.value,
-                    ),
-                )
+                emit(directive.dropped(ACCOUNT_MISMATCH_ERROR, namingDeal = false))
                 return WriteAttempt(stopChain = true, reason = ACCOUNT_MISMATCH_ERROR)
             }
-            emit(
-                LifecycleEvent.DirectiveExecuted(
-                    "create_offer",
-                    DirectiveStatus.FAILED.name,
-                    dealId = directive.dealId?.value,
-                    error = ACCOUNT_MISMATCH_ERROR,
-                ),
-            )
+            emit(directive.executedFailed(ACCOUNT_MISMATCH_ERROR))
             return WriteAttempt(
                 outcome = directive.outcome(DirectiveStatus.FAILED, error = ACCOUNT_MISMATCH_ERROR),
                 stopChain = true,
@@ -3297,15 +3262,7 @@ class TradeTrackerLoop(
         // Report FAILED to release the lease; nothing was written, so no markHandled — a re-lease is simply
         // re-blocked.
         if (!accountAllowsWrite(linkedSteamId, credential.subjectSteamId, directive.action.wireName)) {
-            emit(
-                LifecycleEvent.DirectiveExecuted(
-                    "cancel_offer",
-                    DirectiveStatus.FAILED.name,
-                    steamOfferId = directive.steamOfferId?.value,
-                    dealId = directive.dealId?.value,
-                    error = ACCOUNT_MISMATCH_ERROR,
-                ),
-            )
+            emit(directive.executedFailed(ACCOUNT_MISMATCH_ERROR))
             return WriteAttempt(outcome = directive.outcome(DirectiveStatus.FAILED, error = ACCOUNT_MISMATCH_ERROR))
         }
         // Role guard: a buyer-role deal earns no write on either surface. Cancel matters as much as create —
