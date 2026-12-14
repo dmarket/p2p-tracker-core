@@ -14,6 +14,11 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Fixed
+
+- A deal the backend watches on both axes (an escrowed trade, and the freeze that comes out of it) is proved on the transfer axis only: the offer proof of Steam's hold clearing was refused as the wrong read every time, at the cost of one notary session.
+- A queued proof whose deal the latest heartbeat moves to the other axis is withdrawn (`ProofSuppressed`), is not started when its slot comes, and is not sent if it was made meanwhile; the deal's transition is asked for anew on the axis that counts.
+
 ## [2.0.0-beta] - 2026-12-10
 
 ### Added

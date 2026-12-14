@@ -77,6 +77,7 @@ import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusReport
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
+import com.dmarket.p2p.tracker.model.marketplace.mayProveOn
 import com.dmarket.p2p.tracker.model.marketplace.watches
 import com.dmarket.p2p.tracker.model.steam.CreateLease
 import com.dmarket.p2p.tracker.model.steam.InventoryScan
@@ -291,6 +292,13 @@ private const val REPORT_CLAIM_SPENT = "already reported unproven; awaiting a pr
  * waits one cycle rather than buying a second MPC session for the same fact.
  */
 private const val SUPERSEDED_BY_DEMAND = "a freshness demand on this axis is proving the same read this cycle"
+
+/**
+ * `ProofSuppressed.reason` for a proof withdrawn because the deal's latest heartbeat no longer admits its axis
+ * ([com.dmarket.p2p.tracker.model.marketplace.mayProveOn]): the backend has moved the deal to a phase that verifies the
+ * other axis, and would refuse this proof as the wrong read. Its transition is asked anew on the axis that counts.
+ */
+private const val AXIS_NO_LONGER_WATCHED = "the deal's latest watch no longer admits a proof on this axis"
 
 /** `DeadOfferClaimReleased.trigger`: the deal-watch read of a tracked offer saw it closed. */
 private const val DEAD_OFFER_TRIGGER_WATCH = "watch"
@@ -3561,6 +3569,7 @@ class TradeTrackerLoop(
         pendingProofs.values.removeAll { it.dealId !in trackedIds }
         // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
         left.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        withdrawOffAxisProofs()
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -4270,6 +4279,27 @@ class TradeTrackerLoop(
         }
     }
 
+    /**
+     * Withdraws every request whose deal's latest watch no longer admits its axis, the way a deal that left tracking
+     * is withdrawn: the scheduler drops the deal's requests, a proof still running is dropped with them, and the next
+     * pass asks anew for what the deal's phase verifies. A demanded proof is exempt, as it is from the gate itself.
+     */
+    private suspend fun withdrawOffAxisProofs() {
+        val offAxis = pendingProofs.values.filter { !it.axisAdmitted() }
+        if (offAxis.isEmpty()) return
+        val deals = offAxis.mapTo(LinkedHashSet()) { it.dealId }
+        pendingProofs.values.removeAll { it.dealId in deals }
+        deals.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        offAxis.forEach { emit(LifecycleEvent.ProofSuppressed(it.dealId.value, it.sourceWireName, AXIS_NO_LONGER_WATCHED)) }
+    }
+
+    /**
+     * Whether [dealId]'s latest watch still admits a proof on [source]. A deal the latest tracking does not name is not
+     * judged here: dropping it is the tracking pass's.
+     */
+    private fun axisStillAdmitted(dealId: DealId, source: TradeStatusSource): Boolean =
+        lastActiveTracking?.firstOrNull { it.dealId == dealId }?.mayProveOn(source) ?: true
+
     /** What the scheduler runs and tells: one proof of the loop, made when it is granted a slot, delivered by [reportScope]. */
     private inner class OffCycleProof(
         private val slot: Any,
@@ -4298,6 +4328,11 @@ class TradeTrackerLoop(
         var attemptFailed = false
             private set
 
+        val sourceWireName: String get() = source.wireName
+
+        /** Whether the deal's latest heartbeat still admits this proof's axis; a demanded proof always is. */
+        fun axisAdmitted(): Boolean = demanded || axisStillAdmitted(dealId, source)
+
         override fun onAttemptFailed() {
             attemptFailed = true
         }
@@ -4312,6 +4347,16 @@ class TradeTrackerLoop(
         }
 
         override suspend fun prove(): ProofSubmission {
+            // Checked again as the slot is granted, against the latest heartbeat: a request whose deal moved to the other
+            // axis since it was asked starts no prover for a proof the backend would refuse as the wrong read.
+            if (!axisAdmitted()) {
+                if (pending) {
+                    release()
+                    proofScheduler?.cancel(dealId)
+                    emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+                }
+                throw ProofNotMadeException(dealId)
+            }
             startedAt = clock.now()
             // The session the cycle held may be gone after a long wait for a slot: the account's own, as of now.
             val live = credentials.current() ?: credential
@@ -4339,6 +4384,11 @@ class TradeTrackerLoop(
         fun deliverKept(kept: UndeliveredProof) = launchDelivery { deliverAndSettle(kept.proof, kept, kept.provedFrom) }
 
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
+            // And once more before the bytes go: the deal may have moved to the other axis while the proof ran.
+            if (!axisAdmitted()) {
+                emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED))
+                return
+            }
             val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
             // Withdrawn while it was on its way (the deal left tracking, or a new offer replaced the one it proves): the
             // backend has ruled on another offer's transition, and nothing of this deal's standing follows from it.

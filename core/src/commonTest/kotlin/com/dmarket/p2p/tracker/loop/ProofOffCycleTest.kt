@@ -29,6 +29,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -82,6 +83,7 @@ class ProofOffCycleTest {
         progress: TrackerProgressStore = InMemoryTrackerProgressStore(),
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
         steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
+        notary: FakeNotaryProver = FakeNotaryProver(),
     ) = TradeTrackerLoop(
         config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
         marketplace = marketplace,
@@ -94,7 +96,7 @@ class ProofOffCycleTest {
         scheduler = FakeScheduler(),
         clock = clock,
         deviceId = FakeDeviceIdStore(),
-        notary = FakeNotaryProver(),
+        notary = notary,
         progress = progress,
         unprovenClaims = unproven,
         eventObserver = events,
@@ -240,6 +242,35 @@ class ProofOffCycleTest {
         advanceUntilIdle()
         assertTrue(mp.proofsSubmitted.isEmpty(), "the old offer's bytes are dropped")
         assertTrue(progress.loadAcceptedProofs().isEmpty(), "no verdict of the old offer stands for the new one")
+    }
+
+    @Test
+    fun a_deal_that_moves_to_both_axes_withdraws_its_offer_proof_and_a_late_one_is_neither_made_nor_sent() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val notary = FakeNotaryProver()
+        val events = RecordingEventObserver()
+        val loop = loop(mp, held, backgroundScope, clock, events = events, notary = notary)
+        loop.runOnce()
+        val request = held.requests.single()
+
+        // Steam's hold took the trade: the backend now watches both axes and verifies the transfer axis only.
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertEquals(listOf(DealId("d1")), held.cancelled, "withdrawn in the same pass as the heartbeat that moved it")
+        assertEquals(1, held.requests.size, "no offer proof is asked for again on the transfer-axis phase")
+        assertTrue(
+            events.events.filterIsInstance<LifecycleEvent.ProofSuppressed>().any { it.dealId == "d1" && it.source == "offer" },
+            "the withdrawal is said",
+        )
+        // A slot granted to the withdrawn request anyway starts no prover, and its bytes, if any, are not sent.
+        assertFailsWith<RuntimeException> { request.session.prove() }
+        assertTrue(notary.proven.isEmpty(), "no MPC session is spent on a proof the backend would refuse")
+        advanceUntilIdle()
+        assertTrue(mp.proofsSubmitted.isEmpty())
     }
 
     @Test

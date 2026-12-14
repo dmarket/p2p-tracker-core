@@ -13,6 +13,7 @@ import com.dmarket.p2p.tracker.model.marketplace.ProofSite
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.model.marketplace.mayProveOn
 import com.dmarket.p2p.tracker.support.T0
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -524,6 +525,37 @@ class TrackerTickTest {
         assertEquals(1, plan.reports.size)
         assertEquals(TradeStatusSource.OFFER, plan.reports.single().source)
         assertEquals(3, plan.reports.single().steamStatusCode)
+    }
+
+    @Test
+    fun a_deal_watched_on_both_axes_proves_the_transfer_axis_only() {
+        // An escrowed trade: the backend watches the offer to see Steam's hold clear (11 -> 3) and the transfer to see
+        // the trade rolled back, but verifies a proof on the transfer axis alone. An offer proof of the clearing was
+        // refused as the wrong read every time ("the proof covers the sent-offers list, not the trade history").
+        val both = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY)
+        val offer = TrackerTick.reduce(
+            T0,
+            activeTracking = listOf(tracked(proofRequired = true, watch = both)),
+            observed = mapOf(DealId("deal-1") to ObservedTrade(offerState = 3)),
+            reported = emptyMap(),
+        )
+        assertTrue(offer.proofIntents.isEmpty(), "no offer proof for a deal the backend verifies on the transfer axis")
+        assertEquals(listOf(3), offer.reports.map { it.steamStatusCode }, "the offer code is still reported")
+
+        val history = TrackerTick.reduce(
+            T0,
+            activeTracking = listOf(tracked(proofRequired = true, watch = both)),
+            observed = mapOf(DealId("deal-1") to ObservedTrade(historyStatus = 3)),
+            reported = emptyMap(),
+        )
+        assertEquals(listOf(TradeStatusSource.HISTORY), history.proofIntents.map { it.source })
+
+        // The transfer axis under its other name counts the same.
+        val statusSpelling = tracked(proofRequired = true, watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_STATUS))
+        assertFalse(statusSpelling.mayProveOn(TradeStatusSource.OFFER))
+        assertTrue(statusSpelling.mayProveOn(TradeStatusSource.HISTORY))
+        // The offer axis alone still proves on the offer axis.
+        assertTrue(tracked(proofRequired = true).mayProveOn(TradeStatusSource.OFFER))
     }
 
     @Test
