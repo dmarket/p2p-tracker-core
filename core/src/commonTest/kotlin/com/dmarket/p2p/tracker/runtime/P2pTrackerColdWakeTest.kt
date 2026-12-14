@@ -96,6 +96,12 @@ class P2pTrackerColdWakeTest {
     private var historyStatus: Int? = null
     private val trade = TradeId("744935517744884653")
 
+    /** The history row's `time_mod`, in epoch seconds; `null` leaves it out. */
+    private var historyModifiedAt: Long? = null
+
+    /** The reversal notification (type 29) Steam lists for bob at [historyModifiedAt]; off lists none. */
+    private var reversalNotification = false
+
     /** The session cookie is live, but its token names another account, so no credential can be read from it. */
     private var tokenUnreadable = false
 
@@ -193,9 +199,14 @@ class P2pTrackerColdWakeTest {
             path == endpoints.getTradeHistoryPath || path == endpoints.getTradeStatusPath -> {
                 val row = historyStatus?.let {
                     """{"tradeid":"${trade.value}","steamid_other":"${bob.value}","time_init":1785929600,"status":$it,
+                       ${historyModifiedAt?.let { t -> "\"time_mod\":$t," }.orEmpty()}
                        "assets_given":[{"appid":730,"contextid":"2","assetid":"a-1"}]}"""
                 }
                 respond("""{"response":{"trades":[${row.orEmpty()}]}}""")
+            }
+            path == endpoints.getSteamNotificationsPath -> {
+                val entry = """{"notification_type":29,"actor":"39734274","timestamp":$historyModifiedAt}"""
+                respond("""{"response":{"notifications":[${if (reversalNotification) entry else ""}]}}""")
             }
             community && path == "/tradeoffer/new/send" -> {
                 if (createHang == Hang.BEFORE_THE_OFFER) awaitCancellation()
@@ -344,6 +355,22 @@ class P2pTrackerColdWakeTest {
             listOf(3, 12),
             marketplace.tradeStatusReports.filter { it.source == TradeStatusSource.HISTORY }.map { it.steamStatusCode },
         )
+    }
+
+    @Test
+    fun a_reversal_seen_on_a_wake_is_reported_with_the_counterparty_who_made_it() = runTest {
+        signedInEarlier()
+        lease(tracking = listOf(sellerDeal(watch = setOf(WatchTarget.GET_TRADE_HISTORY), tradeId = trade)))
+        historyStatus = 3
+        process().tracker.onPush(wake("watch"))
+
+        historyStatus = 12
+        historyModifiedAt = 1785933200
+        reversalNotification = true
+        clock.advance(61.minutes)
+        assertEquals(WakeOutcome.DONE, process().tracker.onPush(wake("watch", id = "w-2")))
+        val reversal = marketplace.tradeStatusReports.single { it.source == TradeStatusSource.HISTORY && it.steamStatusCode == 12 }
+        assertEquals(bob, reversal.reversalInitiatorSteamId)
     }
 
     // ---- create_offer: the outcome kept until /trade-actions takes it -----------------------------------------------

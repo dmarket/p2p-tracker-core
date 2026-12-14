@@ -11,6 +11,7 @@ import com.dmarket.p2p.tracker.client.steam.CookieSteamSessionScraper
 import com.dmarket.p2p.tracker.client.steam.HeaderSessionSteamOfferCanceller
 import com.dmarket.p2p.tracker.client.steam.HeaderSessionSteamOfferCreator
 import com.dmarket.p2p.tracker.client.steam.KtorSteamInventoryReader
+import com.dmarket.p2p.tracker.client.steam.KtorSteamNotificationReader
 import com.dmarket.p2p.tracker.client.steam.KtorSteamReadClient
 import com.dmarket.p2p.tracker.client.steam.KtorSteamWebSessionGateway
 import com.dmarket.p2p.tracker.client.steam.WebCookieJar
@@ -238,6 +239,7 @@ class MobileTracker(
                 ),
                 marketplace = marketplace,
                 steamReader = KtorSteamReadClient(steamHttp, config.steamEndpoints),
+                notifications = KtorSteamNotificationReader(steamHttp, config.steamEndpoints),
                 scraper = CookieSteamSessionScraper(sessionGateway),
                 sessionRefresher = refresher,
                 offerCreator = offerCreator,

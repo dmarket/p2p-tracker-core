@@ -14,6 +14,10 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Fixed
+
+- The mobile tracker now sends `reversalInitiatorSteamId` with a reversal it reports, as the web tracker does.
+
 ## [1.6.1-beta] - 2026-12-10
 
 ### Changed
