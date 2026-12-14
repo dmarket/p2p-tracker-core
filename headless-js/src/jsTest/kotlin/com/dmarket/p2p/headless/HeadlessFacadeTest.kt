@@ -222,6 +222,7 @@ class HeadlessFacadeTest {
             "steamTokenExpiresAtMs" to "null",
             "steamTokenSteamId" to "null",
             "trackedDealIds" to "array",
+            "trackedDeals" to "array",
             "updateDueTimeMs" to "null",
             "updateRequired" to "boolean",
         )
@@ -229,7 +230,9 @@ class HeadlessFacadeTest {
         assertEquals("{}", json(fresh.dealDeadlines))
 
         host.backend.heartbeatBody = """
-            {"activeTracking":[{"dealId":"deal-1","watch":["GetTradeOffer"],"deadlineTime":"2026-06-16T13:00:00Z"}],
+            {"activeTracking":[{"dealId":"deal-1","watch":["GetTradeOffer"],"deadlineTime":"2026-06-16T13:00:00Z",
+                                "steamOfferId":"555","transactionId":"tx-1"},
+                               {"dealId":"deal-2","watch":["GetTradeOffer"],"transactionId":""}],
              "ttlSeconds":100,"linkedSteamId":"$STEAM_ID","updateRequired":true,"updateDueTime":"2026-07-01T00:00:00Z"}
         """.trimIndent()
         pushTradingApiKey(handle, PUBLIC_KEY, SECRET_SEED).await()
@@ -252,7 +255,13 @@ class HeadlessFacadeTest {
         assertEquals((T0 + 3.hours).toEpochMilliseconds().toDouble(), state.steamTokenExpiresAtMs, "the token's exp")
         assertEquals(T0.toEpochMilliseconds().toDouble(), state.readySinceMs)
         assertEquals(listOf(STEAM_ID, STEAM_ID), listOf(state.steamTokenSteamId, state.linkedSteamId))
-        assertEquals(listOf("deal-1"), (state.trackedDealIds as Array<String>).toList())
+        assertEquals(listOf("deal-1", "deal-2"), (state.trackedDealIds as Array<String>).toList())
+        assertEquals(
+            """[{"dealId":"deal-1","steamOfferId":"555","transactionId":"tx-1"},""" +
+                """{"dealId":"deal-2","steamOfferId":null,"transactionId":null}]""",
+            json(state.trackedDeals),
+            "each deal with its offer and its record; an unset one is null",
+        )
         assertEquals("""{"deal-1":${(T0 + 1.hours).toEpochMilliseconds()}}""", json(state.dealDeadlines))
         assertEquals(true, state.updateRequired)
         assertEquals(1_782_864_000_000.0, state.updateDueTimeMs)

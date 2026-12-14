@@ -96,6 +96,13 @@ internal fun HeadlessTrackerState.toJs(): dynamic {
     o.linkedSteamId = linkedSteamId?.value
     o.readySinceMs = readySince.epochMs()
     o.trackedDealIds = trackedDealIds.map { it.value }.toTypedArray()
+    o.trackedDeals = trackedDeals.map { deal ->
+        val d = plainObject()
+        d.dealId = deal.dealId.value
+        d.steamOfferId = deal.steamOfferId?.value
+        d.transactionId = deal.transactionId
+        d
+    }.toTypedArray()
     o.clockOffsetMs = clockOffset?.inWholeMilliseconds?.toDouble()
     o.clockSkewed = clockSkewed
     o.steamNotLinked = steamNotLinked

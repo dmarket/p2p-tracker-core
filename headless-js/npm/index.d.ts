@@ -177,6 +177,13 @@ export type SteamTokenPushResult =
     | { readonly type: "wrongAccount"; readonly tokenSteamId: string; readonly linkedSteamId: string | null }
     | { readonly type: "invalid"; readonly reason: string };
 
+/** One tracked deal of {@link TrackerState.trackedDeals}. */
+export interface TrackedDealRef {
+    readonly dealId: string;
+    readonly steamOfferId: string | null;
+    readonly transactionId: string | null;
+}
+
 /** What the tracker holds right now, without either secret. */
 export interface TrackerState {
     readonly hasTradingApiKey: boolean;
@@ -185,6 +192,12 @@ export interface TrackerState {
     readonly linkedSteamId: string | null;
     readonly readySinceMs: number | null;
     readonly trackedDealIds: readonly string[];
+    /**
+     * The same deals with what tells one attempt of a deal from another: the Steam offer bound to it (`null` before one
+     * is) and its deal record (`null` from a backend that does not send it). A deal id is reused when a buyer buys the
+     * same offer again.
+     */
+    readonly trackedDeals: readonly TrackedDealRef[];
     readonly clockOffsetMs: number | null;
     readonly clockSkewed: boolean;
     readonly steamNotLinked: boolean;

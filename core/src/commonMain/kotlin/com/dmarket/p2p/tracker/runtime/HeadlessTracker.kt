@@ -115,6 +115,13 @@ class HeadlessPlatform(
 )
 
 /**
+ * One tracked deal as the backend named it: its [dealId], the Steam offer bound to it ([steamOfferId], `null` before one
+ * is), and its deal record ([transactionId], `null` from a backend that does not send it). A deal id is reused when a
+ * buyer buys the same offer again; the record and the offer tell the attempts apart.
+ */
+data class TrackedDealRef(val dealId: DealId, val steamOfferId: OfferId?, val transactionId: String?)
+
+/**
  * What a [HeadlessTracker] holds right now, without either secret.
  *
  * @property hasTradingApiKey whether a DMarket key is held.
@@ -124,6 +131,8 @@ class HeadlessPlatform(
  * @property readySince since when, as of the last cycle, the tracker has owed heartbeats — a key held, and a live
  *   token or a bound account; `null` while it does not. A heartbeat is owed only from then.
  * @property trackedDealIds the deals the last heartbeat asked this device to track.
+ * @property trackedDeals the same deals with what tells one attempt of a deal from another: the Steam offer the backend
+ *   bound to it and its deal record ([TrackedDealRef]). A deal id is reused when a buyer buys the same offer again.
  * @property clockOffset how far DMarket's clock (the `Date` of its last reply) is ahead of this host's; `null`
  *   before a reply. Past [HeadlessTracker.MAX_CLOCK_SKEW] the gateway refuses every signature.
  * @property steamNotLinked whether the last heartbeat was refused because the DMarket account links no Steam
@@ -151,6 +160,7 @@ data class HeadlessTrackerState(
     val linkedSteamId: SteamId?,
     val readySince: Instant?,
     val trackedDealIds: List<DealId> = emptyList(),
+    val trackedDeals: List<TrackedDealRef> = emptyList(),
     val clockOffset: Duration? = null,
     val steamNotLinked: Boolean = false,
     val updateRequired: Boolean = false,
@@ -560,6 +570,7 @@ class HeadlessTracker(
             linkedSteamId = loop.linkedSteamId,
             readySince = readySince,
             trackedDealIds = loop.trackedDealIds,
+            trackedDeals = loop.trackedDeals.map { TrackedDealRef(it.dealId, it.steamOfferId, it.transactionId) },
             clockOffset = clockOffset,
             steamNotLinked = steamNotLinked,
             updateRequired = updateRequired,

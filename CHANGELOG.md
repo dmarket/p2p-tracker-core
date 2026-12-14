@@ -14,6 +14,11 @@ GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- Headless: `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another.
+- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s), for the same reason.
+
 ### Fixed
 
 - A deal the backend watches on both axes (an escrowed trade, and the freeze that comes out of it) is proved on the transfer axis only: the offer proof of Steam's hold clearing was refused as the wrong read every time, at the cost of one notary session.

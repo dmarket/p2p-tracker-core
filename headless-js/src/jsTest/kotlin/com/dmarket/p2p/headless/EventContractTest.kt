@@ -25,7 +25,13 @@ class EventContractTest {
         // Read by health.
         LifecycleEvent.CycleStarted,
         LifecycleEvent.HeartbeatSent(ttlSeconds = 100, trackingCount = 2, directiveCount = 1),
-        LifecycleEvent.DirectiveDropped("cancel_offer", "dir-2", STEAM_SESSION_MISSING_DROP_REASON, dealId = "deal-1"),
+        LifecycleEvent.DirectiveDropped(
+            "cancel_offer",
+            "dir-2",
+            STEAM_SESSION_MISSING_DROP_REASON,
+            dealId = "deal-1",
+            steamOfferId = "555",
+        ),
         LifecycleEvent.ReLoginNeeded(axis = "steam"),
         LifecycleEvent.MarketplaceServerError(endpoint = "heartbeat", statusCode = 502),
         LifecycleEvent.LinkedSteamIdMismatch(linkedSteamId = STEAM_ID, tokenSteamId = OTHER_STEAM_ID),

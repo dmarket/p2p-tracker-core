@@ -63,6 +63,7 @@ fun LifecycleEvent.toWireJson(): String = buildJsonObject {
             put("reason", event.reason)
             // Only when set: the browser path never sets it, and its events stay as they were.
             event.dealId?.let { put("dealId", it) }
+            event.steamOfferId?.let { put("steamOfferId", it) }
         }
         is LifecycleEvent.CreateUnanswered -> {
             put("event", "CreateUnanswered")

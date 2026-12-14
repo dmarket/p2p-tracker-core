@@ -1157,8 +1157,15 @@ class TradeTrackerLoop(
     )
 
     /** A leased offer write this client does not run, told with its deal. */
-    private suspend fun emitDropped(directive: Directive, reason: String) =
-        emit(LifecycleEvent.DirectiveDropped(directive.action.wireName, directive.directiveId.value, reason, directive.dealId?.value))
+    private suspend fun emitDropped(directive: Directive, reason: String) = emit(
+        LifecycleEvent.DirectiveDropped(
+            directive.action.wireName,
+            directive.directiveId.value,
+            reason,
+            directive.dealId?.value,
+            directive.steamOfferId?.value,
+        ),
+    )
 
     /**
      * Says out loud that a leased `create_offer` was not attempted, and why.
