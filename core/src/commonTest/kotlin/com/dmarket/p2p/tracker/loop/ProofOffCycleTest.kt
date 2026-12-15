@@ -7,6 +7,7 @@ import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
+import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TrackerMode
 import com.dmarket.p2p.tracker.model.TradeId
 import com.dmarket.p2p.tracker.model.marketplace.DealRole
@@ -38,6 +39,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -99,13 +101,16 @@ class ProofOffCycleTest {
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
         steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
         notary: NotaryProver = FakeNotaryProver(),
+        config: LoopConfig = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
+        vault: FakeCredentialVault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
+        scraper: FakeSteamSessionScraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
     ) = TradeTrackerLoop(
-        config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
+        config = config,
         marketplace = marketplace,
         steamReader = steamReader,
         credentials = SteamCredentialProvider(
-            vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
-            scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
+            vault = vault,
+            scraper = scraper,
             clock = clock,
         ),
         scheduler = FakeScheduler(),
@@ -376,6 +381,57 @@ class ProofOffCycleTest {
 
         assertTrue(onHeartbeat == null, "the proof was told between the heartbeat and the pass")
         assertTrue(mp.proofsSubmitted.isEmpty(), "the backend would verify it on the transfer axis and refuse it")
+    }
+
+    @Test
+    fun a_heartbeat_with_no_steam_session_withdraws_a_proof_whose_axis_it_no_longer_admits() = runTest {
+        val clock = FakeClock()
+        val linked = HeartbeatResponse(activeTracking = listOf(deal()), ttlSeconds = 60, linkedSteamId = SteamId("76561198000000001"))
+        val mp = FakeMarketplaceClient(heartbeatResponse = linked)
+        val held = HeldScheduler()
+        val config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background, heartbeatWithoutCredential = true)
+        val vault = FakeCredentialVault(steamCredential = fakeSteamCredential())
+        val scraper = FakeSteamSessionScraper(result = fakeSteamCredential())
+        val events = RecordingEventObserver()
+        val loop = loop(mp, held, backgroundScope, clock, events = events, config = config, vault = vault, scraper = scraper)
+        loop.runOnce()
+        val request = held.requests.single()
+
+        // The Steam session is gone; the next heartbeat goes out without it and moves the deal to both axes.
+        vault.clearSteamCredential()
+        scraper.result = null
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = linked.copy(activeTracking = listOf(escrowed))
+        val sent = mp.heartbeatsSent.size
+        loop.cycle(clock)
+
+        assertEquals(sent + 1, mp.heartbeatsSent.size, "the credentialless heartbeat went out")
+        assertEquals(false, mp.heartbeatsSent.last().foreground, "without a Steam session: foreground false")
+        assertEquals(listOf(request.session), held.withdrawn, "withdrawn as the tracking came in, with no pass to watch")
+    }
+
+    @Test
+    fun undelivered_bytes_of_an_axis_the_deal_has_left_are_not_kept_for_a_resend() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val loop = loop(mp, held, backgroundScope, clock)
+        loop.runOnce()
+        val request = held.requests.single()
+        // The proof is made; its delivery fails in transit, so its bytes are kept for a resend within the hour.
+        mp.submitProofThrowable = RuntimeException("connection reset")
+        request.session.onOutcome(ProofOutcome.Proved(request.session.prove()))
+        advanceUntilIdle()
+        assertTrue(loop.hasUndeliveredProof(DealId("d1")), "kept after a failed delivery")
+        val tried = mp.proofsSubmitted.size
+
+        mp.submitProofThrowable = null
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertFalse(loop.hasUndeliveredProof(DealId("d1")), "the offer axis is no longer admitted: its bytes are gone")
+        assertEquals(tried, mp.proofsSubmitted.size, "and never sent again")
     }
 
     @Test

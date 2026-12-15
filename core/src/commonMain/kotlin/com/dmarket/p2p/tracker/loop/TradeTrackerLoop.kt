@@ -1855,7 +1855,7 @@ class TradeTrackerLoop(
         val mismatched = AccountBinding.evaluate(linkedSteamId, credential.subjectSteamId) == AccountBindingStatus.MISMATCH
         setMismatchTokenSteamId(if (mismatched) credential.subjectSteamId else null)
         if (!mismatched) scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (mismatched) {
@@ -1915,7 +1915,7 @@ class TradeTrackerLoop(
         val mismatched = AccountBinding.evaluate(linked, session) == AccountBindingStatus.MISMATCH
         setMismatchTokenSteamId(if (mismatched) session else null)
         if (!mismatched) scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (mismatched) linked?.let { emit(LifecycleEvent.LinkedSteamIdMismatch(it.value, session.value)) }
@@ -2116,7 +2116,7 @@ class TradeTrackerLoop(
         val heartbeat = heartbeatOrNull(linked, foreground = false) ?: return TickOutcome.EMPTY
         lastLinkedSteamId = heartbeat.linkedSteamId
         scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (directivesEnabled) {
@@ -3553,7 +3553,6 @@ class TradeTrackerLoop(
         // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
         // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
         withdrawRequestsOf(pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } })
-        withdrawOffAxisProofs()
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -4271,13 +4270,25 @@ class TradeTrackerLoop(
     }
 
     /**
+     * Takes the tracking a heartbeat served, on every path that heartbeats, credentialless or not, and lets go of what its
+     * axes no longer admit ([withdrawOffAxisProofs]) at once: a running prover is stopped then, not when a later pass gets
+     * to it.
+     */
+    private fun installTracking(tracking: List<TrackedDeal>) {
+        lastActiveTracking = tracking
+        withdrawOffAxisProofs()
+    }
+
+    /**
      * Withdraws, one by one, the requests whose deal's latest watch no longer admits their axis: each leaves the loop and
      * the scheduler ([ProofScheduler.withdraw]), a prover running for it is stopped, and the next pass asks anew for what
-     * the deal's phase verifies. The deal's other requests, an admitted axis's or a demanded proof, are not touched.
+     * the deal's phase verifies. The deal's other requests, an admitted axis's or a demanded proof, are not touched. The
+     * bytes kept from a transition proof on such an axis go too: no intent will send them again, and they must not count
+     * as a resend owed ([hasUndeliveredProof]). A demanded proof's kept bytes stay, as the demand is exempt from the gate.
      */
-    private suspend fun withdrawOffAxisProofs() {
-        val offAxis = pendingProofs.values.filter { !it.axisAdmitted() }
-        offAxis.forEach { it.withdrawOffAxis() }
+    private fun withdrawOffAxisProofs() {
+        pendingProofs.values.filter { !it.axisAdmitted() }.forEach { it.withdrawOffAxis() }
+        dropUndeliveredProofs { slot, dealId -> slot is ProofIntent && !axisStillAdmitted(dealId, slot.source) }
     }
 
     /**
