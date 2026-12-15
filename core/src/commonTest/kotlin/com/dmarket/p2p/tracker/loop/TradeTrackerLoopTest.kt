@@ -2990,6 +2990,21 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun with_not_actionable_a_spent_cancel_names_its_offer_in_the_event_and_not_in_the_report() = runTest {
+        val mp = cancelHeartbeat()
+        val events = RecordingEventObserver()
+        val canceller = FakeSteamOfferCanceller(result = CancelOfferResult.NotLive)
+        failedCancelLoop(6, mp, canceller = canceller, events = events, reportNotActionable = true).runOnce()
+
+        val executed = events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single()
+        assertEquals(DirectiveStatus.NOT_ACTIONABLE.name, executed.status)
+        assertEquals("offer-9", executed.steamOfferId, "a host keeping the cancel per attempt settles it by its offer")
+        val reported = mp.directiveOutcomes.single()
+        assertEquals(DirectiveStatus.NOT_ACTIONABLE, reported.status)
+        assertNull(reported.steamOfferId, "a cancel_offer report carries no offer id")
+    }
+
+    @Test
     fun with_not_actionable_on_an_eresult_11_stands_on_its_own_when_the_offer_cannot_be_read() = runTest {
         val mp = cancelHeartbeat()
         val reader = FakeSteamReadClient().apply { offerStatusesThrows = true }
