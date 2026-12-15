@@ -22,8 +22,8 @@ GitHub Release.
 
 ### Changed
 
-- `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others and returns `false`; its default cancels the whole deal and returns `true`, and the loop then lets go of every request of the deal and asks again for those it still wants, so an existing implementer still compiles and works. `ProofSession` and `ProofRequestContext` gain `refuseAtGrant`, which a host asks as it grants a slot, before the token's own check; a request withdrawn there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`), reported as no failure (DMA-1083).
-- JVM binary: the constructors and `copy` of `ProofRequestContext`, `LifecycleEvent.DirectiveDropped`, `LifecycleEvent.SteamWriteDeferred` and `ProofFailure.NotStarted` gain a parameter with a default. Source-compatible, but a consumer compiled against 2.0.0-beta that constructs one of them must be compiled again, or it fails with `NoSuchMethodError` (DMA-1083).
+- `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others and returns `false`; its default cancels the whole deal and returns `true`, and the loop then lets go of every request of the deal and asks again for those it still wants, so an existing implementer still compiles and works. `ProofSession` gains `refuseAtGrant`, and `ProofRequestContext` a second constructor that takes it by name (its first constructor is unchanged: a trailing lambda is still `onAttemptFailed`); a host asks it as it grants a slot, before the token's own check; a request withdrawn there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`), reported as no failure (DMA-1083).
+- JVM binary: the constructors and `copy` of `LifecycleEvent.DirectiveDropped`, `LifecycleEvent.SteamWriteDeferred` and `ProofFailure.NotStarted` gain a parameter with a default. Source-compatible, but a consumer compiled against 2.0.0-beta that constructs one of them must be compiled again, or it fails with `NoSuchMethodError` (DMA-1083).
 
 ### Fixed
 

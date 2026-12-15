@@ -190,6 +190,16 @@ class HostedNotaryProverTest {
     }
 
     @Test
+    fun a_trailing_lambda_on_a_request_context_is_still_its_on_attempt_failed_callback() {
+        var failed = 0
+        // The 2.0.0-beta call shape: the trailing lambda is onAttemptFailed, and nothing refuses at grant.
+        val context = ProofRequestContext(ProofRequestKind.Status, 1_000L) { failed++ }
+        context.onAttemptFailed()
+        assertEquals(1, failed)
+        assertEquals(null, context.refuseAtGrant())
+    }
+
+    @Test
     fun a_failure_keeps_its_structure_and_says_it_in_the_message() = runTest {
         val host = RecordingHost(HostedProofOutcome.Failed(ProofFailure.UpgradeRefused(503)))
         val failure = assertFailsWith<HostedProofException> { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential()) }
