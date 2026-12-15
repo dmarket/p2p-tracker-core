@@ -1141,11 +1141,15 @@ class TradeTrackerLoop(
         is CreateOfferResult.NotSent -> outcome(DirectiveStatus.FAILED, error = result.reason)
     }
 
-    private suspend fun emitExecuted(outcome: DirectiveOutcome) = emit(
+    /**
+     * The [LifecycleEvent.DirectiveExecuted] of [outcome], naming [offerId]: the offer a create made (the outcome's), or
+     * the offer a `cancel_offer` cancelled, which the event carries although the cancel's report to DMarket does not.
+     */
+    private suspend fun emitExecuted(outcome: DirectiveOutcome, offerId: OfferId? = outcome.steamOfferId) = emit(
         LifecycleEvent.DirectiveExecuted(
             outcome.action.wireName,
             outcome.status.name,
-            outcome.steamOfferId?.value,
+            offerId?.value,
             outcome.dealId?.value,
             outcome.error,
         ),
@@ -3334,7 +3338,7 @@ class TradeTrackerLoop(
             if (decision.status == DirectiveStatus.SUCCESS) {
                 directive.dealId?.let { claims.release(setOf(DealWriteKey(it, DirectiveAction.CREATE_OFFER))) }
             }
-            emitExecuted(outcome)
+            emitExecuted(outcome, offerId)
             checked?.let { emit(it) }
             val offerReport = cancelledOfferReport(directive, verdict, settled, activeTracking)
             WriteAttempt(outcome = outcome, wroteToSteam = settled, offerReport = offerReport) to outcome.takeIf { settled }.claimEnd()

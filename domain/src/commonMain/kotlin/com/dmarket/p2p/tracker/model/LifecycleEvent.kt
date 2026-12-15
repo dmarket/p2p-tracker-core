@@ -35,6 +35,7 @@ sealed interface LifecycleEvent {
 
     /**
      * A leased directive finished executing. [kind] = `create_offer`/`cancel_offer`/`report_inventory`.
+     * [steamOfferId] is the offer a create made, or the offer a `cancel_offer` names, whatever its status.
      * [dealId] is the deal it acted for, when it names one, and [error] the outcome's own error text — the
      * same redacted string the directive report carries to DMarket, so no more than DMarket already sees.
      */

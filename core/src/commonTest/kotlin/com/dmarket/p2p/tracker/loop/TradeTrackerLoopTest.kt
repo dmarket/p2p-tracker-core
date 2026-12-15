@@ -2746,6 +2746,31 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_cancel_names_its_offer_in_the_event_and_not_in_the_report() = runTest {
+        val cases = listOf(
+            DirectiveStatus.SUCCESS to FakeSteamOfferCanceller(),
+            DirectiveStatus.FAILED to FakeSteamOfferCanceller(failWith = IllegalStateException("HTTP 500")),
+        )
+        for ((status, canceller) in cases) {
+            val events = RecordingEventObserver()
+            val mp = FakeMarketplaceClient(
+                heartbeatResponse = HeartbeatResponse(directives = listOf(cancelDirective()), ttlSeconds = 60),
+            )
+            loop(marketplace = mp, canceller = canceller, directivesEnabled = true, eventObserver = events).runOnce()
+
+            val executed = events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single()
+            assertEquals("cancel_offer", executed.kind)
+            assertEquals(status.name, executed.status)
+            assertEquals("offer-9", executed.steamOfferId, "a host keeping the cancel per attempt settles it by its offer")
+            assertEquals("deal-1", executed.dealId)
+            // The `/trade-actions` body of a cancel carries no offer: the event alone names it.
+            val reported = mp.directiveOutcomes.single()
+            assertEquals(status, reported.status)
+            assertNull(reported.steamOfferId)
+        }
+    }
+
+    @Test
     fun a_failed_cancel_reports_steams_own_reason_not_a_flat_string() = runTest {
         // The give-up budget on the backend is fixed and small, so the `error` on a FAILED cancel is the
         // only thing that can tell "this offer is already gone, stop asking" apart from "a 5xx, ask again".
