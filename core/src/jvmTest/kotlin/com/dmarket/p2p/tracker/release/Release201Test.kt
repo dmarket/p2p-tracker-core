@@ -38,12 +38,23 @@ class Release201Test {
     }
 
     @Test
-    fun the_2_0_1_entry_lists_its_changes_and_links_its_compare() {
+    fun the_2_0_1_entry_names_its_public_api_and_links_its_compare() {
         val s = section("2.0.1-beta")
-        for (heading in listOf("### Added", "### Changed", "### Fixed")) assertTrue(s.contains(heading), "2.0.1-beta lacks $heading")
-        val required = listOf("trackedDeals", "steamOfferId", "withdraw", "refuseAtGrant", "both axes", "JVM binary")
-        val missing = required.filterNot { s.contains(it) }
-        assertTrue(missing.isEmpty(), "2.0.1-beta entry does not mention: $missing")
+        // Only the identifiers, in backticks: the prose around them is free to change.
+        val required = listOf(
+            "trackerState().trackedDeals",
+            "TrackedDealRef",
+            "HeadlessTracker.trackedDeals()",
+            "steamOfferId",
+            "ProofScheduler.withdraw(",
+            "ProofSession.refuseAtGrant()",
+            "ProofRequestContext.refusingAtGrant(",
+            "ProofFailure.NotStarted",
+            "LifecycleEvent.DirectiveDropped",
+            "LifecycleEvent.SteamWriteDeferred",
+        )
+        val missing = required.filterNot { s.contains("`$it") }
+        assertTrue(missing.isEmpty(), "2.0.1-beta entry does not name: $missing")
         assertTrue(changelog.contains("[2.0.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...v2.0.1-beta"))
     }
 }

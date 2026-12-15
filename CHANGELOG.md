@@ -18,20 +18,22 @@ GitHub Release.
 
 ### Added
 
-- Headless (JS): `trackerState().trackedDeals` names each tracked deal with its `steamOfferId` and `transactionId` (`null` when unset), which tell one attempt of a reused deal id from another; the typings declare it as `TrackedDealRef[]` (DMA-1083).
-- Kotlin: `HeadlessTracker.trackedDeals()` returns the tracked deals as the backend named them, the source of the JS field. `HeadlessTrackerState` is unchanged (DMA-1083).
-- `DirectiveDropped` carries the `steamOfferId` its directive names (a `cancel_offer`'s) on every path that drops one, `SteamWriteDeferred` of a `cancel_offer` carries it too, and `DirectiveExecuted` of every `cancel_offer` names its offer, for the same reason (DMA-1083).
+- Headless: `trackerState().trackedDeals` lists each tracked deal as a `TrackedDealRef` with its `steamOfferId` and `transactionId` (DMA-1083).
+- Kotlin: `HeadlessTracker.trackedDeals()` returns the deals the tracker watches, as the backend served them (DMA-1083).
+- `DirectiveDropped`, `SteamWriteDeferred` and `DirectiveExecuted` of a `cancel_offer` carry its `steamOfferId`, whatever the outcome (DMA-1083). In the wire JSON, `DirectiveDropped` and `SteamWriteDeferred` leave the key out when there is no offer.
+- `ProofScheduler.withdraw(dealId, session)` drops one proof request of a deal (DMA-1083). Its default calls `cancel(dealId)`, so an existing scheduler needs no change.
+- `ProofSession.refuseAtGrant()` lets a scheduler's host refuse a request as it grants it a slot; `ProofRequestContext.refusingAtGrant(...)` passes it to the host (DMA-1083). A request refused there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`).
+- Headless: `proverPoolState().requests[].read`, and `read` on `ProofQueued` and `ProofCancelled`, name the Steam read a proof is for (DMA-1083).
 
 ### Changed
 
-- `ProofScheduler` gains `withdraw(dealId, session)`, which drops one request and leaves the deal's others and returns `false`; its default cancels the whole deal and returns `true`, and the loop then lets go of every request of the deal and asks again for those it still wants, so an existing implementer still compiles and works. `ProofSession` gains `refuseAtGrant`, and `ProofRequestContext` a second constructor that takes it by name (its first constructor is unchanged: a trailing lambda is still `onAttemptFailed`); a host asks it as it grants a slot, before the token's own check; a request withdrawn there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`), reported as no failure (DMA-1083).
-- JVM binary: the constructors and `copy` of `LifecycleEvent.DirectiveDropped`, `LifecycleEvent.SteamWriteDeferred` and `ProofFailure.NotStarted` gain a parameter with a default. Source-compatible, but a consumer compiled against 2.0.0-beta that constructs one of them must be compiled again, or it fails with `NoSuchMethodError` (DMA-1083).
+- JVM: the constructors and `copy` of `LifecycleEvent.DirectiveDropped`, `LifecycleEvent.SteamWriteDeferred` and `ProofFailure.NotStarted` take one more parameter, with a default (DMA-1083). A consumer compiled against 2.0.0-beta that builds one of them must be compiled again.
 
 ### Fixed
 
-- Headless: the prover pool keeps two proofs of one deal and kind on different Steam reads (axes) as two requests. They were merged into one: the second was answered with the first one's proof, only the first one's grant check was asked, and withdrawing one ended both. `proverPoolState().requests[].read`, and `read` on `ProofQueued` and `ProofCancelled`, name the read (`trade_offer`, `trade_status`, …), so the views no longer show two identical entries (DMA-1083).
-- A deal the backend watches on both axes (an escrowed trade, and the freeze that comes out of it) is proved on the transfer axis only: the offer proof of Steam's hold clearing was refused as the wrong read every time, at the cost of one notary session (DMA-1083).
-- A queued proof whose deal the latest heartbeat moves to the other axis is withdrawn alone (`ProofSuppressed`): the pool refuses it when it grants its slot, before any prover starts, and it is not sent if it was made meanwhile. The deal's other requests, an admitted axis's or a demanded proof, stand; its transition is asked for anew on the axis that counts (DMA-1083).
+- Headless: the prover pool keeps two proofs of one deal on different Steam reads as two requests (DMA-1083).
+- A deal the backend watches on both axes is proved on the transfer axis only (DMA-1083).
+- A proof whose deal the latest heartbeat moves to the other axis is not made or sent, and is reported as `ProofSuppressed`; the deal's other proofs stay queued (DMA-1083).
 
 ## [2.0.0-beta] - 2026-12-10
 
