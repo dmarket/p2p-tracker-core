@@ -829,6 +829,14 @@ class TradeTrackerLoopTest {
         assertEquals("dir-1", dropped.single().directiveId)
     }
 
+    @Test
+    fun a_cancel_dropped_while_directives_are_disabled_names_its_offer() = runTest {
+        val events = RecordingEventObserver()
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(directives = listOf(cancelDirective()), ttlSeconds = 60))
+        loop(marketplace = mp, directivesEnabled = false, eventObserver = events).runOnce()
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveDropped>().single().steamOfferId)
+    }
+
     // ---- directives (enabled) --------------------------------------------------------------
 
     @Test
@@ -986,9 +994,13 @@ class TradeTrackerLoopTest {
                 ttlSeconds = 60,
             ),
         )
-        loop(marketplace = mp, canceller = canceller, directivesEnabled = true).runOnce()
+        val events = RecordingEventObserver()
+        loop(marketplace = mp, canceller = canceller, directivesEnabled = true, eventObserver = events).runOnce()
         assertTrue(canceller.cancelledOffers.isEmpty(), "the buyer cancelling the seller's offer would abort a live delivery")
         assertEquals(DirectiveStatus.FAILED, mp.directiveOutcomes.single().status)
+        // Both events name the offer, so a host keeping the cancel per attempt can settle it.
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveDropped>().single().steamOfferId)
+        assertEquals("offer-9", events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single().steamOfferId)
     }
 
     @Test
@@ -2734,6 +2746,31 @@ class TradeTrackerLoopTest {
     }
 
     @Test
+    fun a_cancel_names_its_offer_in_the_event_and_not_in_the_report() = runTest {
+        val cases = listOf(
+            DirectiveStatus.SUCCESS to FakeSteamOfferCanceller(),
+            DirectiveStatus.FAILED to FakeSteamOfferCanceller(failWith = IllegalStateException("HTTP 500")),
+        )
+        for ((status, canceller) in cases) {
+            val events = RecordingEventObserver()
+            val mp = FakeMarketplaceClient(
+                heartbeatResponse = HeartbeatResponse(directives = listOf(cancelDirective()), ttlSeconds = 60),
+            )
+            loop(marketplace = mp, canceller = canceller, directivesEnabled = true, eventObserver = events).runOnce()
+
+            val executed = events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single()
+            assertEquals("cancel_offer", executed.kind)
+            assertEquals(status.name, executed.status)
+            assertEquals("offer-9", executed.steamOfferId, "a host keeping the cancel per attempt settles it by its offer")
+            assertEquals("deal-1", executed.dealId)
+            // The `/trade-actions` body of a cancel carries no offer: the event alone names it.
+            val reported = mp.directiveOutcomes.single()
+            assertEquals(status, reported.status)
+            assertNull(reported.steamOfferId)
+        }
+    }
+
+    @Test
     fun a_failed_cancel_reports_steams_own_reason_not_a_flat_string() = runTest {
         // The give-up budget on the backend is fixed and small, so the `error` on a FAILED cancel is the
         // only thing that can tell "this offer is already gone, stop asking" apart from "a 5xx, ask again".
@@ -2950,6 +2987,21 @@ class TradeTrackerLoopTest {
             l.runOnce()
             assertEquals(1, canceller.attempts, "state $state: a re-lease is answered, not re-cancelled")
         }
+    }
+
+    @Test
+    fun with_not_actionable_a_spent_cancel_names_its_offer_in_the_event_and_not_in_the_report() = runTest {
+        val mp = cancelHeartbeat()
+        val events = RecordingEventObserver()
+        val canceller = FakeSteamOfferCanceller(result = CancelOfferResult.NotLive)
+        failedCancelLoop(6, mp, canceller = canceller, events = events, reportNotActionable = true).runOnce()
+
+        val executed = events.events.filterIsInstance<LifecycleEvent.DirectiveExecuted>().single()
+        assertEquals(DirectiveStatus.NOT_ACTIONABLE.name, executed.status)
+        assertEquals("offer-9", executed.steamOfferId, "a host keeping the cancel per attempt settles it by its offer")
+        val reported = mp.directiveOutcomes.single()
+        assertEquals(DirectiveStatus.NOT_ACTIONABLE, reported.status)
+        assertNull(reported.steamOfferId, "a cancel_offer report carries no offer id")
     }
 
     @Test

@@ -2,6 +2,8 @@ package com.dmarket.p2p.tracker.loop
 
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.isWithdrawal
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -45,6 +47,13 @@ interface ProofSession {
 
     /** Hears how the request ended or stands; never suspends and never throws. */
     fun onOutcome(outcome: ProofOutcome)
+
+    /**
+     * Asked when the request is granted a slot, before its prover starts: why not to start it after all, or `null`. A
+     * refused request ends with no proof; a withdrawal ([isWithdrawal]) is reported as no failure. Never suspends and
+     * never throws.
+     */
+    fun refuseAtGrant(): ProofFailure? = null
 }
 
 /**
@@ -65,6 +74,20 @@ interface ProofScheduler {
      * stopped and a late proof is never told through [ProofSession.onOutcome].
      */
     fun cancel(dealId: DealId)
+
+    /**
+     * Drops [session]'s request of [dealId], queued or running: the loop no longer wants it. A running proof is stopped
+     * and a late proof is never told through [ProofSession.onOutcome]. Returns whether the deal's other requests were
+     * dropped with it.
+     *
+     * By default it falls back to [cancel] of the whole deal and returns `true`, for a scheduler written before this
+     * method: the loop then lets go of every request of the deal and asks again, on its next pass, for those it still
+     * wants. Override it to drop the one request alone and return `false`, as the pool's scheduler does.
+     */
+    fun withdraw(dealId: DealId, session: ProofSession): Boolean {
+        cancel(dealId)
+        return true
+    }
 }
 
 /**
@@ -79,6 +102,9 @@ interface ProofScheduler {
  *   ([ProofOutcome.Failing]).
  * @property onAttemptFailed the host calls it each time an attempt fails and the request is held for another one
  *   ([ProofSession.onAttemptFailed]).
+ *
+ * The constructor is 2.0.0-beta's, unchanged, so every call of 2.0.0-beta still binds its lambdas as it did; a context
+ * that refuses at grant is made with [refusingAtGrant].
  */
 class ProofRequestContext(
     val kind: ProofRequestKind,
@@ -87,5 +113,24 @@ class ProofRequestContext(
     val onFailing: () -> Unit = {},
     val onAttemptFailed: () -> Unit = {},
 ) : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<ProofRequestContext>
+    /**
+     * The host asks it as it grants the request a slot, before any prover starts: why not to start it after all
+     * ([ProofSession.refuseAtGrant]), or `null`. Never refuses unless given.
+     */
+    var refuseAtGrant: () -> ProofFailure? = { null }
+        private set
+
+    companion object Key : CoroutineContext.Key<ProofRequestContext> {
+        /** A context whose host asks [refuseAtGrant] as it grants the request a slot; the other parameters are the constructor's. */
+        fun refusingAtGrant(
+            kind: ProofRequestKind,
+            deadlineMs: Long?,
+            refuseAtGrant: () -> ProofFailure?,
+            onStarted: () -> Unit = {},
+            onFailing: () -> Unit = {},
+            onAttemptFailed: () -> Unit = {},
+        ): ProofRequestContext = ProofRequestContext(kind, deadlineMs, onStarted, onFailing, onAttemptFailed).also {
+            it.refuseAtGrant = refuseAtGrant
+        }
+    }
 }

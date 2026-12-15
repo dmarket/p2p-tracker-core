@@ -1,6 +1,6 @@
 {"event":"CycleStarted"}
 {"event":"HeartbeatSent","ttlSeconds":100,"tracking":2,"directives":1}
-{"event":"DirectiveDropped","kind":"cancel_offer","directiveId":"dir-2","reason":"not run: no usable Steam session on this client","dealId":"deal-1"}
+{"event":"DirectiveDropped","kind":"cancel_offer","directiveId":"dir-2","reason":"not run: no usable Steam session on this client","dealId":"deal-1","steamOfferId":"555"}
 {"event":"ReLoginNeeded","axis":"steam"}
 {"event":"MarketplaceServerError","endpoint":"heartbeat","statusCode":502}
 {"event":"LinkedSteamIdMismatch","linkedSteamId":"76561198000000001","tokenSteamId":"76561198000000099"}
@@ -16,6 +16,7 @@
 {"event":"DuplicateWriteSuppressed","kind":"create_offer","dealId":"deal-1","directiveId":"dir-3","phase":"completed","steamOfferId":"777"}
 {"event":"CreateUnanswered","dealId":"deal-1","directiveId":"dir-1","error":"timeout"}
 {"event":"SteamWriteDeferred","kind":"create_offer","directiveId":"dir-4","reason":"not sent: the Steam proxy could not be reached","dealId":"deal-2","retryAfterSeconds":null}
+{"event":"SteamWriteDeferred","kind":"cancel_offer","directiveId":"dir-5","reason":"not sent: the Steam proxy could not be reached","dealId":"deal-3","retryAfterSeconds":null,"steamOfferId":"556"}
 {"event":"SteamProxyUnreachable","dealIds":["deal-1","deal-2"],"detail":"could not connect to the proxy: ECONNREFUSED"}
 {"event":"SteamProxyRecovered"}
 {"event":"SteamProxyMissing","dealIds":["deal-1"],"detail":"no Steam proxy is held, and this tracker requires one"}

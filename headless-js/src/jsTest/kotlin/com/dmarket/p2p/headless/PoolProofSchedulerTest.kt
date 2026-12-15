@@ -1,11 +1,15 @@
 package com.dmarket.p2p.headless
 
 import com.dmarket.p2p.tracker.loop.ProofOutcome
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
 import com.dmarket.p2p.tracker.loop.ProofRequestKind
 import com.dmarket.p2p.tracker.loop.ProofSession
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -14,10 +18,12 @@ import kotlin.test.assertTrue
 
 /** The loop's proof port over the pool (T5): a request returns at once, and the proof is made and told off the caller. */
 class PoolProofSchedulerTest {
-    private class Session(private val proving: suspend () -> ProofSubmission) : ProofSession {
+    private class Session(private val refusal: ProofFailure? = null, private val proving: suspend () -> ProofSubmission) : ProofSession {
         val outcomes = mutableListOf<ProofOutcome>()
 
         override suspend fun prove(): ProofSubmission = proving()
+
+        override fun refuseAtGrant(): ProofFailure? = refusal
 
         override fun onOutcome(outcome: ProofOutcome) {
             outcomes += outcome
@@ -54,5 +60,41 @@ class PoolProofSchedulerTest {
 
         assertEquals(listOf<ProofOutcome>(ProofOutcome.Failed), before.outcomes)
         assertEquals(listOf<ProofOutcome>(ProofOutcome.Failed), after.outcomes)
+    }
+
+    @Test
+    fun a_withdrawn_request_stops_alone_and_its_siblings_of_the_deal_go_on() = runTest {
+        val first = CompletableDeferred<ProofSubmission>()
+        val second = CompletableDeferred<ProofSubmission>()
+        val withdrawn = Session { first.await() }
+        val sibling = Session { second.await() }
+        val scheduler = PoolProofScheduler(backgroundScope, queued = { 0 })
+        scheduler.request(DealId("d1"), ProofRequestKind.Status, deadlineMs = null, session = withdrawn)
+        scheduler.request(DealId("d1"), ProofRequestKind.HoldExpiry, deadlineMs = null, session = sibling)
+        testScheduler.runCurrent()
+
+        scheduler.withdraw(DealId("d1"), withdrawn)
+        first.complete(proof)
+        second.complete(proof)
+        testScheduler.runCurrent()
+
+        assertTrue(withdrawn.outcomes.isEmpty(), "a withdrawn request is never told")
+        assertEquals(listOf<ProofOutcome>(ProofOutcome.Proved(proof)), sibling.outcomes, "the deal's other request is not touched")
+    }
+
+    @Test
+    fun the_host_that_grants_the_slot_asks_the_session_through_the_request_context() = runTest {
+        val asked = CompletableDeferred<ProofFailure?>()
+        val withdrawn = proofWithdrawn()
+        val session = Session(refusal = withdrawn) {
+            asked.complete(currentCoroutineContext()[ProofRequestContext]?.refuseAtGrant?.invoke())
+            proof
+        }
+        PoolProofScheduler(backgroundScope, queued = {
+            0
+        }).request(DealId("d1"), ProofRequestKind.Status, deadlineMs = null, session = session)
+        testScheduler.runCurrent()
+
+        assertEquals(withdrawn, asked.await())
     }
 }

@@ -49,6 +49,7 @@ import com.dmarket.p2p.tracker.model.marketplace.HeartbeatRequest
 import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.InventoryReport
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
+import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusReport
 import com.dmarket.p2p.tracker.model.marketplace.TradingApiKey
 import com.dmarket.p2p.tracker.model.marketplace.dealDeadlines
@@ -550,6 +551,13 @@ class HeadlessTracker(
         if (push is SteamPushResult.Held) nudge()
         return push
     }
+
+    /**
+     * The deals the last heartbeat asked this device to track, as the backend named them: with the Steam offer bound to
+     * each and its deal record, which tell one attempt of a deal from another (a deal id is reused when a buyer buys the
+     * same offer again). [state]'s `trackedDealIds` are their ids.
+     */
+    fun trackedDeals(): List<TrackedDeal> = loop.trackedDeals
 
     fun state(): HeadlessTrackerState {
         val credential = steam.credential

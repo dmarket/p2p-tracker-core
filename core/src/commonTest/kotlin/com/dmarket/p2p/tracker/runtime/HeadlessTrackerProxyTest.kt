@@ -205,8 +205,8 @@ class HeadlessTrackerProxyTest {
         assertTrue(reports().isEmpty(), "a cancel that never reached Steam is not reported failed")
         val deferred = events<LifecycleEvent.SteamWriteDeferred>().single()
         assertEquals(
-            listOf("cancel_offer", "dir-c", "deal-1", STEAM_PROXY_UNREACHABLE_REASON),
-            listOf(deferred.kind, deferred.directiveId, deferred.dealId, deferred.reason),
+            listOf("cancel_offer", "dir-c", "deal-1", STEAM_PROXY_UNREACHABLE_REASON, "555"),
+            listOf(deferred.kind, deferred.directiveId, deferred.dealId, deferred.reason, deferred.steamOfferId),
         )
         assertTrue(events<LifecycleEvent.DirectiveExecuted>().isEmpty(), "no outcome at all")
         assertTrue(events<LifecycleEvent.DirectiveDropped>().isEmpty(), "not dropped as a cancel Steam may have taken")

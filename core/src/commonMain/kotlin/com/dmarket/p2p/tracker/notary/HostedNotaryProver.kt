@@ -1,5 +1,6 @@
 package com.dmarket.p2p.tracker.notary
 
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.steam.SteamCredential
 import com.dmarket.p2p.tracker.net.STEAM_PROXY_MISSING_DETAIL
@@ -7,6 +8,7 @@ import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.port.notary.NotaryProver
 import com.dmarket.p2p.tracker.runtime.SteamRoute
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlin.time.Duration
@@ -30,7 +32,8 @@ const val PROOF_TOKEN_EXPIRING_REASON: String = "the Steam token is too close to
  *  - no proof starts on a token with less than [minTokenLifetime] left, the same bar a create meets: the proof
  *    fails with [ProofFailure.NotStarted] and [PROOF_TOKEN_EXPIRING_REASON], before any process starts. It is checked
  *    here, and again by the host when it grants the proof a slot ([HostedProofRequest.refuseAtGrant]): a pool's
- *    queue can hold a proof for minutes;
+ *    queue can hold a proof for minutes. The scheduler that asked for the proof ([ProofRequestContext.refuseAtGrant])
+ *    is asked then too, so a request its loop no longer wants starts no prover;
  *  - when [gated], at most [maxConcurrency] of this tracker's proofs are with the host at once; a process-wide pool
  *    bounds the processes (up to ~700 MB each) across trackers, and needs no gate in front of it: every request must
  *    reach its queue at once, to be ordered by deadline and seen by pool health.
@@ -67,6 +70,8 @@ class HostedNotaryProver(
 
     override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission {
         val request = notaryProofRequest(binding, kind, credential.subjectSteamId)
+        // The scheduler that asked for the proof, if any, has its own say when the slot is granted.
+        val scheduled = currentCoroutineContext()[ProofRequestContext]
         return gate.withPermit {
             // A token already short of life is refused before the host is asked; the host asks again when the proof
             // is granted a slot ([HostedProofRequest.refuseAtGrant]), for the time it spent waiting.
@@ -80,7 +85,8 @@ class HostedNotaryProver(
             val outcome = try {
                 host.prove(
                     HostedProofRequest(request, credential.token, steamSessionId, proxy, proxyRequired, {
-                        tokenExpiringFailure(credential)
+                        // The scheduler first: a withdrawn request is no failure, however short the token.
+                        scheduled?.refuseAtGrant?.invoke() ?: tokenExpiringFailure(credential)
                     }),
                     upgrade,
                 )

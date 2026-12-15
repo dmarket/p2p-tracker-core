@@ -77,6 +77,7 @@ import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusReport
 import com.dmarket.p2p.tracker.model.marketplace.TradeStatusSource
+import com.dmarket.p2p.tracker.model.marketplace.mayProveOn
 import com.dmarket.p2p.tracker.model.marketplace.watches
 import com.dmarket.p2p.tracker.model.steam.CreateLease
 import com.dmarket.p2p.tracker.model.steam.InventoryScan
@@ -96,6 +97,8 @@ import com.dmarket.p2p.tracker.notary.NotarySessionCutException
 import com.dmarket.p2p.tracker.notary.OnlineBudgetLesson
 import com.dmarket.p2p.tracker.notary.ProofFailure
 import com.dmarket.p2p.tracker.notary.ProvenReadBinding
+import com.dmarket.p2p.tracker.notary.isWithdrawal
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import com.dmarket.p2p.tracker.policy.CadencePolicy
 import com.dmarket.p2p.tracker.policy.CreateChain
 import com.dmarket.p2p.tracker.policy.CreateChainPlanner
@@ -291,6 +294,13 @@ private const val REPORT_CLAIM_SPENT = "already reported unproven; awaiting a pr
  * waits one cycle rather than buying a second MPC session for the same fact.
  */
 private const val SUPERSEDED_BY_DEMAND = "a freshness demand on this axis is proving the same read this cycle"
+
+/**
+ * `ProofSuppressed.reason` for a proof withdrawn because the deal's latest heartbeat no longer admits its axis
+ * ([com.dmarket.p2p.tracker.model.marketplace.mayProveOn]): the backend has moved the deal to a phase that verifies the
+ * other axis, and would refuse this proof as the wrong read. Its transition is asked anew on the axis that counts.
+ */
+private const val AXIS_NO_LONGER_WATCHED = "the deal's latest watch no longer admits a proof on this axis"
 
 /** `DeadOfferClaimReleased.trigger`: the deal-watch read of a tracked offer saw it closed. */
 private const val DEAD_OFFER_TRIGGER_WATCH = "watch"
@@ -1019,16 +1029,9 @@ class TradeTrackerLoop(
         // A create that never reached Steam is not answered FAILED where that would fault the seller.
         val report = directive.action != DirectiveAction.CREATE_OFFER || config.reportUnsentCreates
         if (report) reportOutcome(directive.outcome(DirectiveStatus.FAILED, error = BUYER_ROLE_WRITE_ERROR))
-        emit(LifecycleEvent.DirectiveDropped(directive.action.wireName, directive.directiveId.value, BUYER_ROLE_WRITE_ERROR))
+        emit(directive.dropped(BUYER_ROLE_WRITE_ERROR))
         if (!report) return false
-        emit(
-            LifecycleEvent.DirectiveExecuted(
-                directive.action.wireName,
-                DirectiveStatus.FAILED.name,
-                dealId = directive.dealId?.value,
-                error = BUYER_ROLE_WRITE_ERROR,
-            ),
-        )
+        emit(directive.executedFailed(BUYER_ROLE_WRITE_ERROR))
         return false
     }
 
@@ -1138,19 +1141,39 @@ class TradeTrackerLoop(
         is CreateOfferResult.NotSent -> outcome(DirectiveStatus.FAILED, error = result.reason)
     }
 
-    private suspend fun emitExecuted(outcome: DirectiveOutcome) = emit(
+    /**
+     * The [LifecycleEvent.DirectiveExecuted] of [outcome], naming [offerId]: the offer a create made (the outcome's), or
+     * the offer a `cancel_offer` cancelled, which the event carries although the cancel's report to DMarket does not.
+     */
+    private suspend fun emitExecuted(outcome: DirectiveOutcome, offerId: OfferId? = outcome.steamOfferId) = emit(
         LifecycleEvent.DirectiveExecuted(
             outcome.action.wireName,
             outcome.status.name,
-            outcome.steamOfferId?.value,
+            offerId?.value,
             outcome.dealId?.value,
             outcome.error,
         ),
     )
 
-    /** A leased offer write this client does not run, told with its deal. */
-    private suspend fun emitDropped(directive: Directive, reason: String) =
-        emit(LifecycleEvent.DirectiveDropped(directive.action.wireName, directive.directiveId.value, reason, directive.dealId?.value))
+    /**
+     * The [LifecycleEvent.DirectiveDropped] of this directive, with its offer and without its deal, as the paths that
+     * predate the deal field build it; [kind] for a directive whose action this build does not know.
+     */
+    private fun Directive.dropped(reason: String, kind: String = action.wireName) =
+        LifecycleEvent.DirectiveDropped(kind, directiveId.value, reason, steamOfferId = steamOfferId?.value)
+
+    /** A leased offer write this client does not run, as [dropped] with its deal. */
+    private fun Directive.droppedForDeal(reason: String) =
+        LifecycleEvent.DirectiveDropped(action.wireName, directiveId.value, reason, dealId?.value, steamOfferId?.value)
+
+    /** The FAILED [LifecycleEvent.DirectiveExecuted] of a write this directive never sent, with its deal and offer. */
+    private fun Directive.executedFailed(error: String) = LifecycleEvent.DirectiveExecuted(
+        action.wireName,
+        DirectiveStatus.FAILED.name,
+        steamOfferId = steamOfferId?.value,
+        dealId = dealId?.value,
+        error = error,
+    )
 
     /**
      * Says out loud that a leased `create_offer` was not attempted, and why.
@@ -1180,6 +1203,7 @@ class TradeTrackerLoop(
                 reason = reason,
                 dealId = directive.dealId?.value,
                 retryAfterSeconds = retryAfterSeconds,
+                steamOfferId = directive.steamOfferId?.value,
             ),
         )
     }
@@ -1835,7 +1859,7 @@ class TradeTrackerLoop(
         val mismatched = AccountBinding.evaluate(linkedSteamId, credential.subjectSteamId) == AccountBindingStatus.MISMATCH
         setMismatchTokenSteamId(if (mismatched) credential.subjectSteamId else null)
         if (!mismatched) scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (mismatched) {
@@ -1895,7 +1919,7 @@ class TradeTrackerLoop(
         val mismatched = AccountBinding.evaluate(linked, session) == AccountBindingStatus.MISMATCH
         setMismatchTokenSteamId(if (mismatched) session else null)
         if (!mismatched) scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (mismatched) linked?.let { emit(LifecycleEvent.LinkedSteamIdMismatch(it.value, session.value)) }
@@ -2096,14 +2120,14 @@ class TradeTrackerLoop(
         val heartbeat = heartbeatOrNull(linked, foreground = false) ?: return TickOutcome.EMPTY
         lastLinkedSteamId = heartbeat.linkedSteamId
         scheduleNextHeartbeat(heartbeat.ttlSeconds)
-        lastActiveTracking = heartbeat.activeTracking
+        installTracking(heartbeat.activeTracking)
         releaseStaleClaims(heartbeat)
         emit(LifecycleEvent.HeartbeatSent(heartbeat.ttlSeconds, heartbeat.activeTracking.size, heartbeat.directives.size))
         if (directivesEnabled) {
             val plan = DirectivePlanner.plan(heartbeat, progress.loadHandledDirectives())
             resendHandledOutcomes(plan.alreadyHandled)
             val reason = if (config.writesSteam) STEAM_SESSION_MISSING_DROP_REASON else OFFER_WRITES_DISABLED
-            (plan.creates + plan.cancels).forEach { emitDropped(it, reason) }
+            (plan.creates + plan.cancels).forEach { emit(it.droppedForDeal(reason)) }
         }
         return TickOutcome(watching = heartbeat.activeTracking.size)
     }
@@ -2491,13 +2515,7 @@ class TradeTrackerLoop(
      */
     private suspend fun announceDirectiveGate(heartbeat: HeartbeatResponse): Int {
         heartbeat.directives.forEach {
-            emit(
-                LifecycleEvent.DirectiveDropped(
-                    it.action.wireName,
-                    it.directiveId.value,
-                    "directive execution is disabled on this client",
-                ),
-            )
+            emit(it.dropped("directive execution is disabled on this client"))
         }
         return 0
     }
@@ -2509,17 +2527,11 @@ class TradeTrackerLoop(
         resendHandledOutcomes(plan.alreadyHandled)
         // Surface every directive this client refuses, then answer for the ones that are answerable.
         plan.dropped.forEach {
-            emit(LifecycleEvent.DirectiveDropped(it.directive.action.wireName, it.directive.directiveId.value, it.reason))
+            emit(it.directive.dropped(it.reason))
         }
         plan.unsupported.forEach {
-            emit(
-                LifecycleEvent.DirectiveDropped(
-                    // The backend's own token, not our UNKNOWN placeholder — see DirectiveDropped.kind.
-                    kind = it.rawAction ?: it.action.wireName,
-                    directiveId = it.directiveId.value,
-                    reason = UNSUPPORTED_ACTION_REASON,
-                ),
-            )
+            // The backend's own token, not our UNKNOWN placeholder — see DirectiveDropped.kind.
+            emit(it.dropped(UNSUPPORTED_ACTION_REASON, kind = it.rawAction ?: it.action.wireName))
         }
         // ABOVE the executability gate on purpose: a heartbeat that leases nothing but refusals is
         // exactly the case this reporting exists for, and returning first would leave those leases held
@@ -2529,7 +2541,7 @@ class TradeTrackerLoop(
 
         var done = 0
         if (!config.writesSteam) {
-            (plan.creates + plan.cancels).forEach { emitDropped(it, OFFER_WRITES_DISABLED) }
+            (plan.creates + plan.cancels).forEach { emit(it.droppedForDeal(OFFER_WRITES_DISABLED)) }
             plan.creates.forEach { resolveCreateWaiter(it, CreateOfferResult.Failed(OFFER_WRITES_DISABLED)) }
             plan.inventoryScans.forEach { if (runInventory(it, credential)) done++ }
             return done
@@ -2612,7 +2624,7 @@ class TradeTrackerLoop(
         val (closed, open) = held.partition { (claim, unanswered) -> UnansweredCreateCheck.isClosed(claim, unanswered, now, ttl) }
         closed.forEach { (claim, _) ->
             claims.replace(claim, claim.copy(unanswered = null))
-            emitDropped(Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId), UNANSWERED_CREATE_UNSETTLED)
+            emit(Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId).droppedForDeal(UNANSWERED_CREATE_UNSETTLED))
         }
         if (open.isEmpty()) return null
         val read = runCatching { readOffers(credential) }.getOrElse {
@@ -2631,7 +2643,7 @@ class TradeTrackerLoop(
                     // seller failed: the claim goes, nothing is reported, and the lease lapses to the next serve.
                     if (!config.reportUnsentCreates && leaseClock != null) {
                         val directive = Directive(claim.directiveId, DirectiveAction.CREATE_OFFER, claim.dealId)
-                        if (claims.replace(claim, null)) emitDropped(directive, UNANSWERED_CREATE_ABSENT)
+                        if (claims.replace(claim, null)) emit(directive.droppedForDeal(UNANSWERED_CREATE_ABSENT))
                         continue
                     }
                     CreateOfferResult.Failed(UNANSWERED_CREATE_ABSENT)
@@ -3089,17 +3101,10 @@ class TradeTrackerLoop(
                 CreateOfferResult.AccountMismatch(linkedSteamId ?: credential.subjectSteamId, credential.subjectSteamId),
             )
             if (!config.reportUnsentCreates) {
-                emit(LifecycleEvent.DirectiveDropped(directive.action.wireName, directive.directiveId.value, ACCOUNT_MISMATCH_ERROR))
+                emit(directive.dropped(ACCOUNT_MISMATCH_ERROR))
                 return WriteAttempt(stopChain = true, reason = ACCOUNT_MISMATCH_ERROR)
             }
-            emit(
-                LifecycleEvent.DirectiveExecuted(
-                    "create_offer",
-                    DirectiveStatus.FAILED.name,
-                    dealId = directive.dealId?.value,
-                    error = ACCOUNT_MISMATCH_ERROR,
-                ),
-            )
+            emit(directive.executedFailed(ACCOUNT_MISMATCH_ERROR))
             return WriteAttempt(
                 outcome = directive.outcome(DirectiveStatus.FAILED, error = ACCOUNT_MISMATCH_ERROR),
                 stopChain = true,
@@ -3141,13 +3146,13 @@ class TradeTrackerLoop(
             // Checked past the claim guard, so a create this device already made is still restated above. The claim
             // is released: nothing was written, and the backend re-leases the create once the pause is lifted.
             if (createsPaused) {
-                emitDropped(directive, CREATES_PAUSED_DROP_REASON)
+                emit(directive.droppedForDeal(CREATES_PAUSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.CreatesPaused)
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
             // Last before the POST. The rest of the chain was leased with this create, so it stops here too.
             if (!leaseAllowsWrite(directive, credential)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = LEASE_LAPSED_DROP_REASON) to ClaimEnd.Released
             }
@@ -3163,14 +3168,14 @@ class TradeTrackerLoop(
                     resolveCreateWaiter(directive, notSent)
                     return@withDealClaim WriteAttempt(stopChain = true, reason = notSent.reason, notSent = notSent) to ClaimEnd.Released
                 }
-                emitDropped(directive, BIND_READ_FAILED_DROP_REASON)
+                emit(directive.droppedForDeal(BIND_READ_FAILED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(BIND_READ_FAILED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = BIND_READ_FAILED_DROP_REASON) to ClaimEnd.Released
             }
             // The read may have waited for another chain's and taken a refresh: check the lease again before the POST,
             // with no renewal now. A bound offer writes nothing to Steam, so it needs no lease left.
             if (bound == null && !leaseStillAllowsWrite(directive)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 resolveCreateWaiter(directive, CreateOfferResult.Failed(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt(stopChain = true, reason = LEASE_LAPSED_DROP_REASON) to ClaimEnd.Released
             }
@@ -3256,14 +3261,7 @@ class TradeTrackerLoop(
         // Report FAILED to release the lease; nothing was written, so no markHandled — a re-lease is simply
         // re-blocked.
         if (!accountAllowsWrite(linkedSteamId, credential.subjectSteamId, directive.action.wireName)) {
-            emit(
-                LifecycleEvent.DirectiveExecuted(
-                    "cancel_offer",
-                    DirectiveStatus.FAILED.name,
-                    dealId = directive.dealId?.value,
-                    error = ACCOUNT_MISMATCH_ERROR,
-                ),
-            )
+            emit(directive.executedFailed(ACCOUNT_MISMATCH_ERROR))
             return WriteAttempt(outcome = directive.outcome(DirectiveStatus.FAILED, error = ACCOUNT_MISMATCH_ERROR))
         }
         // Role guard: a buyer-role deal earns no write on either surface. Cancel matters as much as create —
@@ -3283,7 +3281,7 @@ class TradeTrackerLoop(
             },
         ) {
             if (!leaseAllowsWrite(directive, credential)) {
-                emitDropped(directive, LEASE_LAPSED_DROP_REASON)
+                emit(directive.droppedForDeal(LEASE_LAPSED_DROP_REASON))
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
             // Steam's own (redacted) refusal travels with the FAILED outcome, exactly as it does on the
@@ -3319,7 +3317,7 @@ class TradeTrackerLoop(
             if (decision !is CancelDecision.Report) {
                 // Whether the write landed is unknown and the read did not tell: report nothing, keep nothing, and let
                 // the lease lapse. A `failed` would be an instruction to cancel again on the strength of nothing.
-                emitDropped(directive, CANCEL_UNANSWERED_UNREAD)
+                emit(directive.droppedForDeal(CANCEL_UNANSWERED_UNREAD))
                 checked?.let { emit(it) }
                 return@withDealClaim WriteAttempt.SKIPPED to ClaimEnd.Released
             }
@@ -3340,7 +3338,7 @@ class TradeTrackerLoop(
             if (decision.status == DirectiveStatus.SUCCESS) {
                 directive.dealId?.let { claims.release(setOf(DealWriteKey(it, DirectiveAction.CREATE_OFFER))) }
             }
-            emitExecuted(outcome)
+            emitExecuted(outcome, offerId)
             checked?.let { emit(it) }
             val offerReport = cancelledOfferReport(directive, verdict, settled, activeTracking)
             WriteAttempt(outcome = outcome, wroteToSteam = settled, offerReport = offerReport) to outcome.takeIf { settled }.claimEnd()
@@ -3557,10 +3555,8 @@ class TradeTrackerLoop(
         val trackedIds = tracking.mapTo(HashSet()) { it.dealId }
         dropUndeliveredProofs { _, dealId -> dealId !in trackedIds }
         // A request is held only while its deal is tracked: the scheduler drops it then, and nothing is left to wait for.
-        val left = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } }
-        pendingProofs.values.removeAll { it.dealId !in trackedIds }
         // Told in the same pass: no request of a deal that left tracking stays in the scheduler, and none proves for nobody.
-        left.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        withdrawRequestsOf(pendingProofs.values.mapNotNullTo(LinkedHashSet()) { it.dealId.takeIf { id -> id !in trackedIds } })
         if (tracking.isEmpty()) return 0 to 0
         var proofsSubmitted = 0
         // Whether this pass has already spent a proof. The deadline bounds the CHAIN, so it cannot refuse the
@@ -4270,6 +4266,42 @@ class TradeTrackerLoop(
         }
     }
 
+    /** Withdraws every request of [deals], in the loop and in the scheduler: none is left behind to wait for nothing. */
+    private fun withdrawRequestsOf(deals: Set<DealId>) {
+        if (deals.isEmpty()) return
+        pendingProofs.values.removeAll { it.dealId in deals }
+        deals.forEach { dealId -> proofScheduler?.cancel(dealId) }
+    }
+
+    /**
+     * Takes the tracking a heartbeat served, on every path that heartbeats, credentialless or not, and lets go of what its
+     * axes no longer admit ([withdrawOffAxisProofs]) at once: a running prover is stopped then, not when a later pass gets
+     * to it.
+     */
+    private fun installTracking(tracking: List<TrackedDeal>) {
+        lastActiveTracking = tracking
+        withdrawOffAxisProofs()
+    }
+
+    /**
+     * Withdraws, one by one, the requests whose deal's latest watch no longer admits their axis: each leaves the loop and
+     * the scheduler ([ProofScheduler.withdraw]), a prover running for it is stopped, and the next pass asks anew for what
+     * the deal's phase verifies. The deal's other requests, an admitted axis's or a demanded proof, are not touched. The
+     * bytes kept from a transition proof on such an axis go too: no intent will send them again, and they must not count
+     * as a resend owed ([hasUndeliveredProof]). A demanded proof's kept bytes stay, as the demand is exempt from the gate.
+     */
+    private fun withdrawOffAxisProofs() {
+        pendingProofs.values.filter { !it.axisAdmitted() }.forEach { it.withdrawOffAxis() }
+        dropUndeliveredProofs { slot, dealId -> slot is ProofIntent && !axisStillAdmitted(dealId, slot.source) }
+    }
+
+    /**
+     * Whether [dealId]'s latest watch still admits a proof on [source]. A deal the latest tracking does not name is not
+     * judged here: dropping it is the tracking pass's.
+     */
+    private fun axisStillAdmitted(dealId: DealId, source: TradeStatusSource): Boolean =
+        lastActiveTracking?.firstOrNull { it.dealId == dealId }?.mayProveOn(source) ?: true
+
     /** What the scheduler runs and tells: one proof of the loop, made when it is granted a slot, delivered by [reportScope]. */
     private inner class OffCycleProof(
         private val slot: Any,
@@ -4298,6 +4330,38 @@ class TradeTrackerLoop(
         var attemptFailed = false
             private set
 
+        /** Whether the deal's latest heartbeat still admits this proof's axis; a demanded proof always is. */
+        fun axisAdmitted(): Boolean = demanded || axisStillAdmitted(dealId, source)
+
+        /** Leaves the loop and the scheduler, this request alone, and says why. */
+        fun withdrawOffAxis() {
+            endOffAxis()
+            // A scheduler that cannot drop one request drops the deal's: the loop then lets go of all of them, so none
+            // is left waiting for an answer that will not come, and the next pass asks again for those it still wants.
+            if (proofScheduler?.withdraw(dealId, this) == true) pendingProofs.values.removeAll { it.dealId == dealId }
+        }
+
+        /**
+         * Ends this request for its axis, once: it leaves the loop and `ProofSuppressed` says why. Every place that finds
+         * the deal moved to the other axis goes through here; the scheduler's own end of it is the caller's.
+         */
+        private fun endOffAxis() {
+            if (!pending) return
+            release()
+            launchReport { emit(LifecycleEvent.ProofSuppressed(dealId.value, source.wireName, AXIS_NO_LONGER_WATCHED)) }
+        }
+
+        /**
+         * Asked by a scheduler as it grants this request a slot, before any prover starts: the latest heartbeat may have
+         * moved the deal to the other axis while it waited. A refused request leaves the loop and is said here; the
+         * scheduler ends it.
+         */
+        override fun refuseAtGrant(): ProofFailure? {
+            if (axisAdmitted()) return null
+            endOffAxis()
+            return proofWithdrawn()
+        }
+
         override fun onAttemptFailed() {
             attemptFailed = true
         }
@@ -4312,6 +4376,12 @@ class TradeTrackerLoop(
         }
 
         override suspend fun prove(): ProofSubmission {
+            // Checked again when the scheduler runs it, against the latest heartbeat. Only this request ends: the scheduler
+            // hears the throw, and the deal's other requests stand.
+            if (!axisAdmitted()) {
+                endOffAxis()
+                throw ProofNotMadeException(dealId)
+            }
             startedAt = clock.now()
             // The session the cycle held may be gone after a long wait for a slot: the account's own, as of now.
             val live = credentials.current() ?: credential
@@ -4339,6 +4409,13 @@ class TradeTrackerLoop(
         fun deliverKept(kept: UndeliveredProof) = launchDelivery { deliverAndSettle(kept.proof, kept, kept.provedFrom) }
 
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
+            // And once more before the bytes go: the deal may have moved to the other axis while the proof ran. A heartbeat
+            // installs its tracking first and withdraws the off-axis requests one by one, so one still pending can be told
+            // its proof (from the event or the scheduler call of another's withdrawal) after its deal left the axis.
+            if (!axisAdmitted()) {
+                endOffAxis()
+                return
+            }
             val result = deliver(proof, dealId, source, clock.now(), slot, resend, attemptStartedAt, demanded, archive) ?: return
             // Withdrawn while it was on its way (the deal left tracking, or a new offer replaced the one it proves): the
             // backend has ruled on another offer's transition, and nothing of this deal's standing follows from it.
@@ -4407,6 +4484,8 @@ class TradeTrackerLoop(
         val outcome = runCatching { notary.proveTransition(binding, source, credential) }
         if (spentNotarySession(outcome.exceptionOrNull())) onNotarySession?.invoke(binding.dealId)
         return outcome.getOrElse { failure ->
+            // Withdrawn by this loop as the slot was granted: said once, as ProofSuppressed, and no failure of any kind.
+            if ((failure as? HostedProofException)?.failure?.isWithdrawal() == true) return null
             // DMarket's 429 (the notary token's own call): the prover did its part and the notary is not at fault.
             if (failure is RateLimitedException) {
                 notaryThrottle.onResult(generated = true, now = now)
@@ -4663,11 +4742,11 @@ class TradeTrackerLoop(
         // among them (a freshness demand) is asked again on the next one, its standing kept. A deal first seen, whose
         // requests were all made for the offer it has now, keeps them.
         val offerOf = tracking.associate { it.dealId to it.steamOfferId }
-        val withdrawn = pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
-            request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
-        }
-        pendingProofs.values.removeAll { it.dealId in withdrawn }
-        withdrawn.forEach { dealId -> proofScheduler?.cancel(dealId) }
+        withdrawRequestsOf(
+            pendingProofs.values.mapNotNullTo(LinkedHashSet()) { request ->
+                request.dealId.takeIf { it in dealIds && request.offerId != offerOf[it] }
+            },
+        )
         runCatching { progress.loadAcceptedProofs() }.getOrNull()
             ?.keys?.filterTo(HashSet()) { it.dealId in dealIds }
             ?.let { clearAcceptedProofs(it) }

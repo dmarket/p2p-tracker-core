@@ -126,6 +126,13 @@ class LifecycleEventJsonTest {
     }
 
     @Test
+    fun a_directive_executed_with_no_offer_writes_its_offer_as_null() {
+        // Unlike DirectiveDropped and SteamWriteDeferred, which leave the key out: this event has always written it.
+        val json = parse(LifecycleEvent.DirectiveExecuted("create_offer", "FAILED", dealId = "deal-1", error = "refused"))
+        assertEquals(JsonNull, json["steamOfferId"])
+    }
+
+    @Test
     fun a_failed_directive_names_its_deal_and_its_error() {
         val json =
             parse(
@@ -199,6 +206,17 @@ class LifecycleEventJsonTest {
 
         val withDeal = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d5", "not run", "deal-5"))
         assertEquals("deal-5", withDeal["dealId"]?.jsonPrimitive?.content)
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId"), withDeal.keys, "no offer, no steamOfferId key")
+    }
+
+    @Test
+    fun a_dropped_directive_names_its_offer_only_when_it_has_one() {
+        val withOffer = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d6", "not run", "deal-6", steamOfferId = "555"))
+        assertEquals("555", withOffer["steamOfferId"]?.jsonPrimitive?.content)
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId", "steamOfferId"), withOffer.keys)
+
+        val offerOnly = parse(LifecycleEvent.DirectiveDropped("cancel_offer", "d7", "disabled", steamOfferId = "556"))
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "steamOfferId"), offerOnly.keys)
     }
 
     @Test
@@ -363,6 +381,14 @@ class LifecycleEventJsonTest {
         assertEquals("partner cooling down after a steam refusal", json["reason"]?.jsonPrimitive?.content)
         assertEquals("deal-1", json["dealId"]?.jsonPrimitive?.content)
         assertEquals("120", json["retryAfterSeconds"]?.jsonPrimitive?.content)
+        assertEquals(null, json["steamOfferId"], "a create names no offer: no key")
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId", "retryAfterSeconds"), json.keys)
+    }
+
+    @Test
+    fun a_deferred_cancel_names_its_offer() {
+        val json = parse(LifecycleEvent.SteamWriteDeferred("cancel_offer", "dir-2", "not sent", "deal-1", steamOfferId = "555"))
+        assertEquals("555", json["steamOfferId"]?.jsonPrimitive?.content)
     }
 
     @Test

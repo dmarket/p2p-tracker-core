@@ -1,5 +1,6 @@
 package com.dmarket.p2p.headless.prover
 
+import com.dmarket.p2p.headless.PoolProofScheduler
 import com.dmarket.p2p.headless.STEAM_ID
 import com.dmarket.p2p.headless.TestClock
 import com.dmarket.p2p.headless.node.join
@@ -7,12 +8,20 @@ import com.dmarket.p2p.headless.node.nodeFs
 import com.dmarket.p2p.headless.node.nodeProcess
 import com.dmarket.p2p.headless.node.tempDir
 import com.dmarket.p2p.headless.steamToken
+import com.dmarket.p2p.tracker.loop.ProofOutcome
+import com.dmarket.p2p.tracker.loop.ProofRequestContext
+import com.dmarket.p2p.tracker.loop.ProofRequestKind
+import com.dmarket.p2p.tracker.loop.ProofSession
+import com.dmarket.p2p.tracker.model.DealId
+import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.notary.HostedProofOutcome
 import com.dmarket.p2p.tracker.notary.HostedProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryProofRequest
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeHeaders
 import com.dmarket.p2p.tracker.notary.NotaryUpgradeSigner
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.await
@@ -109,10 +118,16 @@ class ProverPoolHostTest {
     /** What the children reported of [kind], as one text. */
     private fun seen(kind: String): String = reported(kind).joinToString("\n") { it.value }
 
-    private fun proof(deal: String, account: String = "acct-a") = HostedProofRequest(
-        NotaryProofRequest(dealId = deal, subjectSteamId = STEAM_ID, steamOfferId = "555", kind = "TRADE_OFFER"),
+    private fun proof(
+        deal: String,
+        account: String = "acct-a",
+        read: ProvenReadKind = ProvenReadKind.TRADE_OFFER,
+        refuseAtGrant: (() -> ProofFailure?)? = null,
+    ) = HostedProofRequest(
+        NotaryProofRequest(dealId = deal, subjectSteamId = STEAM_ID, steamOfferId = "555", kind = read.name),
         steamAccessToken = steamToken(),
         steamSessionId = account,
+        refuseAtGrant = refuseAtGrant,
     )
 
     private fun alive(pid: String): Boolean = try {
@@ -151,6 +166,79 @@ class ProverPoolHostTest {
         assertTrue(sampled.isNotEmpty())
         assertTrue(sampled.max() <= 4, "prover processes alive at once: ${sampled.max()}")
         assertTrue(pool.liveChildren <= 4)
+    }
+
+    @Test
+    fun two_axes_of_one_deal_and_kind_are_two_requests_each_asked_at_grant_and_withdrawn_alone() = runTest {
+        val pool = pool(size = 1)
+        withContext(Dispatchers.Default) {
+            val first = async { pool.prove("acct-a", 1_000, proof("mid-0"), upgrade) }
+            until("the first proof to hold the slot") { "mid-0" in order() }
+            // Two Status requests of one deal on the two axes, queued behind it: one is refused at grant, one withdrawn.
+            val refused = ProofFailure.NotStarted("refused at grant")
+            val offer = async { pool.prove("acct-a", 2_000, proof("deal-1", refuseAtGrant = { refused }), upgrade) }
+            val history = async { pool.prove("acct-a", 3_000, proof("deal-1", read = ProvenReadKind.TRADE_STATUS), upgrade) }
+            val withdrawn = async { pool.prove("acct-a", 4_000, proof("deal-1", read = ProvenReadKind.PLAYER_SUMMARIES), upgrade) }
+            until("the three to be queued") { pool.requests().count { it.dealId == "deal-1" } == 3 }
+            withdrawn.cancel()
+
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { first.await() })
+            assertEquals(refused, assertIs<HostedProofOutcome.Failed>(withTimeout(10_000) { offer.await() }).failure)
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { history.await() }, "the other axis is its own request")
+        }
+        assertEquals(listOf("mid-0", "deal-1"), order(), "only the history proof of deal-1 ran")
+    }
+
+    @Test
+    fun a_request_its_scheduler_withdraws_at_grant_starts_no_prover_and_reaches_the_host_as_no_failure() = runTest {
+        val pool = pool(size = 1)
+        val heard = mutableListOf<Pair<String, ProofFailure?>>()
+        val host = PooledProofHost(pool, "acct-a", onOutcome = { deal, failure -> heard += deal to failure })
+        val withdrawn = proofWithdrawn()
+        val scheduled = ProofRequestContext.refusingAtGrant(ProofRequestKind.Status, deadlineMs = 1_000, refuseAtGrant = { withdrawn })
+        val outcome = withContext(Dispatchers.Default + scheduled) {
+            withTimeout(10_000) { host.prove(proof("deal-1", refuseAtGrant = { scheduled.refuseAtGrant() }), upgrade) }
+        }
+
+        assertEquals(withdrawn, assertIs<HostedProofOutcome.Failed>(outcome).failure)
+        assertTrue(heard.isEmpty(), "the host's onProofOutcome hears no failure: $heard")
+        assertTrue(pids().isEmpty(), "no prover process was started")
+    }
+
+    @Test
+    fun the_loops_scheduler_withdraws_one_request_through_the_pooled_host_and_the_pool_leaves_its_sibling() = runTest {
+        val pool = pool(size = 1)
+        val host = PooledProofHost(pool, "acct-a")
+        val told = mutableMapOf<String, MutableList<ProofOutcome>>()
+
+        /** A loop session whose proof goes to the pooled host, as HostedNotaryProver hands it over. */
+        fun session(name: String, read: ProvenReadKind) = object : ProofSession {
+            override suspend fun prove(): ProofSubmission = when (val outcome = host.prove(proof("deal-1", read = read), upgrade)) {
+                is HostedProofOutcome.Proved -> ProofSubmission(DealId("deal-1"), outcome.presentation)
+                is HostedProofOutcome.Failed -> error(outcome.failure.summary)
+            }
+
+            override fun onOutcome(outcome: ProofOutcome) {
+                told.getOrPut(name) { mutableListOf() } += outcome
+            }
+        }
+        withContext(Dispatchers.Default) {
+            val blocker = async { pool.prove("acct-a", 1_000, proof("mid-0"), upgrade) }
+            until("the slot to be taken") { "mid-0" in order() }
+            val scheduler = PoolProofScheduler(this, queued = { 0 })
+            val offer = session("offer", ProvenReadKind.TRADE_OFFER)
+            scheduler.request(DealId("deal-1"), ProofRequestKind.Status, 2_000, offer)
+            scheduler.request(DealId("deal-1"), ProofRequestKind.Status, 3_000, session("history", ProvenReadKind.TRADE_STATUS))
+            until("both requests to be queued") { pool.requests().count { it.dealId == "deal-1" } == 2 }
+
+            assertFalse(scheduler.withdraw(DealId("deal-1"), offer), "one request dropped, not the deal")
+            until("the withdrawn request to leave the pool") { pool.requests().count { it.dealId == "deal-1" } == 1 }
+            assertIs<HostedProofOutcome.Proved>(withTimeout(10_000) { blocker.await() })
+            until("the history proof to be told") { told["history"] != null }
+        }
+        assertEquals(null, told["offer"], "a withdrawn request is never told")
+        assertIs<ProofOutcome.Proved>(told.getValue("history").single())
+        assertEquals(listOf("mid-0", "deal-1"), order(), "deal-1 was proved once, for history")
     }
 
     @Test

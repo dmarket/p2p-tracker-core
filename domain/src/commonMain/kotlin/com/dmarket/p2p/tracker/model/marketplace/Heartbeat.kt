@@ -222,10 +222,21 @@ fun TrackedDeal.watches(source: TradeStatusSource): Boolean = when (source) {
  * silently stop producing every proof — and a proof that is never produced is a deal that never settles,
  * with nothing on either side saying why. Losing one wrong-axis proof is cheap; losing all of them is not.
  *
+ * **A deal watched on both axes proves on the transfer axis only.** The backend names both for exactly one kind of
+ * phase: an escrowed trade (`AWAITING_TRADE` with Steam's hold, and the freeze that comes out of it), which waits for
+ * the hold to clear on the offer axis or the trade to be rolled back on the transfer axis. It watches the offer there
+ * only to see the hold clear; the one axis it verifies a proof against is the transfer axis, so an offer proof of the
+ * clearing (`11 → 3`) is refused as the wrong read every time. Every phase that verifies offer proofs names the offer
+ * axis alone.
+ *
  * Deliberately NOT applied to a **demanded** proof ([TrackedDeal.proveAfter]): that mark is honoured with no
  * `watch` conjunct at all, on purpose — see its own KDoc.
  */
-fun TrackedDeal.mayProveOn(source: TradeStatusSource): Boolean = watch.none { it != WatchTarget.UNKNOWN } || watches(source)
+fun TrackedDeal.mayProveOn(source: TradeStatusSource): Boolean {
+    if (watch.none { it != WatchTarget.UNKNOWN }) return true
+    if (source == TradeStatusSource.OFFER && watches(TradeStatusSource.HISTORY)) return false
+    return watches(source)
+}
 
 /**
  * The `POST /heartbeat` response (golden `HeartbeatResponse`):

@@ -41,6 +41,7 @@ import com.dmarket.p2p.tracker.net.SteamProxy
 import com.dmarket.p2p.tracker.notary.IssuanceMode
 import com.dmarket.p2p.tracker.notary.KillCause
 import com.dmarket.p2p.tracker.notary.ProofFailure
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import com.dmarket.p2p.tracker.port.host.Clock
 import com.dmarket.p2p.tracker.runtime.HeadlessPlatform
 import com.dmarket.p2p.tracker.runtime.HeadlessProving
@@ -441,7 +442,7 @@ private fun IllegalArgumentException.proxyInvalid(): IllegalArgumentException = 
 @JsExport
 fun trackerState(handle: Any): dynamic {
     val entry = entryOf(handle)
-    val o = entry.tracker.state().toJs()
+    val o = entry.tracker.state().toJs(entry.tracker.trackedDeals())
     o.accountLabel = entry.accountLabel
     // The pool's own view of this tracker's requests, as `proverPoolState` shows them; another tracker's are never here.
     o.proofs = entry.pool?.host?.requests().orEmpty().filter { it.accountLabel == entry.accountLabel }.map { it.toJs() }.toTypedArray()
@@ -599,13 +600,15 @@ internal class PoolProofScheduler(
     private val drop: (dealId: String) -> Unit = {},
 ) : ProofScheduler {
     private val jobs = mutableMapOf<DealId, MutableList<Job>>()
+    private val jobOf = mutableMapOf<ProofSession, Job>()
 
     /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
     override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
         val position = queued() + 1
-        val context = ProofRequestContext(
+        val context = ProofRequestContext.refusingAtGrant(
             kind,
             deadlineMs,
+            refuseAtGrant = session::refuseAtGrant,
             onStarted = session::onStarted,
             onFailing = { session.onOutcome(ProofOutcome.Failing) },
             onAttemptFailed = session::onAttemptFailed,
@@ -623,11 +626,13 @@ internal class PoolProofScheduler(
             session.onOutcome(outcome)
         }
         jobs.getOrPut(dealId) { mutableListOf() } += job
+        jobOf[session] = job
         job.invokeOnCompletion {
             jobs[dealId]?.let { list ->
                 list.remove(job)
                 if (list.isEmpty()) jobs.remove(dealId)
             }
+            if (jobOf[session] === job) jobOf.remove(session)
         }
         return position
     }
@@ -636,6 +641,12 @@ internal class PoolProofScheduler(
     override fun cancel(dealId: DealId) {
         jobs[dealId]?.toList()?.forEach { it.cancel() }
         drop(dealId.value)
+    }
+
+    /** One request is no longer wanted: its coroutine is cancelled, which takes it out of the pool, queued or running. */
+    override fun withdraw(dealId: DealId, session: ProofSession): Boolean {
+        jobOf[session]?.cancel()
+        return false
     }
 }
 
@@ -708,6 +719,7 @@ internal fun PoolEvent.toJson(): String {
             o.event = "ProofQueued"
             o.dealId = dealId
             o.kind = kind.wire()
+            o.read = read?.wire()
             o.deadlineMs = deadlineMs?.toDouble()
             o.position = position
         }
@@ -719,6 +731,7 @@ internal fun PoolEvent.toJson(): String {
         is PoolEvent.Cancelled -> {
             o.event = "ProofCancelled"
             o.dealId = dealId
+            o.read = read?.wire()
         }
     }
     o.accountLabel = accountLabel
@@ -736,6 +749,7 @@ private fun ProofRequest.toJs(): dynamic {
     o.accountLabel = accountLabel
     o.dealId = dealId
     o.kind = kind.wire()
+    o.read = read?.wire()
     o.state = when (state) {
         ProofState.Queued -> "queued"
         ProofState.Proving -> "proving"
@@ -786,3 +800,6 @@ private fun <T> call(handle: Any, block: suspend TrackerEntry.() -> T): Promise<
     }
     return entry.scope.promise { entry.block() }
 }
+
+/** A Steam read's wire name in the host's views: `trade_offer`, `trade_status`, … */
+private fun ProvenReadKind.wire(): String = name.lowercase()

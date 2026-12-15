@@ -7,6 +7,7 @@ import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.LifecycleEvent
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
+import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.TrackerMode
 import com.dmarket.p2p.tracker.model.TradeId
 import com.dmarket.p2p.tracker.model.marketplace.DealRole
@@ -14,6 +15,14 @@ import com.dmarket.p2p.tracker.model.marketplace.HeartbeatResponse
 import com.dmarket.p2p.tracker.model.marketplace.ProofSubmission
 import com.dmarket.p2p.tracker.model.marketplace.TrackedDeal
 import com.dmarket.p2p.tracker.model.marketplace.WatchTarget
+import com.dmarket.p2p.tracker.model.steam.SteamCredential
+import com.dmarket.p2p.tracker.model.steam.SteamTransfer
+import com.dmarket.p2p.tracker.notary.HostedProofException
+import com.dmarket.p2p.tracker.notary.ProvenReadBinding
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
+import com.dmarket.p2p.tracker.notary.proofWithdrawn
+import com.dmarket.p2p.tracker.port.host.EventObserver
+import com.dmarket.p2p.tracker.port.notary.NotaryProver
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeCredentialVault
 import com.dmarket.p2p.tracker.support.FakeDeviceIdStore
@@ -29,6 +38,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -50,6 +61,13 @@ class ProofOffCycleTest {
 
         override fun cancel(dealId: DealId) {
             cancelled += dealId
+        }
+
+        val withdrawn = mutableListOf<ProofSession>()
+
+        override fun withdraw(dealId: DealId, session: ProofSession): Boolean {
+            withdrawn += session
+            return false
         }
 
         override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
@@ -78,23 +96,27 @@ class ProofOffCycleTest {
         scheduler: ProofScheduler,
         scope: CoroutineScope,
         clock: FakeClock,
-        events: RecordingEventObserver = RecordingEventObserver(),
+        events: EventObserver = RecordingEventObserver(),
         progress: TrackerProgressStore = InMemoryTrackerProgressStore(),
         unproven: UnprovenClaimStore = PersistedUnprovenClaimStore(),
         steamReader: FakeSteamReadClient = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3)),
+        notary: NotaryProver = FakeNotaryProver(),
+        config: LoopConfig = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
+        vault: FakeCredentialVault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
+        scraper: FakeSteamSessionScraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
     ) = TradeTrackerLoop(
-        config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background),
+        config = config,
         marketplace = marketplace,
         steamReader = steamReader,
         credentials = SteamCredentialProvider(
-            vault = FakeCredentialVault(steamCredential = fakeSteamCredential()),
-            scraper = FakeSteamSessionScraper(result = fakeSteamCredential()),
+            vault = vault,
+            scraper = scraper,
             clock = clock,
         ),
         scheduler = FakeScheduler(),
         clock = clock,
         deviceId = FakeDeviceIdStore(),
-        notary = FakeNotaryProver(),
+        notary = notary,
         progress = progress,
         unprovenClaims = unproven,
         eventObserver = events,
@@ -240,6 +262,213 @@ class ProofOffCycleTest {
         advanceUntilIdle()
         assertTrue(mp.proofsSubmitted.isEmpty(), "the old offer's bytes are dropped")
         assertTrue(progress.loadAcceptedProofs().isEmpty(), "no verdict of the old offer stands for the new one")
+    }
+
+    @Test
+    fun a_deal_that_moves_to_both_axes_withdraws_its_offer_proof_alone_and_keeps_its_history_proof() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val notary = FakeNotaryProver()
+        val events = RecordingEventObserver()
+        // Steam shows the offer accepted and its trade complete: an offer proof first, then the history one.
+        val reader = FakeSteamReadClient(
+            initialOffers = mapOf(OfferId("offer-1") to 3),
+            initialTransfers = listOf(SteamTransfer(partnerSteamId = null, assetIds = emptySet(), status = 3, tradeId = TradeId("t-1"))),
+        ).apply { offerTradeIds = mapOf(OfferId("offer-1") to TradeId("t-1")) }
+        val loop = loop(mp, held, backgroundScope, clock, events = events, notary = notary, steamReader = reader)
+        loop.runOnce()
+        val offer = held.requests.single()
+
+        // Steam's hold took the trade: the backend now watches both axes and verifies the transfer axis only.
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertEquals(listOf(offer.session), held.withdrawn, "the offer request alone is withdrawn")
+        assertTrue(held.cancelled.isEmpty(), "the deal's requests are not cancelled as a whole")
+        val history = held.requests.drop(1).single()
+        assertTrue(
+            events.events.filterIsInstance<LifecycleEvent.ProofSuppressed>().any { it.dealId == "d1" && it.source == "offer" },
+            "the withdrawal is said",
+        )
+        loop.cycle(clock)
+        assertEquals(2, held.requests.size, "the history request stands: it is not asked again, nor left an orphan")
+
+        // A slot granted to the withdrawn request anyway is refused before any prover starts.
+        assertEquals(proofWithdrawn(), offer.session.refuseAtGrant())
+        assertFailsWith<RuntimeException> { offer.session.prove() }
+        assertNull(history.session.refuseAtGrant(), "the admitted axis is granted its slot")
+        history.session.onOutcome(ProofOutcome.Proved(history.session.prove()))
+        advanceUntilIdle()
+        assertEquals(1, mp.proofsSubmitted.size, "the history proof goes; the offer one never ran")
+        assertEquals(1, notary.proven.size)
+    }
+
+    /** A scheduler written before [ProofScheduler.withdraw]: it can only cancel a deal as a whole. */
+    private class DealOnlyScheduler : ProofScheduler {
+        val requests = mutableListOf<ProofSession>()
+        val cancelled = mutableListOf<DealId>()
+
+        override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
+            requests += session
+            return requests.size
+        }
+
+        override fun cancel(dealId: DealId) {
+            cancelled += dealId
+        }
+    }
+
+    @Test
+    fun with_a_scheduler_that_only_cancels_deals_a_withdrawal_leaves_no_request_of_the_deal_waiting() = runTest {
+        val clock = FakeClock()
+        // A demanded proof of the deal's trade beside its offer proof: two requests of one deal.
+        val marked = deal().copy(steamTradeId = TradeId("744935517744884653"), proveAfter = clock.now())
+        val mp = marketplace(marked)
+        val scheduler = DealOnlyScheduler()
+        val loop = loop(mp, scheduler, backgroundScope, clock)
+        loop.runOnce()
+        assertEquals(2, scheduler.requests.size, "the offer proof and the demand")
+
+        val escrowed = marked.copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertEquals(listOf(DealId("d1")), scheduler.cancelled, "the default withdraw cancels the deal, once")
+        assertEquals(3, scheduler.requests.size, "the demand the cancel took with it is asked for again, not left waiting")
+    }
+
+    @Test
+    fun a_proof_its_scheduler_withdrew_at_grant_is_no_failure() = runTest {
+        val clock = FakeClock()
+        val held = HeldScheduler()
+        val events = RecordingEventObserver()
+        // The host refused the request as its slot was granted, as the pool does when the session asks it to.
+        val withdrawing = object : NotaryProver {
+            override val maxConcurrency = 1
+
+            override suspend fun proveRead(binding: ProvenReadBinding, kind: ProvenReadKind, credential: SteamCredential): ProofSubmission =
+                throw HostedProofException(proofWithdrawn())
+        }
+        loop(marketplace(deal()), held, backgroundScope, clock, events = events, notary = withdrawing).runOnce()
+
+        assertFailsWith<RuntimeException> { held.requests.single().session.prove() }
+        advanceUntilIdle()
+        assertTrue(events.events.none { it is LifecycleEvent.ProofFailed }, "a withdrawal is no proof failure: ${events.events}")
+    }
+
+    @Test
+    fun a_proof_told_after_the_heartbeat_withdrew_it_for_the_other_axis_is_not_sent() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        var onHeartbeat: (() -> Unit)? = null
+        // HeartbeatSent is told once the new tracking is installed, which has already withdrawn the off-axis request: the
+        // outcome finds it no longer pending.
+        val observer = EventObserver { event ->
+            if (event is LifecycleEvent.HeartbeatSent) onHeartbeat?.also { onHeartbeat = null }?.invoke()
+        }
+        val loop = loop(mp, held, backgroundScope, clock, events = observer)
+        loop.runOnce()
+        val request = held.requests.single()
+        val proof = request.session.prove()
+
+        onHeartbeat = { request.session.onOutcome(ProofOutcome.Proved(proof)) }
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+        advanceUntilIdle()
+
+        assertTrue(onHeartbeat == null, "the proof was told after the heartbeat")
+        assertEquals(listOf(request.session), held.withdrawn)
+        assertTrue(mp.proofsSubmitted.isEmpty(), "the backend would verify it on the transfer axis and refuse it")
+    }
+
+    @Test
+    fun a_proof_told_while_the_heartbeat_withdraws_another_deals_request_is_not_sent() = runTest {
+        val clock = FakeClock()
+        val second = deal().copy(dealId = DealId("d2"), steamOfferId = OfferId("offer-2"))
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal(), second), ttlSeconds = 60))
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3, OfferId("offer-2") to 3))
+        val held = HeldScheduler()
+        var onWithdrawn: ((String) -> Unit)? = null
+        // The heartbeat installs the tracking that moves both deals to both axes, then withdraws their requests one by one.
+        // The first withdrawal's ProofSuppressed is told while the other request is still pending on an axis no longer
+        // admitted: only the check before delivery keeps its bytes from going.
+        val observer = EventObserver { event ->
+            if (event is LifecycleEvent.ProofSuppressed) onWithdrawn?.also { onWithdrawn = null }?.invoke(event.dealId)
+        }
+        val loop = loop(mp, held, backgroundScope, clock, events = observer, steamReader = reader)
+        loop.runOnce()
+        assertEquals(setOf(DealId("d1"), DealId("d2")), held.requests.map { it.dealId }.toSet())
+        val proofs = held.requests.associate { it.dealId.value to (it.session to it.session.prove()) }
+
+        onWithdrawn = { first ->
+            val (session, proof) = proofs.getValue(if (first == "d1") "d2" else "d1")
+            session.onOutcome(ProofOutcome.Proved(proof))
+        }
+        val bothAxes = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY)
+        mp.heartbeatResponse = HeartbeatResponse(
+            activeTracking = listOf(deal().copy(watch = bothAxes), second.copy(watch = bothAxes)),
+            ttlSeconds = 60,
+        )
+        loop.cycle(clock)
+        advanceUntilIdle()
+
+        assertTrue(onWithdrawn == null, "the proof was told during the withdrawals")
+        assertTrue(mp.proofsSubmitted.isEmpty(), "neither deal's offer proof goes: ${mp.proofsSubmitted}")
+    }
+
+    @Test
+    fun a_heartbeat_with_no_steam_session_withdraws_a_proof_whose_axis_it_no_longer_admits() = runTest {
+        val clock = FakeClock()
+        val linked = HeartbeatResponse(activeTracking = listOf(deal()), ttlSeconds = 60, linkedSteamId = SteamId("76561198000000001"))
+        val mp = FakeMarketplaceClient(heartbeatResponse = linked)
+        val held = HeldScheduler()
+        val config = LoopConfig("1.0.0", RuntimeSurface.WebChrome, TrackerMode.Background, heartbeatWithoutCredential = true)
+        val vault = FakeCredentialVault(steamCredential = fakeSteamCredential())
+        val scraper = FakeSteamSessionScraper(result = fakeSteamCredential())
+        val events = RecordingEventObserver()
+        val loop = loop(mp, held, backgroundScope, clock, events = events, config = config, vault = vault, scraper = scraper)
+        loop.runOnce()
+        val request = held.requests.single()
+
+        // The Steam session is gone; the next heartbeat goes out without it and moves the deal to both axes.
+        vault.clearSteamCredential()
+        scraper.result = null
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = linked.copy(activeTracking = listOf(escrowed))
+        val sent = mp.heartbeatsSent.size
+        loop.cycle(clock)
+
+        assertEquals(sent + 1, mp.heartbeatsSent.size, "the credentialless heartbeat went out")
+        assertEquals(false, mp.heartbeatsSent.last().foreground, "without a Steam session: foreground false")
+        assertEquals(listOf(request.session), held.withdrawn, "withdrawn as the tracking came in, with no pass to watch")
+    }
+
+    @Test
+    fun undelivered_bytes_of_an_axis_the_deal_has_left_are_not_kept_for_a_resend() = runTest {
+        val clock = FakeClock()
+        val mp = marketplace(deal())
+        val held = HeldScheduler()
+        val loop = loop(mp, held, backgroundScope, clock)
+        loop.runOnce()
+        val request = held.requests.single()
+        // The proof is made; its delivery fails in transit, so its bytes are kept for a resend within the hour.
+        mp.submitProofThrowable = RuntimeException("connection reset")
+        request.session.onOutcome(ProofOutcome.Proved(request.session.prove()))
+        advanceUntilIdle()
+        assertTrue(loop.hasUndeliveredProof(DealId("d1")), "kept after a failed delivery")
+        val tried = mp.proofsSubmitted.size
+
+        mp.submitProofThrowable = null
+        val escrowed = deal().copy(watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY))
+        mp.heartbeatResponse = HeartbeatResponse(activeTracking = listOf(escrowed), ttlSeconds = 60)
+        loop.cycle(clock)
+
+        assertFalse(loop.hasUndeliveredProof(DealId("d1")), "the offer axis is no longer admitted: its bytes are gone")
+        assertEquals(tried, mp.proofsSubmitted.size, "and never sent again")
     }
 
     @Test

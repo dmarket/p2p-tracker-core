@@ -1,5 +1,6 @@
 package com.dmarket.p2p.headless.prover
 
+import com.dmarket.p2p.tracker.notary.ProvenReadKind
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -14,15 +15,16 @@ class ProofQueueTest {
 
     private fun queue(poolSize: Int = 1) = ProofQueue(poolSize = poolSize, nowMs = { now })
 
-    private fun ProofQueue.status(account: String, deal: String, deadline: Long?) = enqueue(account, deal, ProofKind.Status, deadline)
+    private fun ProofQueue.status(account: String, deal: String, deadline: Long?) =
+        enqueue(RequestKey(account, deal, ProofKind.Status, null), deadline)
 
     /** Finishes one proof per duration so the queue knows how long this process's proofs take. */
     private fun ProofQueue.learn(vararg durations: Long) {
         durations.forEachIndexed { i, d ->
             val deal = "seed-$i"
             status("seed", deal, null)
-            markProving("seed", deal, ProofKind.Status)
-            complete("seed", deal, ProofKind.Status, d)
+            markProving(RequestKey("seed", deal, ProofKind.Status, null))
+            complete(RequestKey("seed", deal, ProofKind.Status, null), d)
         }
     }
 
@@ -30,8 +32,8 @@ class ProofQueueTest {
         while (true) {
             val next = nextToGrant() ?: break
             add("${next.accountLabel}/${next.dealId}")
-            markProving(next.accountLabel, next.dealId, next.kind)
-            complete(next.accountLabel, next.dealId, next.kind, 1)
+            markProving(next.key)
+            complete(next.key, 1)
         }
     }
 
@@ -77,16 +79,28 @@ class ProofQueueTest {
     @Test
     fun statusAndHoldExpiryForOneDealAreTwoEntries() {
         val q = queue()
-        q.enqueue("a", "d1", ProofKind.Status, 5 * minute)
-        q.enqueue("a", "d1", ProofKind.HoldExpiry, 5 * minute)
+        q.enqueue(RequestKey("a", "d1", ProofKind.Status, null), 5 * minute)
+        q.enqueue(RequestKey("a", "d1", ProofKind.HoldExpiry, null), 5 * minute)
         assertEquals(2, q.requests().size)
+    }
+
+    @Test
+    fun twoReadsOfOneDealAndKindAreTwoEntriesAndEachLeavesAlone() {
+        val q = queue()
+        val offer = RequestKey("a", "d1", ProofKind.Status, ProvenReadKind.TRADE_OFFER)
+        val history = RequestKey("a", "d1", ProofKind.Status, ProvenReadKind.TRADE_STATUS)
+        q.enqueue(offer, 5 * minute)
+        q.enqueue(history, 5 * minute)
+        assertEquals(listOf(offer, history), q.requests().map { it.key })
+        q.remove(offer)
+        assertEquals(listOf(history), q.requests().map { it.key })
     }
 
     @Test
     fun cancelAccountDropsItsQueuedEntriesOnly() {
         val q = queue()
         q.status("a", "run", 1 * minute)
-        q.markProving("a", "run", ProofKind.Status)
+        q.markProving(RequestKey("a", "run", ProofKind.Status, null))
         q.status("a", "q1", 2 * minute)
         q.status("b", "q2", 3 * minute)
         q.status("a", "q3", 4 * minute)
@@ -118,8 +132,8 @@ class ProofQueueTest {
     fun failingRequestStaysInTheQueuePastItsDeadline() {
         val q = queue()
         q.status("a", "d1", minute)
-        q.markProving("a", "d1", ProofKind.Status)
-        q.markFailing("a", "d1", ProofKind.Status)
+        q.markProving(RequestKey("a", "d1", ProofKind.Status, null))
+        q.markFailing(RequestKey("a", "d1", ProofKind.Status, null))
         now += hour
         assertEquals(ProofState.Failing, q.requests().single().state)
     }
@@ -228,8 +242,8 @@ class ProofQueueTest {
         q.status("a", "f1", 100 * hour)
         q.status("a", "f2", 101 * hour)
         for (i in 1..3) q.status("a", "q$i", (110 + i) * hour)
-        q.markFailing("a", "f1", ProofKind.Status)
-        q.markFailing("a", "f2", ProofKind.Status)
+        q.markFailing(RequestKey("a", "f1", ProofKind.Status, null))
+        q.markFailing(RequestKey("a", "f2", ProofKind.Status, null))
         val queued = q.requests().filter { it.state == ProofState.Queued }.associateBy { it.dealId }
         // Both failing requests are granted first, so the first queued one finishes after them.
         assertEquals(now + 3 * 10 * minute, queued.getValue("q1").predictedFinishMs)

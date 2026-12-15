@@ -3,6 +3,7 @@ package com.dmarket.p2p.tracker.notary
 import com.dmarket.p2p.tracker.net.SteamProxy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
  * One proof a host runs in a context of its own, for [HostedNotaryProver].
@@ -151,10 +152,14 @@ sealed interface ProofFailure {
         override val summary: String get() = "the prover was killed: ${cause.wireName}${detail?.let { " ($it)" }.orEmpty()}"
     }
 
-    /** No prover was started: [reason]. */
+    /**
+     * No prover was started: [reason]. [withdrawn] when the request's own scheduler withdrew it as the slot was granted
+     * ([HostedProofRequest.refuseAtGrant]): a decision of the loop, not a failure, so no host reports it as one. Never
+     * on the wire.
+     */
     @Serializable
     @SerialName("not_started")
-    data class NotStarted(val reason: String) : ProofFailure {
+    data class NotStarted(val reason: String, @Transient val withdrawn: Boolean = false) : ProofFailure {
         override val summary: String get() = "proof not started: $reason"
     }
 
@@ -165,6 +170,15 @@ sealed interface ProofFailure {
         override val summary: String get() = detail
     }
 }
+
+/** [ProofFailure.NotStarted]'s reason for a request its own scheduler withdrew as the slot was granted. */
+const val PROOF_WITHDRAWN_REASON: String = "withdrawn by its scheduler"
+
+/** A request its own scheduler withdrew as the slot was granted: no failure to report. */
+fun proofWithdrawn(): ProofFailure.NotStarted = ProofFailure.NotStarted(PROOF_WITHDRAWN_REASON, withdrawn = true)
+
+/** Whether this ends a request its scheduler withdrew ([ProofFailure.NotStarted.withdrawn]): there is no failure to report. */
+fun ProofFailure.isWithdrawal(): Boolean = this is ProofFailure.NotStarted && withdrawn
 
 /** Why a prover process ended before its proof did. */
 @Serializable

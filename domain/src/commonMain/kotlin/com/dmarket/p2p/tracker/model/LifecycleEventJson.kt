@@ -63,6 +63,7 @@ fun LifecycleEvent.toWireJson(): String = buildJsonObject {
             put("reason", event.reason)
             // Only when set: the browser path never sets it, and its events stay as they were.
             event.dealId?.let { put("dealId", it) }
+            event.steamOfferId?.let { put("steamOfferId", it) }
         }
         is LifecycleEvent.CreateUnanswered -> {
             put("event", "CreateUnanswered")
@@ -99,6 +100,8 @@ fun LifecycleEvent.toWireJson(): String = buildJsonObject {
             put("reason", event.reason)
             put("dealId", event.dealId)
             put("retryAfterSeconds", event.retryAfterSeconds)
+            // Only when set: a create names no offer, and its events stay as they were.
+            event.steamOfferId?.let { put("steamOfferId", it) }
         }
         is LifecycleEvent.CreateChainStopped -> {
             put("event", "CreateChainStopped")

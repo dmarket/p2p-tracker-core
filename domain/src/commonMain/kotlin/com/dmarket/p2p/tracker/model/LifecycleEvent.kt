@@ -35,6 +35,8 @@ sealed interface LifecycleEvent {
 
     /**
      * A leased directive finished executing. [kind] = `create_offer`/`cancel_offer`/`report_inventory`.
+     * [steamOfferId] is the offer a create made, or the offer a `cancel_offer` names, whatever its status; the wire JSON
+     * ([toWireJson]) writes it as `null` when there is none.
      * [dealId] is the deal it acted for, when it names one, and [error] the outcome's own error text — the
      * same redacted string the directive report carries to DMarket, so no more than DMarket already sees.
      */
@@ -79,7 +81,18 @@ sealed interface LifecycleEvent {
      * not this client's `unknown` placeholder. [dealId] is the deal a dropped offer write was for, set where a host
      * reports by deal: a write refused because offer writes are off, or not run for want of a Steam session.
      */
-    data class DirectiveDropped(val kind: String, val directiveId: String, val reason: String, val dealId: String? = null) : LifecycleEvent
+    data class DirectiveDropped(
+        val kind: String,
+        val directiveId: String,
+        val reason: String,
+        val dealId: String? = null,
+        /**
+         * The Steam offer the directive names (a `cancel_offer`'s), on every path that drops one, which tells one attempt of
+         * a reused deal id from another; `null` when the directive names none (a `create_offer`). The wire JSON
+         * ([toWireJson]) leaves the key out when `null`, as it does [dealId], so a host reads it as absent, not `null`.
+         */
+        val steamOfferId: String? = null,
+    ) : LifecycleEvent
 
     /**
      * A non-idempotent Steam write (`create_offer` / `cancel_offer`) was **suppressed before touching
@@ -136,6 +149,12 @@ sealed interface LifecycleEvent {
         val reason: String,
         val dealId: String? = null,
         val retryAfterSeconds: Int? = null,
+        /**
+         * The Steam offer the write names (a `cancel_offer`'s), which tells one attempt of a reused deal id from another;
+         * `null` for a `create_offer`. The wire JSON ([toWireJson]) leaves the key out when `null`, so a create's event
+         * keeps its 2.0.0-beta keys.
+         */
+        val steamOfferId: String? = null,
     ) : LifecycleEvent
 
     /**

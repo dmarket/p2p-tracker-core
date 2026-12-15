@@ -14,6 +14,27 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [2.0.1-beta] - 2026-12-15
+
+### Added
+
+- Headless: `trackerState().trackedDeals` lists each tracked deal as a `TrackedDealRef` with its `steamOfferId` and `transactionId` (DMA-1083).
+- Kotlin: `HeadlessTracker.trackedDeals()` returns the deals the tracker watches, as the backend served them (DMA-1083).
+- `DirectiveDropped`, `SteamWriteDeferred` and `DirectiveExecuted` of a `cancel_offer` carry its `steamOfferId`, whatever the outcome (DMA-1083). In the wire JSON, `DirectiveDropped` and `SteamWriteDeferred` leave the key out when there is no offer.
+- `ProofScheduler.withdraw(dealId, session)` drops one proof request of a deal (DMA-1083). Its default calls `cancel(dealId)`, so an existing scheduler needs no change.
+- `ProofSession.refuseAtGrant()` lets a scheduler's host refuse a request as it grants it a slot; `ProofRequestContext.refusingAtGrant(...)` passes it to the host (DMA-1083). A request refused there ends as `ProofFailure.NotStarted` with `withdrawn = true` (`proofWithdrawn()`, `isWithdrawal()`).
+- Headless: `proverPoolState().requests[].read`, and `read` on `ProofQueued` and `ProofCancelled`, name the Steam read a proof is for (DMA-1083).
+
+### Changed
+
+- JVM: the constructors and `copy` of `LifecycleEvent.DirectiveDropped`, `LifecycleEvent.SteamWriteDeferred` and `ProofFailure.NotStarted` take one more parameter, with a default (DMA-1083). A consumer compiled against 2.0.0-beta that builds one of them must be compiled again.
+
+### Fixed
+
+- Headless: the prover pool keeps two proofs of one deal on different Steam reads as two requests (DMA-1083).
+- A deal the backend watches on both axes is proved on the transfer axis only (DMA-1083).
+- A proof whose deal the latest heartbeat moves to the other axis is not made or sent, and is reported as `ProofSuppressed`; the deal's other proofs stay queued (DMA-1083).
+
 ## [2.0.0-beta] - 2026-12-10
 
 ### Added
@@ -765,7 +786,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.1-beta...HEAD
+[2.0.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...v2.0.1-beta
 [2.0.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0-beta
 [1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
 [1.6.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.5.0-beta...v1.6.0-beta

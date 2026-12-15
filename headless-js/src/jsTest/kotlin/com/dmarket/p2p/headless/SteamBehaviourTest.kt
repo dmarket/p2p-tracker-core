@@ -69,6 +69,7 @@ class SteamBehaviourTest {
         assertEquals(emptyList(), backend.steamRequests())
         val dropped = eventsNamed("DirectiveDropped").single()
         assertEquals(listOf("cancel_offer", "deal-1", reasons().steamSessionMissing), listOf(dropped.kind, dropped.dealId, dropped.reason))
+        assertEquals("555", dropped.steamOfferId, "the offer the cancel names: it tells this attempt from a later one")
         val state = trackerState(handle)
         assertTrue((state.steamTokenExpiresAtMs as Double) < host.now.toEpochMilliseconds(), "the held token has lapsed")
         assertEquals(listOf("deal-1"), (state.trackedDealIds as Array<String>).toList(), "the heartbeat went on without a token")
