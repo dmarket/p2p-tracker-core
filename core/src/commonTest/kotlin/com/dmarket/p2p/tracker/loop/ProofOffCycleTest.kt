@@ -359,12 +359,13 @@ class ProofOffCycleTest {
     }
 
     @Test
-    fun a_proof_told_as_the_heartbeat_moves_its_deal_to_the_other_axis_is_not_sent() = runTest {
+    fun a_proof_told_after_the_heartbeat_withdrew_it_for_the_other_axis_is_not_sent() = runTest {
         val clock = FakeClock()
         val mp = marketplace(deal())
         val held = HeldScheduler()
         var onHeartbeat: (() -> Unit)? = null
-        // HeartbeatSent is told once the new tracking is in and before the pass that would withdraw the request.
+        // HeartbeatSent is told once the new tracking is installed, which has already withdrawn the off-axis request: the
+        // outcome finds it no longer pending.
         val observer = EventObserver { event ->
             if (event is LifecycleEvent.HeartbeatSent) onHeartbeat?.also { onHeartbeat = null }?.invoke()
         }
@@ -379,8 +380,44 @@ class ProofOffCycleTest {
         loop.cycle(clock)
         advanceUntilIdle()
 
-        assertTrue(onHeartbeat == null, "the proof was told between the heartbeat and the pass")
+        assertTrue(onHeartbeat == null, "the proof was told after the heartbeat")
+        assertEquals(listOf(request.session), held.withdrawn)
         assertTrue(mp.proofsSubmitted.isEmpty(), "the backend would verify it on the transfer axis and refuse it")
+    }
+
+    @Test
+    fun a_proof_told_while_the_heartbeat_withdraws_another_deals_request_is_not_sent() = runTest {
+        val clock = FakeClock()
+        val second = deal().copy(dealId = DealId("d2"), steamOfferId = OfferId("offer-2"))
+        val mp = FakeMarketplaceClient(heartbeatResponse = HeartbeatResponse(activeTracking = listOf(deal(), second), ttlSeconds = 60))
+        val reader = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 3, OfferId("offer-2") to 3))
+        val held = HeldScheduler()
+        var onWithdrawn: ((String) -> Unit)? = null
+        // The heartbeat installs the tracking that moves both deals to both axes, then withdraws their requests one by one.
+        // The first withdrawal's ProofSuppressed is told while the other request is still pending on an axis no longer
+        // admitted: only the check before delivery keeps its bytes from going.
+        val observer = EventObserver { event ->
+            if (event is LifecycleEvent.ProofSuppressed) onWithdrawn?.also { onWithdrawn = null }?.invoke(event.dealId)
+        }
+        val loop = loop(mp, held, backgroundScope, clock, events = observer, steamReader = reader)
+        loop.runOnce()
+        assertEquals(setOf(DealId("d1"), DealId("d2")), held.requests.map { it.dealId }.toSet())
+        val proofs = held.requests.associate { it.dealId.value to (it.session to it.session.prove()) }
+
+        onWithdrawn = { first ->
+            val (session, proof) = proofs.getValue(if (first == "d1") "d2" else "d1")
+            session.onOutcome(ProofOutcome.Proved(proof))
+        }
+        val bothAxes = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY)
+        mp.heartbeatResponse = HeartbeatResponse(
+            activeTracking = listOf(deal().copy(watch = bothAxes), second.copy(watch = bothAxes)),
+            ttlSeconds = 60,
+        )
+        loop.cycle(clock)
+        advanceUntilIdle()
+
+        assertTrue(onWithdrawn == null, "the proof was told during the withdrawals")
+        assertTrue(mp.proofsSubmitted.isEmpty(), "neither deal's offer proof goes: ${mp.proofsSubmitted}")
     }
 
     @Test

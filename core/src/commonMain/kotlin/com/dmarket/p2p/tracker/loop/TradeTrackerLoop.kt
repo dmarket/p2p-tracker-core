@@ -4409,7 +4409,9 @@ class TradeTrackerLoop(
         fun deliverKept(kept: UndeliveredProof) = launchDelivery { deliverAndSettle(kept.proof, kept, kept.provedFrom) }
 
         private suspend fun deliverAndSettle(proof: ProofSubmission, resend: UndeliveredProof?, attemptStartedAt: Instant) {
-            // And once more before the bytes go: the deal may have moved to the other axis while the proof ran.
+            // And once more before the bytes go: the deal may have moved to the other axis while the proof ran. A heartbeat
+            // installs its tracking first and withdraws the off-axis requests one by one, so one still pending can be told
+            // its proof (from the event or the scheduler call of another's withdrawal) after its deal left the axis.
             if (!axisAdmitted()) {
                 endOffAxis()
                 return
