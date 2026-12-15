@@ -605,13 +605,13 @@ internal class PoolProofScheduler(
     /** The place the request takes behind those queued now; the pool orders by deadline, so it is an estimate. */
     override fun request(dealId: DealId, kind: ProofRequestKind, deadlineMs: Long?, session: ProofSession): Int {
         val position = queued() + 1
-        val context = ProofRequestContext(
+        val context = ProofRequestContext.refusingAtGrant(
             kind,
             deadlineMs,
+            refuseAtGrant = session::refuseAtGrant,
             onStarted = session::onStarted,
             onFailing = { session.onOutcome(ProofOutcome.Failing) },
             onAttemptFailed = session::onAttemptFailed,
-            refuseAtGrant = session::refuseAtGrant,
         )
         val job = scope.launch(context) {
             val outcome = try {

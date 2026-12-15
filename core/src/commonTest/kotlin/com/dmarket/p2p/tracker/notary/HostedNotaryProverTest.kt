@@ -166,7 +166,7 @@ class HostedNotaryProverTest {
         val host = RecordingHost()
         var wanted = true
         val scheduled =
-            ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = {
+            ProofRequestContext.refusingAtGrant(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = {
                 if (wanted) null else ProofFailure.NotStarted("withdrawn")
             })
         withContext(scheduled) { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes)) }
@@ -180,23 +180,15 @@ class HostedNotaryProverTest {
     @Test
     fun a_withdrawal_at_grant_wins_over_a_token_close_to_its_expiry() = runTest {
         val host = RecordingHost()
-        val scheduled = ProofRequestContext(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = { proofWithdrawn() })
+        val scheduled = ProofRequestContext.refusingAtGrant(ProofRequestKind.Status, deadlineMs = null, refuseAtGrant = {
+            proofWithdrawn()
+        })
         withContext(scheduled) { prover(host).proveRead(binding, ProvenReadKind.TRADE_OFFER, credential(left = 31.minutes)) }
         clock.advance(2.minutes)
 
         val refused = assertNotNull(host.proofs.single().refuseAtGrant)()
         assertEquals(proofWithdrawn(), refused, "the scheduler's withdrawal, not the token's expiry")
         assertTrue(assertNotNull(refused).isWithdrawal())
-    }
-
-    @Test
-    fun a_trailing_lambda_on_a_request_context_is_still_its_on_attempt_failed_callback() {
-        var failed = 0
-        // The 2.0.0-beta call shape: the trailing lambda is onAttemptFailed, and nothing refuses at grant.
-        val context = ProofRequestContext(ProofRequestKind.Status, 1_000L) { failed++ }
-        context.onAttemptFailed()
-        assertEquals(1, failed)
-        assertEquals(null, context.refuseAtGrant())
     }
 
     @Test

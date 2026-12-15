@@ -103,8 +103,8 @@ interface ProofScheduler {
  * @property onAttemptFailed the host calls it each time an attempt fails and the request is held for another one
  *   ([ProofSession.onAttemptFailed]).
  *
- * The primary constructor is 2.0.0-beta's, unchanged, so a trailing lambda still binds to [onAttemptFailed] and the
- * JVM constructor is the same; [refuseAtGrant] is given through the secondary constructor, by name.
+ * The constructor is 2.0.0-beta's, unchanged, so every call of 2.0.0-beta still binds its lambdas as it did; a context
+ * that refuses at grant is made with [refusingAtGrant].
  */
 class ProofRequestContext(
     val kind: ProofRequestKind,
@@ -120,16 +120,17 @@ class ProofRequestContext(
     var refuseAtGrant: () -> ProofFailure? = { null }
         private set
 
-    constructor(
-        kind: ProofRequestKind,
-        deadlineMs: Long?,
-        refuseAtGrant: () -> ProofFailure?,
-        onStarted: () -> Unit = {},
-        onFailing: () -> Unit = {},
-        onAttemptFailed: () -> Unit = {},
-    ) : this(kind, deadlineMs, onStarted, onFailing, onAttemptFailed) {
-        this.refuseAtGrant = refuseAtGrant
+    companion object Key : CoroutineContext.Key<ProofRequestContext> {
+        /** A context whose host asks [refuseAtGrant] as it grants the request a slot; the other parameters are the constructor's. */
+        fun refusingAtGrant(
+            kind: ProofRequestKind,
+            deadlineMs: Long?,
+            refuseAtGrant: () -> ProofFailure?,
+            onStarted: () -> Unit = {},
+            onFailing: () -> Unit = {},
+            onAttemptFailed: () -> Unit = {},
+        ): ProofRequestContext = ProofRequestContext(kind, deadlineMs, onStarted, onFailing, onAttemptFailed).also {
+            it.refuseAtGrant = refuseAtGrant
+        }
     }
-
-    companion object Key : CoroutineContext.Key<ProofRequestContext>
 }

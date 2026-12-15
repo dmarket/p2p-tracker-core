@@ -195,7 +195,7 @@ class ProverPoolHostTest {
         val heard = mutableListOf<Pair<String, ProofFailure?>>()
         val host = PooledProofHost(pool, "acct-a", onOutcome = { deal, failure -> heard += deal to failure })
         val withdrawn = proofWithdrawn()
-        val scheduled = ProofRequestContext(ProofRequestKind.Status, deadlineMs = 1_000, refuseAtGrant = { withdrawn })
+        val scheduled = ProofRequestContext.refusingAtGrant(ProofRequestKind.Status, deadlineMs = 1_000, refuseAtGrant = { withdrawn })
         val outcome = withContext(Dispatchers.Default + scheduled) {
             withTimeout(10_000) { host.prove(proof("deal-1", refuseAtGrant = { scheduled.refuseAtGrant() }), upgrade) }
         }
