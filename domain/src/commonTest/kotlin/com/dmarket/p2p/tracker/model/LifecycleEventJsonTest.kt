@@ -126,6 +126,13 @@ class LifecycleEventJsonTest {
     }
 
     @Test
+    fun a_directive_executed_with_no_offer_writes_its_offer_as_null() {
+        // Unlike DirectiveDropped and SteamWriteDeferred, which leave the key out: this event has always written it.
+        val json = parse(LifecycleEvent.DirectiveExecuted("create_offer", "FAILED", dealId = "deal-1", error = "refused"))
+        assertEquals(JsonNull, json["steamOfferId"])
+    }
+
+    @Test
     fun a_failed_directive_names_its_deal_and_its_error() {
         val json =
             parse(
@@ -375,6 +382,7 @@ class LifecycleEventJsonTest {
         assertEquals("deal-1", json["dealId"]?.jsonPrimitive?.content)
         assertEquals("120", json["retryAfterSeconds"]?.jsonPrimitive?.content)
         assertEquals(null, json["steamOfferId"], "a create names no offer: no key")
+        assertEquals(setOf("event", "kind", "directiveId", "reason", "dealId", "retryAfterSeconds"), json.keys)
     }
 
     @Test
