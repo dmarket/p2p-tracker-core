@@ -887,7 +887,7 @@ class P2pTracker(
     /** A renewal of the Steam session that did not land, for the host's logs. */
     private suspend fun tellSteamSessionFailure(s: Session) {
         val reason = s.loop.takeSteamSessionFailure() ?: return
-        observer.onEvent(LifecycleEvent.SteamReadFailed("session", reason))
+        emitQuietly(LifecycleEvent.SteamReadFailed("session", reason))
     }
 
     /** What only the loop knows, read after each cycle; deals the last heartbeat no longer tracks drop out. */
@@ -1080,7 +1080,7 @@ class P2pTracker(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
-            // A host observer's failure is the host's; the wake still syncs.
+            // A host observer's failure is the host's; the tracker goes on.
         }
     }
 
