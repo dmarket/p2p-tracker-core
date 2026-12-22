@@ -72,6 +72,7 @@ import com.dmarket.p2p.tracker.port.steam.CancelOfferResult
 import com.dmarket.p2p.tracker.port.steam.CreateOfferResult
 import com.dmarket.p2p.tracker.port.steam.SteamInventoryReader
 import com.dmarket.p2p.tracker.port.steam.SteamNotificationReader
+import com.dmarket.p2p.tracker.port.steam.SteamReadClient
 import com.dmarket.p2p.tracker.port.steam.SteamSessionRefresher
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
 import com.dmarket.p2p.tracker.support.FakeClock
@@ -155,7 +156,7 @@ class TradeTrackerLoopTest {
         marketplace: FakeMarketplaceClient = FakeMarketplaceClient(),
         creator: FakeSteamOfferCreator = FakeSteamOfferCreator(),
         canceller: FakeSteamOfferCanceller = FakeSteamOfferCanceller(),
-        reader: FakeSteamReadClient = FakeSteamReadClient(),
+        reader: SteamReadClient = FakeSteamReadClient(),
         // The port, not the fake: one test needs the REAL NoOpNotaryProver, because what it asserts is the
         // identity that prover reports.
         notary: NotaryProver = FakeNotaryProver(),
@@ -210,8 +211,9 @@ class TradeTrackerLoopTest {
         proofArchive: ProofArchiveStore = NoProofArchive,
         leaseClock: ElapsedClock? = null,
         persistRefusedProofs: Boolean = false,
+        steamSessionInVault: Boolean = false,
+        vault: FakeCredentialVault = FakeCredentialVault(steamCredential = if (credential) vaultCredential else null),
     ): TradeTrackerLoop {
-        val vault = FakeCredentialVault(steamCredential = if (credential) vaultCredential else null)
         val provider = SteamCredentialProvider(
             vault = vault,
             scraper = scraper ?: FakeSteamSessionScraper(result = if (credential) fakeSteamCredential() else null),
@@ -232,6 +234,7 @@ class TradeTrackerLoopTest {
                 checkFailedCancels = checkFailedCancels,
                 reportNotActionable = reportNotActionable,
                 persistRefusedProofs = persistRefusedProofs,
+                steamSessionInVault = steamSessionInVault,
             ).let { cfg -> createDirectiveRetryDelays?.let { cfg.copy(createDirectiveRetryDelays = it) } ?: cfg },
             marketplace = marketplace,
             steamReader = reader,
@@ -1118,6 +1121,38 @@ class TradeTrackerLoopTest {
             ).runOnce()
 
             assertEquals(listOf(DealId("deal-1") to TradeStatusSource.OFFER), notary.proven, "$role")
+        }
+    }
+
+    @Test
+    fun a_proof_goes_with_the_token_the_cycles_reads_renewed() = runTest {
+        val old = fakeSteamCredential(token = "old")
+        val renewed = fakeSteamCredential(token = "renewed")
+        val others = fakeSteamCredential(token = "others", steamId = "76561198000000002")
+        for ((mobile, stored, expected) in listOf(
+            Triple(true, renewed, "renewed"),
+            Triple(true, others, "old"),
+            Triple(true, null, "old"),
+            Triple(false, renewed, "old"),
+        )) {
+            val vault = FakeCredentialVault(old)
+            val steam = FakeSteamReadClient(initialOffers = mapOf(OfferId("offer-1") to 2))
+            val reader = object : SteamReadClient by steam {
+                override suspend fun offerSnapshots(credential: SteamCredential, offerIds: Set<OfferId>) =
+                    steam.offerSnapshots(credential, offerIds).also {
+                        if (stored == null) vault.clearSteamCredential() else vault.writeSteamCredential(stored)
+                    }
+            }
+            val notary = FakeNotaryProver()
+            loop(
+                marketplace = buyerHeartbeat(tracked(proofRequired = true, role = DealRole.SELLER)),
+                reader = reader,
+                notary = notary,
+                vault = vault,
+                steamSessionInVault = mobile,
+            ).runOnce()
+
+            assertEquals(listOf(expected), notary.provenTokens, "mobile: $mobile, stored: ${stored?.token}")
         }
     }
 

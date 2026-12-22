@@ -17,6 +17,7 @@ import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.WakeCause
+import com.dmarket.p2p.tracker.model.WakeOutcome
 import com.dmarket.p2p.tracker.model.marketplace.Directive
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveAction
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveStatus
@@ -369,6 +370,30 @@ class MobileSteamSessionTest {
         assertNull(tracker.updateStatus(DealId("deal-1")).failure)
         assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
         assertEquals(emptyList(), sessionFailures())
+    }
+
+    @Test
+    fun anAcceptWhoseSyncFindsTheSessionGoneIsNotSent() = runTest {
+        revokedSession()
+        remintAnswer = Remint.REFUSE
+
+        assertEquals(AcceptOutcome.Blocked(TrackerBlock.STEAM_SESSION_MISSING), tracker().acceptDeal(DealId("deal-1")))
+        assertEquals(emptyList(), marketplace.acceptedDeals)
+    }
+
+    @Test
+    fun aCreateWakeWhoseOfferReadEndsTheSessionFailsOnTheSteamSession() = runTest {
+        revokedSession()
+        leaseWrites()
+        remintAnswer = Remint.REFUSE
+        val tracker = tracker(steamWrites = true)
+
+        val outcome = tracker.onPush("""{"type":"wake_all","reason":"directive","wakeId":"w-1"}""")
+
+        assertTrue(requestPaths().any { it.endsWith(SteamEndpointsConfig().getTradeOffersPath) }, "${requestPaths()}")
+        assertEquals(WakeOutcome.failed(WakeCause.STEAM_SESSION), outcome)
+        assertEquals(TrackerBlock.STEAM_SESSION_MISSING, tracker.state.value.block)
+        assertTrue(steamWrites.none { it.url.encodedPath == "/tradeoffer/new/send" })
     }
 
     @Test

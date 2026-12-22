@@ -150,6 +150,9 @@ class SteamCredentialProvider(
         }
     }
 
+    /** The credential in the vault as it is: no session check, no refresh, no verdict changed. */
+    internal suspend fun stored(): SteamCredential? = vault.readSteamCredential()
+
     /** [SteamSessionRefresher.takeFailure]. */
     fun takeSessionFailure(): String? = sessionRefresher.takeFailure()
 

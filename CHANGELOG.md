@@ -19,6 +19,8 @@ GitHub Release.
 - The mobile tracker now sends `reversalInitiatorSteamId` with a reversal it reports, as the web tracker does.
 - Mobile: a Steam session that Steam ended before its token expired is now renewed, or reads `GONE` when Steam refuses, so the app asks for a Steam sign-in instead of failing every status update.
 - Mobile: a Steam session renewal that did not land is now reported as `SteamReadFailed("session")` with its reason.
+- Mobile: `acceptDeal` is no longer sent when its sync finds the Steam session ended, and a wake that ends the same way reports `STEAM_SESSION`.
+- Mobile: a proof made right after the Steam session was renewed now uses the new session instead of failing on the old one.
 
 ## [1.6.1-beta] - 2026-12-10
 
