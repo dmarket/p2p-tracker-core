@@ -220,7 +220,7 @@ class SteamCredentialProvider(
      *   that can: hanging the keep-alive off the scraped credential's staleness (the sole trigger before)
      *   means that whenever the two ~24h clocks drift apart, the session expires un-renewed (on the web
      *   that is a `GONE` session). The cached credential is returned either way — it is still fresh, and a failed re-mint
-     *   costs nothing but is retried on the next cycle, bounded by the headroom window.
+     *   costs nothing but is retried on a later cycle, bounded by the headroom window (on mobile also by the token's attempts).
      * - `GONE` → report logged-out so the loop surfaces it; no request, nothing here can restore it.
      *
      * Locked so the verdict can't race a concurrent refresh: if the vault moved on while we waited, we

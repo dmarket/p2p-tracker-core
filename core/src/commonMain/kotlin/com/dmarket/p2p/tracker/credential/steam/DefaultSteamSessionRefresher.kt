@@ -70,6 +70,9 @@ import kotlin.time.Instant
  * token is kept like a refusal (owner's decision 2026-12-22). The count and the pause are stored by token
  * ([DeviceVaultKeys.STEAM_REMINT_ATTEMPTS]), so a new process goes on from them and a new token starts from zero.
  * Every failure counts, a phone with no network included; a call inside the pause and a cancelled one do not.
+ * Renewing a token still live but inside [gateHeadroom] uses the same attempts and pauses, a refusal included; when they
+ * run out it is only not asked about any more, and is given up on, with no request, once it expires or Steam rejects it.
+ * Giving up is told by [takeFailure] with [SESSION_ENDED_PREFIX].
  * Without a `steamRefresh_steam` there is nothing to re-mint from: `GONE`, and no request. An expired
  * session of another account than the caller expects is [SteamWebSessionState.OTHER_ACCOUNT] whatever its
  * cookies (owner's decision 2026-12-02), and is not re-minted. [refreshSession] takes no expected id, so
@@ -215,25 +218,29 @@ class DefaultSteamSessionRefresher(
     }
 
     /**
-     * [doRefresh] on mobile ([expiredRemint]): a live or unreadable session and a missing one are renewed or minted as
-     * before (a missing one only with a `steamRefresh_steam`); an expired one is re-minted once per token, and Steam's
-     * refusal is kept in [refusals] (see the class).
+     * [doRefresh] on mobile ([expiredRemint]). An unreadable session and a missing one are renewed or minted as before (a
+     * missing one only with a `steamRefresh_steam`). A live one inside [gateHeadroom] and an expired one share the token's
+     * attempts and pauses; only an expired one is given up on ([keepRefusal]), a live one is just not asked about any more.
      */
     private suspend fun refreshOrRemint(force: Boolean, refusals: DeviceKeyValueStore): SessionRefreshOutcome {
         val value = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)?.value
         val cookie = value?.let { SteamSessionCookie.parse(it) }
         if (cookie != null && isRefused(cookie)) return SessionRefreshOutcome.NOT_LOGGED_IN
-        val expired = cookie?.takeIf { it.expiresAt.epochSeconds <= clock.now().epochSeconds }
-        if (value != null && expired == null) return doRefresh(force)
-        if (!hasRefreshCookie()) return SessionRefreshOutcome.NOT_LOGGED_IN
-        if (expired == null) return doRefresh(force)
-        if (inPause(refusals, expired)) return SessionRefreshOutcome.FAILED
-        var refused = false
+        if (value != null && cookie == null) return doRefresh(force)
+        if (!force && clearsGate(value)) return SessionRefreshOutcome.NOT_NEEDED
+        val live = cookie != null && cookie.expiresAt.epochSeconds > clock.now().epochSeconds
+        // Not an attempt: counted, it would make the first rejection of this token by a read the second one.
+        if (!hasRefreshCookie()) return if (live) SessionRefreshOutcome.FAILED else SessionRefreshOutcome.NOT_LOGGED_IN
+        if (cookie == null) return doRefresh(force)
+        spentAttempts(refusals, cookie)?.let {
+            return if (live) SessionRefreshOutcome.FAILED else keepRefusal(refusals, cookie, it.reason)
+        }
+        if (inPause(refusals, cookie)) return SessionRefreshOutcome.FAILED
+        var refusal: String? = null
         val outcome = try {
-            doRefresh(force) { refused = true }
+            doRefresh(force) { refusal = RENEWAL_REFUSED }
         } catch (e: SteamSessionRefusedException) {
-            refused = true
-            failure = e.message
+            refusal = refusal ?: e.message ?: RENEWAL_REFUSED
             SessionRefreshOutcome.NOT_LOGGED_IN
         } catch (e: CancellationException) {
             throw e
@@ -241,10 +248,13 @@ class DefaultSteamSessionRefresher(
             failure = e.message
             SessionRefreshOutcome.FAILED
         }
+        if (outcome == SessionRefreshOutcome.REFRESHED || outcome == SessionRefreshOutcome.NOT_NEEDED) return outcome
+        // Whatever the store's half did after it, the refusal is the reason.
+        refusal?.let { failure = it }
         return when {
-            outcome == SessionRefreshOutcome.REFRESHED -> outcome
-            refused -> keepRefusal(refusals, expired)
-            else -> countFailure(refusals, expired, MAX_ATTEMPTS)
+            live -> countFailure(refusals, cookie, limit = null)
+            refusal != null -> keepRefusal(refusals, cookie, refusal)
+            else -> countFailure(refusals, cookie, MAX_ATTEMPTS)
         }
     }
 
@@ -262,6 +272,7 @@ class DefaultSteamSessionRefresher(
         // The session has moved on since: the refusal is not about it.
         if (cookie == null || cookie.accessToken != rejectedToken) return SessionRefreshOutcome.NOT_NEEDED
         if (isRefused(cookie)) return SessionRefreshOutcome.NOT_LOGGED_IN
+        spentAttempts(refusals, cookie)?.let { return keepRefusal(refusals, cookie, it.reason) }
         if (inPause(refusals, cookie)) return SessionRefreshOutcome.FAILED
         if (!hasRefreshCookie()) {
             failure = "Steam rejected the token and there is no refresh cookie"
@@ -283,16 +294,15 @@ class DefaultSteamSessionRefresher(
                 landedPauseUntil = clock.now() + landedBackoff.refused(retryAfterSeconds = null)
                 outcome
             }
-            refused -> {
-                failure = RENEWAL_REFUSED
-                keepRefusal(refusals, cookie)
-            }
+            refused -> keepRefusal(refusals, cookie, RENEWAL_REFUSED)
             else -> countFailure(refusals, cookie, MAX_ATTEMPTS)
         }
     }
 
-    private suspend fun keepRefusal(refusals: DeviceKeyValueStore, cookie: SteamSessionCookie): SessionRefreshOutcome {
+    /** Gives this token up: it reads `GONE` from now on, and [failure] says so ([SESSION_ENDED_PREFIX]). */
+    private suspend fun keepRefusal(refusals: DeviceKeyValueStore, cookie: SteamSessionCookie, reason: String?): SessionRefreshOutcome {
         refusals.set(DeviceVaultKeys.STEAM_REMINT_REFUSED, refusalKey(cookie))
+        failure = SESSION_ENDED_PREFIX + (reason ?: "the renewals failed")
         return SessionRefreshOutcome.NOT_LOGGED_IN
     }
 
@@ -300,28 +310,38 @@ class DefaultSteamSessionRefresher(
     private suspend fun isRefused(cookie: SteamSessionCookie): Boolean =
         expiredRemint?.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == refusalKey(cookie)
 
-    /** One more failure for this token, the [limit]th of which is kept as a refusal. */
-    private suspend fun countFailure(store: DeviceKeyValueStore, cookie: SteamSessionCookie, limit: Int): SessionRefreshOutcome {
-        val count = (failures(store, cookie)?.first ?: 0) + 1
-        if (count >= limit) return keepRefusal(store, cookie)
-        store.set(DeviceVaultKeys.STEAM_REMINT_ATTEMPTS, "${refusalKey(cookie)}:$count:${clock.now().toEpochMilliseconds()}")
+    /** One more failure for this token, for the reason in [failure]; the [limit]th is kept as a refusal (`null`: only counted). */
+    private suspend fun countFailure(store: DeviceKeyValueStore, cookie: SteamSessionCookie, limit: Int?): SessionRefreshOutcome {
+        val count = (attempts(store, cookie)?.count ?: 0) + 1
+        if (limit != null && count >= limit) return keepRefusal(store, cookie, failure)
+        val attempts = "$count:${clock.now().toEpochMilliseconds()}:${failure.orEmpty()}"
+        store.set(DeviceVaultKeys.STEAM_REMINT_ATTEMPTS, "${refusalKey(cookie)}:$attempts")
         return SessionRefreshOutcome.FAILED
     }
 
     /** Whether the pause after this token's last failure still runs; a clock set back ends it. */
     private suspend fun inPause(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Boolean {
-        val (count, lastAt) = failures(store, cookie) ?: return false
-        val pause = if (count == 1) FIRST_PAUSE else MAX_PAUSE
-        return clock.now().toEpochMilliseconds() - lastAt in 0 until pause.inWholeMilliseconds
+        val last = attempts(store, cookie) ?: return false
+        val pause = if (last.count == 1) FIRST_PAUSE else MAX_PAUSE
+        return clock.now().toEpochMilliseconds() - last.at in 0 until pause.inWholeMilliseconds
     }
 
-    /** This token's failures so far and the epoch millis of the last one; `null` when it has none. */
-    private suspend fun failures(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Pair<Int, Long>? {
+    /** This token's attempts when none is left: renewals inside [gateHeadroom] used them up while it was still live. */
+    private suspend fun spentAttempts(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Attempts? =
+        attempts(store, cookie)?.takeIf { it.count >= MAX_ATTEMPTS }
+
+    /** A token's failures so far, and the epoch millis and the reason of the last one. */
+    private class Attempts(val count: Int, val at: Long, val reason: String?)
+
+    /** This token's failures; `null` when it has none. */
+    private suspend fun attempts(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Attempts? {
         val stored = store.get(DeviceVaultKeys.STEAM_REMINT_ATTEMPTS) ?: return null
         val token = refusalKey(cookie) + ":"
         if (!stored.startsWith(token)) return null
-        val (count, lastAt) = stored.removePrefix(token).split(':').takeIf { it.size == 2 } ?: return null
-        return (count.toIntOrNull() ?: return null) to (lastAt.toLongOrNull() ?: return null)
+        val parts = stored.removePrefix(token).split(':', limit = 3)
+        val count = parts[0].toIntOrNull() ?: return null
+        val at = parts.getOrNull(1)?.toLongOrNull() ?: return null
+        return Attempts(count, at, parts.getOrNull(2)?.ifEmpty { null })
     }
 
     /** Whether `steamRefresh_steam` is in the store; its value is never read here. */
@@ -351,6 +371,9 @@ class DefaultSteamSessionRefresher(
         // simply no `prior` token to echo and no cookie steamId to prefer.
         val current = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)
         if (!force && clearsGate(current?.value)) return SessionRefreshOutcome.NOT_NEEDED
+
+        // An older, untold reason is not this handshake's.
+        failure = null
 
         // 2 + 3. Let Steam re-mint, then push the per-domain settoken calls. Each settoken response's
         // Set-Cookie lands the fresh, domain-scoped cookie in the gateway's store directly.
@@ -522,6 +545,13 @@ class DefaultSteamSessionRefresher(
         private val MAX_PAUSE = 1.minutes
 
         private const val MAX_REJECTIONS_WITHOUT_REFRESH_COOKIE = 2
+
+        /**
+         * How [takeFailure] starts when, and only when, the token was given up on: it reads [SteamWebSessionState.GONE] and
+         * only a Steam sign-in helps. The reason follows. A failure that is tried again never starts with it. The mobile
+         * apps match this text in `SteamReadFailed("session")` to report lost sessions, so it changes only with them.
+         */
+        const val SESSION_ENDED_PREFIX = "Steam session ended: "
 
         private const val RENEWAL_REFUSED = "Steam refused to renew the session"
 
