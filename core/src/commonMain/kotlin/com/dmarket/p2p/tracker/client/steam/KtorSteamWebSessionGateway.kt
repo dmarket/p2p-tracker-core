@@ -5,6 +5,7 @@ import com.dmarket.p2p.tracker.client.suppressResponseBodyCapture
 import com.dmarket.p2p.tracker.port.SteamSessionRefusedException
 import com.dmarket.p2p.tracker.port.TransientSessionException
 import com.dmarket.p2p.tracker.port.WebCookie
+import com.dmarket.p2p.tracker.port.host.SteamCookieStoreException
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
@@ -32,7 +33,8 @@ import kotlin.coroutines.cancellation.CancellationException
  * refreshed (`redir` of `ajaxrefresh`, the host of a `settoken`). Steam refuses a cross-site POST without them.
  *
  * Non-OK statuses and transport failures throw [TransientSessionException], per the port's contract, except 401 and
- * 403: Steam refused the request, so they throw [SteamSessionRefusedException].
+ * 403: Steam refused the request, so they throw [SteamSessionRefusedException]. A non-OK status is the exception's cause
+ * ([HttpStatusException]); with no such cause Steam did not answer, or its cookies could not be stored.
  */
 class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val jar: WebCookieJar) : SteamWebSessionGateway {
     override suspend fun readCookie(domain: String, name: String): WebCookie? =
@@ -58,7 +60,9 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
     }
 
     private suspend fun call(request: suspend () -> HttpResponse): String = try {
-        request().bodyAsText()
+        val response = request()
+        if (response.call.attributes.contains(SetCookieLost)) throw SteamCookieStoreException("the answer's cookies were not stored")
+        response.bodyAsText()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -66,8 +70,9 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
             throw SteamSessionRefusedException("Steam refused the session request: HTTP ${e.statusCode}")
         }
         // The sanitized client throws on a non-2xx with no URL secret or body in the message; keep only its type and status.
-        val status = (e as? HttpStatusException)?.let { " HTTP ${it.statusCode}" }.orEmpty()
-        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}$status")
+        val status = e as? HttpStatusException
+        val code = status?.let { " HTTP ${it.statusCode}" }.orEmpty()
+        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}$code", status)
     }
 
     private fun rootOf(domain: String): Url = Url("https://${domain.lowercase()}/")
