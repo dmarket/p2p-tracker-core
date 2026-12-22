@@ -22,6 +22,10 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -230,6 +234,26 @@ class VaultSteamSessionTest {
         // Only the token's id is stored: no access token, no cookie value.
         val stored = checkNotNull(refusals.get("steam_remint_refused"))
         assertFalse(loginSecure((-120).hours).substringAfter("%7C%7C") in stored)
+    }
+
+    @Test
+    fun aCancelledReMintIsNoAttempt() = runTest {
+        session(left = (-120).hours)
+        val store = InMemoryDeviceKeyValueStore()
+        val asked = CompletableDeferred<Unit>()
+        val engine = MockEngine {
+            asked.complete(Unit)
+            awaitCancellation()
+        }
+        val http = createSteamHttpClient(engine, cookies = jar)
+        val refresher = DefaultSteamSessionRefresher(KtorSteamWebSessionGateway(http, jar), clock, expiredRemint = store)
+
+        val refresh = launch { refresher.refreshSession() }
+        asked.await()
+        refresh.cancelAndJoin()
+
+        assertNull(store.get("steam_remint_attempts"))
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, refresher.sessionState(alice))
     }
 
     @Test

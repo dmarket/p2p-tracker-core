@@ -187,11 +187,18 @@ object DeviceVaultKeys {
     const val DEVICE_ID = "device_id"
 
     /**
-     * Mobile: `<steamid>:<exp>` of the expired `steamLoginSecure` access token whose re-mint Steam refused, so that token
-     * is not offered again in another process. Install store; erased with the account state. See
+     * Mobile: `<steamid>:<exp>` of the `steamLoginSecure` access token whose re-mint Steam refused, or whose attempts ran out,
+     * so that token is not offered again in another process. Install store; erased with the account state. See
      * `DefaultSteamSessionRefresher`.
      */
     const val STEAM_REMINT_REFUSED = "steam_remint_refused"
+
+    /**
+     * Mobile: `<steamid>:<exp>:<count>:<epoch millis of the last>`, the failed renewals of that token, so the limit and
+     * the pause between attempts outlive the process. Install store; erased with the account state. See
+     * `DefaultSteamSessionRefresher`.
+     */
+    const val STEAM_REMINT_ATTEMPTS = "steam_remint_attempts"
 
     /**
      * Stores the epoch-millis at which the next presence heartbeat is due, so its own (`ttl_seconds`)

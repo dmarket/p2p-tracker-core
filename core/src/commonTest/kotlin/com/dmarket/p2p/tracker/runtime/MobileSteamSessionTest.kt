@@ -337,28 +337,109 @@ class MobileSteamSessionTest {
 
     @Test
     fun aLiveTokenSteamRejectsAndWillNotRenewAsksForASteamSignInOnThatVeryUpdate() = runTest {
-        for (refreshCookie in listOf(true, false)) {
+        revokedSession()
+        remintAnswer = Remint.REFUSE
+        val tracker = tracker()
+
+        assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
+        assertEquals(1, sessionFailures().size, "${sessionFailures()}")
+        val asked = remints()
+
+        tracker.onPush(push)
+        assertEquals(asked, remints(), "a refused token is not asked about again")
+        assertEquals(TrackerBlock.STEAM_SESSION_MISSING, tracker.state.value.block)
+
+        // Signing in again brings another token.
+        clock.advance(1.hours)
+        tracker.importSteamSession(session(alice))
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+    }
+
+    @Test
+    fun withoutARefreshCookieTheSecondRejectionOfTheTokenAsksForASteamSignIn() = runTest {
+        revokedSession(refreshCookie = false)
+        val tracker = tracker()
+
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+        assertEquals(listOf<String?>("Steam rejected the token and there is no refresh cookie"), sessionFailures())
+
+        // Rejections within 30 s of it are the same one.
+        clock.advance(29.seconds)
+        tracker.onPush(push)
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+        assertEquals(1, sessionFailures().size, "${sessionFailures()}")
+
+        // Another process: the first rejection is kept.
+        clock.advance(1.seconds)
+        val next = tracker(mobile = mobile())
+        assertEquals(UpdateFailure.STEAM_SESSION, next.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.GONE, next.state.value.steamSession)
+        assertEquals(0, remints(), "there is nothing to renew from")
+
+        // Another token starts from zero.
+        clock.advance(1.hours)
+        revokedSession(refreshCookie = false)
+        val signedIn = tracker(mobile = mobile())
+        assertEquals(UpdateFailure.STEAM, signedIn.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, signedIn.state.value.steamSession)
+    }
+
+    @Test
+    fun theThirdFailedRenewalOfATokenAsksForASteamSignInOnThatVeryUpdate() = runTest {
+        for (expired in listOf(false, true)) {
             steamRequests.clear()
-            events.clear()
-            revokedSession(refreshCookie)
-            remintAnswer = Remint.REFUSE
-            val tracker = tracker()
-
-            assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure, "refresh cookie: $refreshCookie")
-            assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
-            assertEquals(1, sessionFailures().size, "${sessionFailures()}")
-            val asked = remints()
-
-            tracker.onPush(push)
-            assertEquals(asked, remints(), "a refused token is not asked about again")
-            assertEquals(TrackerBlock.STEAM_SESSION_MISSING, tracker.state.value.block)
-
-            // Signing in again brings another token.
             clock.advance(1.hours)
-            tracker.importSteamSession(session(alice))
-            assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+            revokedSession()
+            if (expired) platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+            remintAnswer = Remint.UNREACHABLE
+
+            // Each attempt in a process of its own: the count and the pause are kept.
+            assertEquals(UpdateFailure.STEAM, tracker(mobile = mobile()).updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            clock.advance(29.seconds)
+            tracker(mobile = mobile()).updateStatus(DealId("deal-1"))
+            assertEquals(1, remints(), "expired: $expired, the first pause is 30 s")
+            clock.advance(1.seconds)
+            assertEquals(UpdateFailure.STEAM, tracker(mobile = mobile()).updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            assertEquals(2, remints(), "expired: $expired")
+            clock.advance(59.seconds)
+            tracker(mobile = mobile()).updateStatus(DealId("deal-1"))
+            assertEquals(2, remints(), "expired: $expired, the second pause is 1 min")
+            clock.advance(1.seconds)
+            val last = tracker(mobile = mobile())
+            assertEquals(UpdateFailure.STEAM_SESSION, last.updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            assertEquals(SteamWebSessionState.GONE, last.state.value.steamSession, "expired: $expired")
+            assertEquals(3, remints(), "expired: $expired")
+
+            clock.advance(10.minutes)
+            last.onPush(push)
+            last.checkSteamSession()
+            assertEquals(3, remints(), "expired: $expired, no fourth attempt")
             platform.clearAccountState()
         }
+    }
+
+    @Test
+    fun aRenewalThatLandsStartsTheAttemptsOver() = runTest {
+        revokedSession()
+        remintAnswer = Remint.UNREACHABLE
+        val tracker = tracker()
+        tracker.updateStatus(DealId("deal-1"))
+        clock.advance(30.seconds)
+        tracker.updateStatus(DealId("deal-1"))
+        clock.advance(1.minutes)
+        remintAnswer = Remint.ACCEPT
+        assertNull(tracker.updateStatus(DealId("deal-1")).failure)
+
+        rejectedTokens += platform.steamCookies.readSteamCookies()
+            .first { it.name == "steamLoginSecure" && it.domain == "steamcommunity.com" }.value.substringAfter("%7C%7C")
+        remintAnswer = Remint.UNREACHABLE
+        clock.advance(1.minutes)
+        val asked = remints()
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(asked + 1, remints())
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
     }
 
     @Test
@@ -531,24 +612,15 @@ class MobileSteamSessionTest {
         assertEquals(cached, platform.vault.readSteamCredential(), "the cache stays")
         assertTrue(marketplace.heartbeatsSent.none { it.steamSession == SteamWebSessionState.GONE })
 
-        // The backoff: 30 s (+ up to 25 %), then 60 s (+ up to 25 %).
-        clock.advance(29.seconds)
-        tracker.checkSteamSession()
-        assertEquals(1, requestPaths().size, "${requestPaths()}")
-        clock.advance(11.seconds)
+        clock.advance(30.seconds)
         tracker.checkSteamSession()
         assertEquals(2, requestPaths().size, "${requestPaths()}")
-        clock.advance(59.seconds)
-        tracker.checkSteamSession()
-        assertEquals(2, requestPaths().size, "${requestPaths()}: the second wait is longer")
-        clock.advance(20.seconds)
-        tracker.checkSteamSession()
-        assertEquals(3, requestPaths().size, "${requestPaths()}")
 
-        // Another expired token (a new sign-in that expired too) starts the backoff over: asked at once.
+        // Another expired token (a new sign-in that expired too) starts from zero: asked at once, two failures left.
         tracker.importSteamSession(session(alice, left = (-30).minutes))
         tracker.checkSteamSession()
-        assertEquals(4, requestPaths().size, "${requestPaths()}")
+        assertEquals(3, requestPaths().size, "${requestPaths()}")
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker.state.value.steamSession)
 
         clock.advance(40.seconds)
         remintAnswer = Remint.ACCEPT
