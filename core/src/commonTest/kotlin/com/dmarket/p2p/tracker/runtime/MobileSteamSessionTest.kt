@@ -167,6 +167,7 @@ class MobileSteamSessionTest {
             val accepted =
                 """{"success":true,"steamID":"${alice.value}","nonce":"n","auth":"a","redir":"$redir","login_url":"$redir/login/settoken"}"""
             val refused = """{"success":false,"error":8}"""
+            storeRefreshFailure?.let { if (store) return respond("", it) }
             return when (remintAnswer) {
                 Remint.ACCEPT -> respond(accepted)
                 Remint.REFUSE -> respond(refused)
@@ -216,6 +217,9 @@ class MobileSteamSessionTest {
     private val setTokenAccepted = setOf(Remint.ACCEPT, Remint.STORE_ONLY, Remint.STORE_FORBIDDEN, Remint.STORE_UNREACHABLE)
 
     private var remintAnswer = Remint.UNREACHABLE
+
+    /** What the store's `ajaxrefresh` answers whatever [remintAnswer] is; `null` = as [remintAnswer] says. */
+    private var storeRefreshFailure: HttpStatusCode? = null
 
     /** Hosts whose `settoken` fails, with the status they answer. */
     private val setTokenFailures = mutableMapOf<String, HttpStatusCode>()
@@ -817,6 +821,35 @@ class MobileSteamSessionTest {
                 platform.clearAccountState()
             }
         }
+    }
+
+    @Test
+    fun theStoresRefusalEndsNoExpiredSessionTheCommunityAnsweredTemporarily() = runTest {
+        for (answer in listOf(Remint.RATE_LIMITED, Remint.NOT_JSON)) {
+            for (status in listOf(HttpStatusCode.Forbidden, HttpStatusCode.Unauthorized)) {
+                val case = "$answer, store $status"
+                events.clear()
+                platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+                remintAnswer = answer
+                storeRefreshFailure = status
+
+                assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession(), case)
+                assertEquals("1", attemptsStored(), case)
+                assertNull(platform.remintRefusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED), case)
+                assertEquals(listOf<String?>("ajaxrefresh gave no transfer"), sessionFailures(), case)
+                platform.clearAccountState()
+            }
+        }
+    }
+
+    @Test
+    fun theCommunitysRefusalEndsAnExpiredSessionWhenTheStoreRefusesToo() = runTest {
+        platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+        remintAnswer = Remint.REFUSE
+        storeRefreshFailure = HttpStatusCode.Forbidden
+
+        assertEquals(SteamWebSessionState.GONE, tracker().checkSteamSession())
+        assertEquals(listOf<String?>("Steam session ended: Steam refused to renew the session"), sessionFailures())
     }
 
     @Test

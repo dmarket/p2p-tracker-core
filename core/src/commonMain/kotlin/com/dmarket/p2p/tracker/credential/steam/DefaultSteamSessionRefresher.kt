@@ -70,9 +70,9 @@ import kotlin.time.Instant
  * state stays `NEEDS_REFRESH` and the re-mint is tried again after 30 s, then after 1 min. The third one Steam answered for one
  * token is kept like a refusal (owner's decision 2026-12-22). The count and the pause are stored by token
  * ([DeviceVaultKeys.STEAM_REMINT_ATTEMPTS]), so a new process goes on from them and a new token starts from zero.
- * The community's half decides: once it gave a transfer, a store `ajaxrefresh` that fails, 401/403 included, is neither a
- * refusal nor an attempt. The community's `settoken` still goes, and the store's reason is told by [takeFailure] even when the
- * session was renewed.
+ * The community's half decides: a store `ajaxrefresh` that fails after it, 401/403 included, is neither a refusal nor an
+ * attempt. When the community gave a transfer, its `settoken` still goes, and the store's reason is told by [takeFailure] even
+ * when the session was renewed. When it gave none, its own answer is the reason and is judged as above.
  * A failure with no HTTP answer (no network, a timeout, a cut connection) or of the cookie store only starts the pause: it
  * is no attempt, resets none and never ends the session (owner's decision 2026-12-23). A call inside the pause and a
  * cancelled one are neither.
@@ -482,9 +482,9 @@ class DefaultSteamSessionRefresher(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Mobile: the community's transfer is in hand and its cookie is the session, so the store's failure is only told.
-            if (expiredRemint == null || community.isEmpty()) throw e
-            failure = "store: ${e.message ?: e::class.simpleName}"
+            // Mobile: the community's cookie is the session, so its answer decides. Without its transfer that answer is the reason.
+            if (expiredRemint == null) throw e
+            if (community.isNotEmpty()) failure = "store: ${e.message ?: e::class.simpleName}"
             emptyList()
         }
         return community + store
