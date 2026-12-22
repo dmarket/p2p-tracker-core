@@ -359,9 +359,14 @@ class MobileSteamSessionTest {
     @Test
     fun withoutARefreshCookieTheSecondRejectionOfTheTokenAsksForASteamSignIn() = runTest {
         revokedSession(refreshCookie = false)
+        val response = marketplace.heartbeatResponse
+        val watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY)
+        marketplace.heartbeatResponse = response.copy(activeTracking = response.activeTracking.map { it.copy(watch = watch) })
         val tracker = tracker()
 
         assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        val rejected = requestPaths().filter { it.startsWith("api.steampowered.com") }.toSet()
+        assertTrue(rejected.size > 1, "one cycle, several reads rejected: $rejected")
         assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
         assertEquals(listOf<String?>("Steam rejected the token and there is no refresh cookie"), sessionFailures())
 

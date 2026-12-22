@@ -137,7 +137,7 @@ class SteamCredentialProvider(
     /**
      * Steam refused [rejected] with a 401/403 and [forceRefresh] handed the same token back: the session cookie still
      * holds it, so only a new session helps ([SteamSessionRefresher.remintRejected]). Returns the new credential, or
-     * `null` when there is none; a refusal by Steam also sets the logged-out verdicts. Never throws.
+     * `null` when there is none; a token given up on (it reads `GONE`) also sets the logged-out verdicts. Never throws.
      */
     suspend fun remintRejected(rejected: SteamCredential): SteamCredential? = mutex.withLock {
         // Another read's rejection already replaced it while this one waited.

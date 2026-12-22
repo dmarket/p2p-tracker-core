@@ -36,8 +36,8 @@ interface SteamSessionRefresher {
 
     /**
      * Steam refused [rejectedToken] (401/403) although its own `exp` is still ahead, and the session cookie still holds
-     * it. A mobile refresher asks Steam for a new session; when Steam refuses that too, the token reads
-     * [SteamWebSessionState.GONE] from then on. Must not throw. Defaults to doing nothing: on the web the browser owns
+     * it. A mobile refresher asks Steam for a new session; when Steam refuses that too, or the
+     * refresher gives up after repeated failures, the token reads [SteamWebSessionState.GONE] from then on. Must not throw. Defaults to doing nothing: on the web the browser owns
      * the session.
      */
     suspend fun remintRejected(rejectedToken: String): SessionRefreshOutcome = SessionRefreshOutcome.NOT_NEEDED

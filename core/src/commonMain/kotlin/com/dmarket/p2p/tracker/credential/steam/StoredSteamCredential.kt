@@ -198,7 +198,7 @@ object DeviceVaultKeys {
      * the pause between attempts outlive the process. Install store; erased with the account state. See
      * `DefaultSteamSessionRefresher`.
      */
-    const val STEAM_REMINT_ATTEMPTS = "steam_remint_attempts"
+    internal const val STEAM_REMINT_ATTEMPTS = "steam_remint_attempts"
 
     /**
      * Stores the epoch-millis at which the next presence heartbeat is due, so its own (`ttl_seconds`)
