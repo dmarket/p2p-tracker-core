@@ -102,13 +102,20 @@ object SteamRefreshResponseParser {
 
     /**
      * Whether Steam explicitly refused the refresh: a JSON object with `"success": false` (`InvalidParam`, error 8, is
-     * one). A body that is not Steam's JSON (a login page, a captive portal) is no refusal. Never throws.
+     * one), unless its `error` is one of [TEMPORARY_ERRORS]. An unknown or missing `error` is a refusal. A body that is
+     * not Steam's JSON (a login page, a captive portal) is no refusal. Never throws.
+     *
+     * Which codes Steam really sends here is not measured, error 8 apart: [TEMPORARY_ERRORS] goes by what the `EResult`
+     * names mean.
      */
     fun refused(body: String?): Boolean {
         if (body.isNullOrBlank()) return false
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return false
-        return (root["success"] as? JsonPrimitive)?.content == "false"
+        return (root["success"] as? JsonPrimitive)?.content == "false" && root.stringOrNull("error") !in TEMPORARY_ERRORS
     }
+
+    /** `EResult` Timeout, ServiceUnavailable and RateLimitExceeded: they say nothing about the session. */
+    private val TEMPORARY_ERRORS = setOf("16", "20", "84")
 
     private fun JsonObject.stringOrNull(key: String): String? {
         val primitive = this[key] as? JsonPrimitive ?: return null

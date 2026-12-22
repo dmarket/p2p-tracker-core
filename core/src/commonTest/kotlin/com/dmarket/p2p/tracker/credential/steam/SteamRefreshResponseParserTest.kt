@@ -2,6 +2,7 @@ package com.dmarket.p2p.tracker.credential.steam
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SteamRefreshResponseParserTest {
@@ -79,5 +80,17 @@ class SteamRefreshResponseParserTest {
         assertEquals(SteamRefreshResponse.Unusable, SteamRefreshResponseParser.parse("<html>not json</html>"))
         // A JSON array (not an object) is not a valid refresh response.
         assertEquals(SteamRefreshResponse.Unusable, SteamRefreshResponseParser.parse("[1,2,3]"))
+    }
+
+    @Test
+    fun a_refusal_is_final_unless_its_error_is_temporary_by_name() {
+        for (error in listOf("16", "20", "84", "\"84\"")) {
+            assertFalse(SteamRefreshResponseParser.refused("""{"success":false,"error":$error}"""), error)
+        }
+        for (error in listOf("8", "2", "25", "9999", "null", "\"\"")) {
+            assertTrue(SteamRefreshResponseParser.refused("""{"success":false,"error":$error}"""), error)
+        }
+        assertTrue(SteamRefreshResponseParser.refused("""{"success":false}"""))
+        assertFalse(SteamRefreshResponseParser.refused("""{"success":true,"error":8}"""))
     }
 }
