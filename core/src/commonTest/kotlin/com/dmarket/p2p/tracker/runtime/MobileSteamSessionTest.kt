@@ -53,10 +53,12 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -225,8 +227,8 @@ class MobileSteamSessionTest {
     private val rejectedTokens = mutableListOf<String>()
     private val events = mutableListOf<LifecycleEvent>()
 
-    /** The host's observer throws on the `session` event. */
-    private var observerFails = false
+    /** What the host's observer does on the `session` event; `null` = nothing. */
+    private var onSessionFailure: (suspend () -> Unit)? = null
 
     private val platform = Platform()
     private val marketplace = FakeMarketplaceClient(HeartbeatResponse(ttlSeconds = 60, linkedSteamId = alice))
@@ -245,7 +247,7 @@ class MobileSteamSessionTest {
     private fun TestScope.tracker(steamWrites: Boolean = false, mobile: MobileTracker = mobile(steamWrites)): P2pTracker =
         mobile.tracker(backgroundScope, "https://api.test", TrackerConfig.defaults(), NoOpNetworkObserver, {
             events += it
-            if (observerFails && it is LifecycleEvent.SteamReadFailed && it.axis == "session") error("host observer")
+            if (it is LifecycleEvent.SteamReadFailed && it.axis == "session") onSessionFailure?.invoke()
         })
 
     private fun loginSecure(owner: SteamId, left: Duration) = "${owner.value}%7C%7C${steamAccessToken(owner.value, clock.now() + left)}"
@@ -387,23 +389,46 @@ class MobileSteamSessionTest {
 
     @Test
     fun aHostObserverThatThrowsOnTheLostSessionNeitherHidesItNorStopsThePolling() = runTest {
-        revokedSession()
+        val failures = mapOf<String, suspend () -> Unit>(
+            "an error" to { error("host observer") },
+            "its own timeout" to { withTimeout(1.seconds) { awaitCancellation() } },
+        )
+        for ((case, failure) in failures) {
+            events.clear()
+            clock.advance(1.hours)
+            revokedSession()
+            remintAnswer = Remint.REFUSE
+            onSessionFailure = failure
+            val tracker = tracker(mobile = mobile())
+
+            tracker.start()
+            tracker.setForeground(true)
+            advanceTimeBy(1.minutes)
+            assertEquals(1, sessionFailures().size, "$case: ${sessionFailures()}")
+            assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession, case)
+
+            val synced = marketplace.heartbeatsSent.size
+            marketplace.heartbeatResponse = marketplace.heartbeatResponse.copy(ttlSeconds = 60)
+            clock.advance(48.hours)
+            advanceTimeBy(1.hours)
+            assertTrue(marketplace.heartbeatsSent.size > synced, "$case: the polling goes on")
+            tracker.setForeground(false)
+            tracker.stop()
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun aHostObserverThatTimesOutDoesNotFailTheSessionCheck() = runTest {
+        platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
         remintAnswer = Remint.REFUSE
-        observerFails = true
+        onSessionFailure = { withTimeout(1.seconds) { awaitCancellation() } }
         val tracker = tracker()
 
-        tracker.start()
-        tracker.setForeground(true)
-        advanceTimeBy(1.minutes)
-        assertEquals(1, sessionFailures().size, "${sessionFailures()}")
-        assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
+        val checked = runCatching { tracker.checkSteamSession() }
 
-        val synced = marketplace.heartbeatsSent.size
-        marketplace.heartbeatResponse = marketplace.heartbeatResponse.copy(ttlSeconds = 60)
-        clock.advance(48.hours)
-        advanceTimeBy(1.hours)
-        assertTrue(marketplace.heartbeatsSent.size > synced, "the polling goes on")
-        tracker.setForeground(false)
+        assertEquals(SteamWebSessionState.GONE, checked.getOrNull(), "$checked")
+        assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
     }
 
     @Test

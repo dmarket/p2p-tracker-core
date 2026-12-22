@@ -1078,7 +1078,8 @@ class P2pTracker(
         try {
             eventObserver.onEvent(event)
         } catch (e: CancellationException) {
-            throw e
+            // The caller was cancelled (rethrow) or the observer was, by a timeout of its own (the host's failure).
+            currentCoroutineContext().ensureActive()
         } catch (_: Throwable) {
             // A host observer's failure is the host's; the tracker goes on.
         }

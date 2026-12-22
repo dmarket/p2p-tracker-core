@@ -24,6 +24,7 @@ GitHub Release.
 - Mobile: a Steam session renewal that got no answer from Steam (no network, a timeout) is tried again after a pause and never ends the session.
 - Mobile: a Steam session is now renewed, and not ended, when only `store.steampowered.com` fails to renew. `SteamReadFailed("session")` then has a reason that starts with `store: `.
 - Mobile: a Steam token that can no longer be renewed now reads `GONE` after Steam rejects it twice, whatever renewals failed before.
+- Mobile: a cancellation or a timeout inside the host's own `EventObserver` no longer stops a tracker cycle or fails `checkSteamSession` and `importSteamSession`.
 - Mobile: `acceptDeal` is no longer sent when its sync finds the Steam session ended, and a wake that ends the same way reports `STEAM_SESSION`.
 - Mobile: a proof made right after the Steam session was renewed now uses the new session instead of failing on the old one.
 
