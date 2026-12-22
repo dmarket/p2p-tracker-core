@@ -377,6 +377,9 @@ class DefaultSteamSessionRefresher(
         rejectedToken: String? = null,
         onCommunityRefused: () -> Unit = {},
     ): SessionRefreshOutcome {
+        // Before the first cookie read: one that throws is no answer of Steam's.
+        answered = false
+
         // 1. Self-gate on the EMBEDDED access-token's expiry — the real ~24h session life — NOT the
         // cookie's browser `expirationDate`. Steam persists `steamLoginSecure` with a far-future
         // browser expiry (months out) while rotating the short-lived access token inside it, so
@@ -392,7 +395,6 @@ class DefaultSteamSessionRefresher(
 
         // An older, untold reason is not this handshake's.
         failure = null
-        answered = false
 
         // 2 + 3. Let Steam re-mint, then push the per-domain settoken calls. Each settoken response's
         // Set-Cookie lands the fresh, domain-scoped cookie in the gateway's store directly.
