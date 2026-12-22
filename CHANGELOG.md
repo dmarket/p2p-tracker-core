@@ -21,7 +21,6 @@ GitHub Release.
 - Mobile: a Steam session renewal that did not land is now reported as `SteamReadFailed("session")` with its reason. The reason starts with `Steam session ended: ` only when the user must sign in to Steam again.
 - Mobile: a Steam session whose renewal failed three times, or which Steam rejected twice with no way to renew it, now reads `GONE`, so the app asks for a Steam sign-in.
 - Mobile: in the last hour of a Steam token, failed renewals are now limited to three with pauses between them, instead of repeating on every cycle.
-- Mobile: an event observer that throws on `SteamReadFailed("session")` no longer stops the foreground polling or keeps `GONE` out of `TrackerState`.
 - Mobile: `acceptDeal` is no longer sent when its sync finds the Steam session ended, and a wake that ends the same way reports `STEAM_SESSION`.
 - Mobile: a proof made right after the Steam session was renewed now uses the new session instead of failing on the old one.
 

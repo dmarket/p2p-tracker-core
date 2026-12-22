@@ -42,7 +42,10 @@ interface SteamSessionRefresher {
      */
     suspend fun remintRejected(rejectedToken: String): SessionRefreshOutcome = SessionRefreshOutcome.NOT_NEEDED
 
-    /** Why the last renewal did not land, secret-free, told once; `null` when there is nothing new to tell. */
+    /**
+     * Why the last renewal did not land, or why the token was given up on (it reads [SteamWebSessionState.GONE]): only then
+     * it starts with `Steam session ended: `. Secret-free, told once; `null` when there is nothing new to tell.
+     */
     fun takeFailure(): String? = null
 
     /**
