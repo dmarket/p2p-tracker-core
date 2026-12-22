@@ -21,7 +21,8 @@ import kotlin.time.Instant
  * own `exp` claim. A token that has been early-revoked or rotated server-side still has a future
  * `exp`, so proactive refresh alone will not catch it — the loop silently fails every tick for up to
  * ~24 h. This decorator catches the rejection, forces [SteamCredentialProvider.forceRefresh]
- * (re-scrapes a fresh token), and retries with the new token. A second rejection propagates as-is.
+ * (re-scrapes a fresh token), and retries with the new token. When the session cookie still holds the rejected
+ * token, [SteamCredentialProvider.remintRejected] asks for a new session first. A second rejection propagates as-is.
  *
  * **401 vs 403:** Steam's `IEconService` returns **403** ("verify your `key=` parameter") for a
  * rejected/rotated `access_token`, not 401, so both must trigger the refresh. The status is read from
@@ -57,9 +58,9 @@ class RefreshingSteamReadClient(private val delegate: SteamReadClient, private v
         if (isAuthRejection(e)) {
             // Force a credential refresh. If logged out (null), re-throw the original rejection.
             val fresh = provider.forceRefresh() ?: throw e
-            // The same token back (the session cookie has not moved) would only be rejected again.
-            if (fresh.token == credential.token) throw e
-            block(fresh) // retry once — a second 401/403 propagates
+            // The same token back (the session cookie has not moved) would only be rejected again: a new session or none.
+            val usable = if (fresh.token == credential.token) provider.remintRejected(credential) ?: throw e else fresh
+            block(usable) // retry once — a second 401/403 propagates
         } else {
             throw e
         }

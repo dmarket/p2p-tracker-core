@@ -135,6 +135,25 @@ class SteamCredentialProvider(
     suspend fun forceRefresh(): SteamCredential? = doRefresh(force = true)
 
     /**
+     * Steam refused [rejected] with a 401/403 and [forceRefresh] handed the same token back: the session cookie still
+     * holds it, so only a new session helps ([SteamSessionRefresher.remintRejected]). Returns the new credential, or
+     * `null` when there is none; a refusal by Steam also sets the logged-out verdicts. Never throws.
+     */
+    suspend fun remintRejected(rejected: SteamCredential): SteamCredential? = mutex.withLock {
+        // Another read's rejection already replaced it while this one waited.
+        vault.readSteamCredential()?.takeIf { it.token != rejected.token }?.let { return@withLock it }
+        val outcome = sessionRefresher.remintRejected(rejected.token)
+        when {
+            outcome == SessionRefreshOutcome.REFRESHED -> refreshLocked(force = true)
+            sessionState() == SteamWebSessionState.GONE -> goneLocked()
+            else -> null
+        }
+    }
+
+    /** [SteamSessionRefresher.takeFailure]. */
+    fun takeSessionFailure(): String? = sessionRefresher.takeFailure()
+
+    /**
      * Ask Steam to mint a NEW web session from the durable "remember me" credential the platform holds —
      * on the web the only way back from a session that expired while nothing was running (a mobile refresher
      * re-mints an expired session on the ordinary path, and refuses this mint without a refresh cookie or for a

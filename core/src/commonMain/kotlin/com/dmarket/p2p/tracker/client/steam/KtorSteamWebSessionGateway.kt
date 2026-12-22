@@ -65,8 +65,9 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
         if (e is HttpStatusException && (e.statusCode == 401 || e.statusCode == 403)) {
             throw SteamSessionRefusedException("Steam refused the session request: HTTP ${e.statusCode}")
         }
-        // The sanitized client throws on a non-2xx with no URL secret or body in the message; keep only its type.
-        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}")
+        // The sanitized client throws on a non-2xx with no URL secret or body in the message; keep only its type and status.
+        val status = (e as? HttpStatusException)?.let { " HTTP ${it.statusCode}" }.orEmpty()
+        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}$status")
     }
 
     private fun rootOf(domain: String): Url = Url("https://${domain.lowercase()}/")

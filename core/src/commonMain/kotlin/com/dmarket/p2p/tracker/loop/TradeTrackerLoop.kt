@@ -1391,6 +1391,9 @@ class TradeTrackerLoop(
      */
     val needsReLogin: Boolean get() = credentials.lastRefreshFailedLoggedOut
 
+    /** Why the Steam session's last renewal did not land, told once (mobile only). */
+    fun takeSteamSessionFailure(): String? = credentials.takeSessionFailure()
+
     /**
      * `true` if the last DMarket marketplace-credential refresh failed because no authenticated
      * `dmarket.com` session was available. Always `false` when no [MarketplaceCredentialProvider] was

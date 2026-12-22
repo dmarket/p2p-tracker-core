@@ -73,6 +73,13 @@ import kotlin.time.Instant
  * user's own. Off (`null`) on the
  * web and headless, where an expired session reads `GONE` and is left to the loop's one mint per episode.
  *
+ * **A live access token Steam rejects (mobile, [remintRejected]).** A session revoked server-side keeps a future `exp`,
+ * so by its expiry it reads `ALIVE`. When a Steam read is refused with 401/403, the same handshake runs for it.
+ * `success:false` is kept as the refusal above, so the token reads `GONE`; without a `steamRefresh_steam` it does too.
+ * A 401/403 of the handshake itself is temporary here, unlike for an expired token: the token may be fine and the
+ * network address blocked (a VPN). Attempts are spaced by their own [RateLimitBackoff], landed ones included, so a
+ * Steam that rejects every new token is not asked on every cycle.
+ *
  * @param gateHeadroom skip the network refresh while the session cookie has at least this much life
  *   left (default 1h) — avoids hammering `ajaxrefresh` on rapid successive refreshes.
  * @param expiredRemint the store that keeps Steam's refusal across processes; non-`null` turns on the re-mint
@@ -98,6 +105,14 @@ class DefaultSteamSessionRefresher(
     private var pausedToken: String? = null
     private var remintNotBefore: Instant? = null
 
+    /** Mobile: spaces the attempts of [remintRejected], whatever their outcome. Per process. */
+    private val rejectedBackoff = RateLimitBackoff(Random.Default)
+    private var rejectedNotBefore: Instant? = null
+
+    private var failure: String? = null
+
+    override fun takeFailure(): String? = failure.also { failure = null }
+
     /**
      * One settoken POST: the endpoint plus the exact form to send it (see [handshake]).
      *
@@ -114,7 +129,10 @@ class DefaultSteamSessionRefresher(
     }
 
     override suspend fun refreshSession(force: Boolean): SessionRefreshOutcome =
-        runCatching { expiredRemint?.let { refreshOrRemint(force, it) } ?: doRefresh(force) }.getOrElse { SessionRefreshOutcome.FAILED }
+        runCatching { expiredRemint?.let { refreshOrRemint(force, it) } ?: doRefresh(force) }.getOrElse {
+            failure = it.message
+            SessionRefreshOutcome.FAILED
+        }
 
     /**
      * One cookie-store lookup, no network: classify the community session by the **embedded** token's
@@ -164,6 +182,8 @@ class DefaultSteamSessionRefresher(
             // nothing, and the credential it is holding is wrong whichever side of the headroom we are on.
             // Only judged when the caller supplied an id, so we never claim a switch on an unknown identity.
             expectedSteamId != null && cookie.steamId != expectedSteamId -> SteamWebSessionState.OTHER_ACCOUNT
+            // A live token Steam rejected and refused to renew ([remintRejected]).
+            isRefused(cookie) -> SteamWebSessionState.GONE
             secondsLeft <= gateHeadroom.inWholeSeconds -> SteamWebSessionState.NEEDS_REFRESH
             else -> SteamWebSessionState.ALIVE
         }
@@ -182,10 +202,10 @@ class DefaultSteamSessionRefresher(
      * `steamRefresh_steam` or once Steam refused this token, else [SteamWebSessionState.NEEDS_REFRESH].
      */
     private suspend fun expiredState(cookie: SteamSessionCookie, expectedSteamId: SteamId?): SteamWebSessionState {
-        val refusals = expiredRemint ?: return SteamWebSessionState.GONE
+        if (expiredRemint == null) return SteamWebSessionState.GONE
         return when {
             expectedSteamId != null && cookie.steamId != expectedSteamId -> SteamWebSessionState.OTHER_ACCOUNT
-            !hasRefreshCookie() || refusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == refusalKey(cookie) -> SteamWebSessionState.GONE
+            !hasRefreshCookie() || isRefused(cookie) -> SteamWebSessionState.GONE
             else -> SteamWebSessionState.NEEDS_REFRESH
         }
     }
@@ -197,12 +217,13 @@ class DefaultSteamSessionRefresher(
      */
     private suspend fun refreshOrRemint(force: Boolean, refusals: DeviceKeyValueStore): SessionRefreshOutcome {
         val value = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)?.value
-        val expired = value?.let { SteamSessionCookie.parse(it) }?.takeIf { it.expiresAt.epochSeconds <= clock.now().epochSeconds }
+        val cookie = value?.let { SteamSessionCookie.parse(it) }
+        if (cookie != null && isRefused(cookie)) return SessionRefreshOutcome.NOT_LOGGED_IN
+        val expired = cookie?.takeIf { it.expiresAt.epochSeconds <= clock.now().epochSeconds }
         if (value != null && expired == null) return doRefresh(force)
         if (!hasRefreshCookie()) return SessionRefreshOutcome.NOT_LOGGED_IN
         if (expired == null) return doRefresh(force)
         val token = refusalKey(expired)
-        if (refusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == token) return SessionRefreshOutcome.NOT_LOGGED_IN
         if (token != pausedToken) resetRemintBackoff()
         remintNotBefore?.let { if (clock.now() < it) return SessionRefreshOutcome.FAILED }
         var refused = false
@@ -210,10 +231,12 @@ class DefaultSteamSessionRefresher(
             doRefresh(force) { refused = true }
         } catch (e: SteamSessionRefusedException) {
             refused = true
+            failure = e.message
             SessionRefreshOutcome.NOT_LOGGED_IN
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            failure = e.message
             SessionRefreshOutcome.FAILED
         }
         when {
@@ -229,6 +252,40 @@ class DefaultSteamSessionRefresher(
         }
         return outcome
     }
+
+    override suspend fun remintRejected(rejectedToken: String): SessionRefreshOutcome = try {
+        expiredRemint?.let { remintRejected(rejectedToken, it) } ?: SessionRefreshOutcome.NOT_NEEDED
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        failure = e.message
+        SessionRefreshOutcome.FAILED
+    }
+
+    private suspend fun remintRejected(rejectedToken: String, refusals: DeviceKeyValueStore): SessionRefreshOutcome {
+        val cookie = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)?.value?.let { SteamSessionCookie.parse(it) }
+        // The session has moved on since: the refusal is not about it.
+        if (cookie == null || cookie.accessToken != rejectedToken) return SessionRefreshOutcome.NOT_NEEDED
+        if (isRefused(cookie)) return SessionRefreshOutcome.NOT_LOGGED_IN
+        if (!hasRefreshCookie()) {
+            failure = "Steam rejected the token and there is no refresh cookie"
+            refusals.set(DeviceVaultKeys.STEAM_REMINT_REFUSED, refusalKey(cookie))
+            return SessionRefreshOutcome.NOT_LOGGED_IN
+        }
+        rejectedNotBefore?.let { if (clock.now() < it) return SessionRefreshOutcome.FAILED }
+        rejectedNotBefore = clock.now() + rejectedBackoff.refused(retryAfterSeconds = null)
+        var refused = false
+        val outcome = doRefresh(force = true) { refused = true }
+        if (refused && outcome != SessionRefreshOutcome.REFRESHED) {
+            refusals.set(DeviceVaultKeys.STEAM_REMINT_REFUSED, refusalKey(cookie))
+            return SessionRefreshOutcome.NOT_LOGGED_IN
+        }
+        return outcome
+    }
+
+    /** Whether Steam refused to renew this very token (mobile; always `false` without [expiredRemint]). */
+    private suspend fun isRefused(cookie: SteamSessionCookie): Boolean =
+        expiredRemint?.get(DeviceVaultKeys.STEAM_REMINT_REFUSED) == refusalKey(cookie)
 
     private fun resetRemintBackoff() {
         remintBackoff.answered()
@@ -260,18 +317,26 @@ class DefaultSteamSessionRefresher(
         // 2 + 3. Let Steam re-mint, then push the per-domain settoken calls. Each settoken response's
         // Set-Cookie lands the fresh, domain-scoped cookie in the gateway's store directly.
         val jobs = requestSetTokenJobs(current, onCommunityRefused)
-        if (jobs.isEmpty()) return SessionRefreshOutcome.NOT_LOGGED_IN
+        if (jobs.isEmpty()) {
+            failure = failure ?: "ajaxrefresh gave no transfer"
+            return SessionRefreshOutcome.NOT_LOGGED_IN
+        }
         // Steam answers each transfer with an EResult. If every one was rejected the session did not come
         // back, and saying so here is more truthful than inferring it from a cookie read that could race a
         // concurrent login in another tab.
         val accepted = jobs.map { postSetToken(it) }
-        if (accepted.none { it }) return SessionRefreshOutcome.FAILED
+        if (accepted.none { it }) {
+            failure = "settoken not accepted"
+            return SessionRefreshOutcome.FAILED
+        }
 
         // 4. Verify the re-mint actually landed: only REFRESHED if the community cookie now clears the
         // gate. A silently-rejected settoken (e.g. an anti-CSRF Origin 403) leaves the cookie stale →
         // FAILED, so the caller surfaces re-login honestly instead of trusting a no-op "REFRESHED".
         val refreshed = gateway.readCookie(COMMUNITY_DOMAIN, sessionCookieName)
-        return if (clearsGate(refreshed?.value)) SessionRefreshOutcome.REFRESHED else SessionRefreshOutcome.FAILED
+        if (clearsGate(refreshed?.value)) return SessionRefreshOutcome.REFRESHED
+        failure = "settoken accepted but the session cookie did not move"
+        return SessionRefreshOutcome.FAILED
     }
 
     /**
@@ -322,7 +387,10 @@ class DefaultSteamSessionRefresher(
         // use. Sending it as a GET query string is answered `{"success":false,"error":8}` (InvalidParam),
         // measured back-to-back against this call on one live session: the GET failed, the POST succeeded.
         val body = gateway.postFormWithSession("$loginBaseUrl/jwt/ajaxrefresh", mapOf("redir" to redir))
-        if (redir == communityBaseUrl && SteamRefreshResponseParser.refused(body)) onCommunityRefused()
+        if (redir == communityBaseUrl && SteamRefreshResponseParser.refused(body)) {
+            failure = REFUSED
+            onCommunityRefused()
+        }
         return when (val parsed = SteamRefreshResponseParser.parse(body)) {
             is SteamRefreshResponse.Transfers ->
                 // The per-domain settoken URL is read from the (network-fetched) refresh response, so a
@@ -402,6 +470,8 @@ class DefaultSteamSessionRefresher(
 
         /** The durable refresh cookie on the login host; only its presence is read ([expiredRemint]). */
         const val REFRESH_COOKIE = "steamRefresh_steam"
+
+        private const val REFUSED = "Steam refused to renew the session"
 
         // The `steamid || access_token` separator, in both the forms a cookie store hands back — used only
         // to recover the steamid from a value whose token half [SteamSessionCookie.parse] could not read.
