@@ -44,7 +44,8 @@ interface SteamSessionRefresher {
 
     /**
      * Why the last renewal did not land, or why the token was given up on (it reads [SteamWebSessionState.GONE]): only then
-     * it starts with `Steam session ended: `. Secret-free, told once; `null` when there is nothing new to tell.
+     * it starts with `Steam session ended: `. A renewal that landed without its store half says so with `store: `.
+     * Secret-free, told once; `null` when there is nothing new to tell.
      */
     fun takeFailure(): String? = null
 

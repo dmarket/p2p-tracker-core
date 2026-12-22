@@ -194,10 +194,10 @@ object DeviceVaultKeys {
     const val STEAM_REMINT_REFUSED = "steam_remint_refused"
 
     /**
-     * Mobile: `<steamid>:<exp>:<count>:<failures>:<epoch millis of the last>:<its reason>`, the failed renewals of that token
-     * (`count` = those Steam answered, the only ones the limit is about), so the
-     * limit, the pause between attempts and the reason outlive the process. Install store; erased with the account state. See
-     * `DefaultSteamSessionRefresher`.
+     * Mobile: `<steamid>:<exp>:<count>:<failures>:<epoch millis of the last>:<rejections>:<its reason>`, the failures of that
+     * token (`count` = renewals Steam answered, `rejections` = reads Steam rejected with no refresh cookie, each with its own
+     * limit; a value without `rejections` reads as 0), so the limits, the pause between attempts and the reason outlive the process.
+     * Install store; erased with the account state. See `DefaultSteamSessionRefresher`.
      */
     internal const val STEAM_REMINT_ATTEMPTS = "steam_remint_attempts"
 

@@ -884,7 +884,7 @@ class P2pTracker(
         return steamSession
     }
 
-    /** A renewal of the Steam session that did not land, for the host's logs. */
+    /** A renewal of the Steam session that did not land, or landed without its store half, for the host's logs. */
     private suspend fun tellSteamSessionFailure(s: Session) {
         val reason = s.loop.takeSteamSessionFailure() ?: return
         emitQuietly(LifecycleEvent.SteamReadFailed("session", reason))

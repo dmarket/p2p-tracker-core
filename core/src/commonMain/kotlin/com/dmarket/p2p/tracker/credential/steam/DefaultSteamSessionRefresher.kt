@@ -70,6 +70,9 @@ import kotlin.time.Instant
  * state stays `NEEDS_REFRESH` and the re-mint is tried again after 30 s, then after 1 min. The third one Steam answered for one
  * token is kept like a refusal (owner's decision 2026-12-22). The count and the pause are stored by token
  * ([DeviceVaultKeys.STEAM_REMINT_ATTEMPTS]), so a new process goes on from them and a new token starts from zero.
+ * The community's half decides: once it gave a transfer, a store `ajaxrefresh` that fails, 401/403 included, is neither a
+ * refusal nor an attempt. The community's `settoken` still goes, and the store's reason is told by [takeFailure] even when the
+ * session was renewed.
  * A failure with no HTTP answer (no network, a timeout, a cut connection) or of the cookie store only starts the pause: it
  * is no attempt, resets none and never ends the session (owner's decision 2026-12-23). A call inside the pause and a
  * cancelled one are neither.
@@ -88,7 +91,7 @@ import kotlin.time.Instant
  * so by its expiry it reads `ALIVE`. When a Steam read is refused with 401/403, the same handshake runs for it.
  * `success:false` is kept as the refusal above, so the token reads `GONE`. Without a `steamRefresh_steam` there is
  * nothing to ask: the first rejection only fails the read, and the second, at least 30 s later, reads `GONE` (owner's
- * decision 2026-12-22); it uses the same stored count.
+ * decision 2026-12-22). These rejections are counted apart from the renewals, in the same stored value and with the same pauses.
  * It landed only when the community cookie holds another token: the store's accepted `settoken` alone brings nothing back.
  * A 401/403 of the handshake itself is temporary here, unlike for an expired token: the token may be fine and the
  * network address blocked (a VPN). As an answer it counts towards the same three attempts, with the same pauses. A renewal that
@@ -288,7 +291,7 @@ class DefaultSteamSessionRefresher(
         if (!hasRefreshCookie()) {
             failure = "Steam rejected the token and there is no refresh cookie"
             answered = true
-            return countFailure(refusals, cookie, MAX_REJECTIONS_WITHOUT_REFRESH_COOKIE)
+            return countFailure(refusals, cookie, MAX_REJECTIONS_WITHOUT_REFRESH_COOKIE, rejection = true)
         }
         landedPauseUntil?.let { if (clock.now() < it) return SessionRefreshOutcome.FAILED }
         var refused = false
@@ -325,13 +328,20 @@ class DefaultSteamSessionRefresher(
 
     /**
      * One more failure for this token, for the reason in [failure]: an attempt only when Steam [answered], a pause either way.
-     * The [limit]th attempt is kept as a refusal (`null`: only counted).
+     * The [limit]th attempt is kept as a refusal (`null`: only counted). A [rejection] of a read with no `steamRefresh_steam`
+     * is no attempt: it has its own count and its own [limit].
      */
-    private suspend fun countFailure(store: DeviceKeyValueStore, cookie: SteamSessionCookie, limit: Int?): SessionRefreshOutcome {
+    private suspend fun countFailure(
+        store: DeviceKeyValueStore,
+        cookie: SteamSessionCookie,
+        limit: Int?,
+        rejection: Boolean = false,
+    ): SessionRefreshOutcome {
         val last = attempts(store, cookie)
-        val count = (last?.count ?: 0) + if (answered) 1 else 0
-        if (answered && limit != null && count >= limit) return keepRefusal(store, cookie, failure)
-        val attempts = "$count:${(last?.failures ?: 0) + 1}:${clock.now().toEpochMilliseconds()}:${failure.orEmpty()}"
+        val count = (last?.count ?: 0) + if (answered && !rejection) 1 else 0
+        val rejections = (last?.rejections ?: 0) + if (rejection) 1 else 0
+        if (answered && limit != null && (if (rejection) rejections else count) >= limit) return keepRefusal(store, cookie, failure)
+        val attempts = "$count:${(last?.failures ?: 0) + 1}:${clock.now().toEpochMilliseconds()}:$rejections:${failure.orEmpty()}"
         store.set(DeviceVaultKeys.STEAM_REMINT_ATTEMPTS, "${refusalKey(cookie)}:$attempts")
         return SessionRefreshOutcome.FAILED
     }
@@ -347,8 +357,11 @@ class DefaultSteamSessionRefresher(
     private suspend fun spentAttempts(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Attempts? =
         attempts(store, cookie)?.takeIf { it.count >= MAX_ATTEMPTS }
 
-    /** A token's attempts ([count]: failures Steam answered), all its [failures], and the epoch millis and the reason of the last one. */
-    private class Attempts(val count: Int, val failures: Int, val at: Long, val reason: String?)
+    /**
+     * A token's attempts ([count]: renewals Steam answered), its [rejections] with no refresh cookie, all its [failures], and the
+     * epoch millis and the reason of the last one.
+     */
+    private class Attempts(val count: Int, val failures: Int, val at: Long, val rejections: Int, val reason: String?)
 
     /** This token's failures; `null` when it has none. */
     private suspend fun attempts(store: DeviceKeyValueStore, cookie: SteamSessionCookie): Attempts? {
@@ -359,7 +372,11 @@ class DefaultSteamSessionRefresher(
         val count = parts[0].toIntOrNull() ?: return null
         val failures = parts.getOrNull(1)?.toIntOrNull() ?: return null
         val at = parts.getOrNull(2)?.toLongOrNull() ?: return null
-        return Attempts(count, failures, at, parts.getOrNull(3)?.ifEmpty { null })
+        val rest = parts.getOrNull(3).orEmpty()
+        // A value stored before rejections had their own count has the reason right here.
+        val rejections = rest.substringBefore(':').toIntOrNull()
+        val reason = if (rejections == null) rest else rest.substringAfter(':')
+        return Attempts(count, failures, at, rejections ?: 0, reason.ifEmpty { null })
     }
 
     /** Whether `steamRefresh_steam` is in the store; its value is never read here. */
@@ -458,11 +475,19 @@ class DefaultSteamSessionRefresher(
         // and Steam's session cookies are audience-scoped per domain (`web:community` vs `web:store`), so a
         // transfer minted for community must never be POSTed at store — it would write a wrong-audience
         // cookie the page cannot repair. This is the same reason the response carries `login_url`.
-        return listOf(communityBaseUrl, storeBaseUrl).flatMap { redir ->
-            handshake(redir, cookieSteamId, priorToken, sessionId, onCommunityRefused).also {
-                if (redir == communityBaseUrl && it.isEmpty()) answered = true
-            }
+        val community = handshake(communityBaseUrl, cookieSteamId, priorToken, sessionId, onCommunityRefused)
+        if (community.isEmpty()) answered = true
+        val store = try {
+            handshake(storeBaseUrl, cookieSteamId, priorToken, sessionId, onCommunityRefused)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Mobile: the community's transfer is in hand and its cookie is the session, so the store's failure is only told.
+            if (expiredRemint == null || community.isEmpty()) throw e
+            failure = "store: ${e.message ?: e::class.simpleName}"
+            emptyList()
         }
+        return community + store
     }
 
     /** The refresh handshake for one `redir` domain: POST `ajaxrefresh`, turn the answer into settoken jobs. */
