@@ -46,7 +46,9 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
     override suspend fun getWithSession(url: String): String? = call { httpClient.get(url) { browserHeaders(originOf(url)) } }
 
     override suspend fun postFormWithSession(url: String, form: Map<String, String>): String? = call {
-        val origin = form[REDIR]?.let(::originOf) ?: originOf(url)
+        // Only ajaxrefresh names the refreshed domain in `redir`. The settoken form echoes Steam's answer, whose `redir` is empty.
+        val redir = form[REDIR].takeIf { Url(url).encodedPath == REFRESH_PATH }
+        val origin = originOf(redir ?: url)
         httpClient.submitForm(url, parameters { form.forEach { (key, value) -> append(key, value) } }) {
             browserHeaders(origin)
         }
@@ -82,5 +84,6 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
     private companion object {
         const val SESSION_COOKIE = "steamLoginSecure"
         const val REDIR = "redir"
+        const val REFRESH_PATH = "/jwt/ajaxrefresh"
     }
 }

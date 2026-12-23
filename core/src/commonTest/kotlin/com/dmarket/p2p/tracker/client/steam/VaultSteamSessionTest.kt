@@ -142,7 +142,7 @@ class VaultSteamSessionTest {
             request.url.host == "login.steampowered.com" && path == "/jwt/ajaxrefresh" -> {
                 val redir = (request.body as FormDataContent).formData["redir"]
                 json(
-                    """{"success":true,"steamID":"${alice.value}","nonce":"n","auth":"a","redir":"$redir","login_url":"$redir/login/settoken"}""",
+                    """{"success":true,"steamID":"${alice.value}","nonce":"n","auth":"a","redir":"","login_url":"$redir/login/settoken"}""",
                 )
             }
             path == "/login/settoken" -> respond(
@@ -190,8 +190,10 @@ class VaultSteamSessionTest {
                 it.headers[HttpHeaders.Referrer]
             },
         )
+        // Steam answers settoken from any other Origin with result 8, and the form's own redir is empty (DMA-1534).
         seen.filter { it.url.encodedPath == "/login/settoken" }.forEach {
             assertEquals("https://${it.url.host}", it.headers[HttpHeaders.Origin])
+            assertEquals("https://${it.url.host}/", it.headers[HttpHeaders.Referrer])
         }
         assertEquals(4, seen.size)
     }

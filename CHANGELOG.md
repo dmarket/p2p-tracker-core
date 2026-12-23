@@ -16,6 +16,7 @@ GitHub Release.
 
 ### Fixed
 
+- Mobile: a Steam session is renewed again before and after its token expires. Steam refused every renewal because `settoken` was sent with `Origin: http://localhost` (DMA-1534).
 - The mobile tracker now sends `reversalInitiatorSteamId` with a reversal it reports, as the web tracker does.
 - Mobile: a Steam session that Steam ended before its token expired is now renewed, or reads `GONE` when Steam refuses, so the app asks for a Steam sign-in instead of failing every status update.
 - Mobile: a Steam session renewal that did not land is now reported as `SteamReadFailed("session")` with its reason. The reason starts with `Steam session ended: ` only when the user must sign in to Steam again.
