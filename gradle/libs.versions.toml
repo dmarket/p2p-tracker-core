@@ -5,7 +5,7 @@ coroutines = "1.11.0"
 serialization = "1.11.0"
 turbine = "1.2.1"
 
-ktor = "3.6.2"
+ktor = "3.6.3"
 
 # Same AGP as the Android app that consumes the AAR (its androidGradlePlugin). KGP 2.4.10 declares AGP
 # support up to 9.1.0; 9.5.3 is outside that table, and the build and tests pass on it.
