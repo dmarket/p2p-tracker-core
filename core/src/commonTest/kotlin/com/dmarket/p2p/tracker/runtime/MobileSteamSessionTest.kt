@@ -3,7 +3,6 @@ package com.dmarket.p2p.tracker.runtime
 import com.dmarket.p2p.tracker.adapter.MonotonicElapsedClock
 import com.dmarket.p2p.tracker.adapter.host.InMemoryCredentialVault
 import com.dmarket.p2p.tracker.adapter.host.InMemoryDeviceKeyValueStore
-import com.dmarket.p2p.tracker.adapter.host.NoOpEventObserver
 import com.dmarket.p2p.tracker.adapter.host.NoOpNetworkObserver
 import com.dmarket.p2p.tracker.config.SteamEndpointsConfig
 import com.dmarket.p2p.tracker.config.TrackerConfig
@@ -13,10 +12,12 @@ import com.dmarket.p2p.tracker.engine.TrackerBlock
 import com.dmarket.p2p.tracker.model.AssetId
 import com.dmarket.p2p.tracker.model.DealId
 import com.dmarket.p2p.tracker.model.DirectiveId
+import com.dmarket.p2p.tracker.model.LifecycleEvent
 import com.dmarket.p2p.tracker.model.OfferId
 import com.dmarket.p2p.tracker.model.RuntimeSurface
 import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.WakeCause
+import com.dmarket.p2p.tracker.model.WakeOutcome
 import com.dmarket.p2p.tracker.model.marketplace.Directive
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveAction
 import com.dmarket.p2p.tracker.model.marketplace.DirectiveStatus
@@ -52,9 +53,12 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -123,7 +127,11 @@ class MobileSteamSessionTest {
             val owner = request.headers["Cookie"].orEmpty().substringAfter("steamLoginSecure=", "").substringBefore("%7C%7C")
             val community = request.url.host == "steamcommunity.com" && owner.isNotEmpty()
             if (request.url.host == "login.steampowered.com" && request.url.encodedPath == "/jwt/ajaxrefresh") return remint(request)
-            if (request.url.encodedPath == "/login/settoken" && remintAnswer == Remint.ACCEPT) {
+            if (request.url.encodedPath == "/login/settoken" && request.url.host in setTokenOffline) error("no route to host")
+            if (request.url.encodedPath == "/login/settoken" && request.url.host in setTokenFailures) {
+                return respond("", setTokenFailures.getValue(request.url.host))
+            }
+            if (request.url.encodedPath == "/login/settoken" && remintAnswer in setTokenAccepted) {
                 // Steam re-mints the session of the account the transfer names.
                 val owner = SteamId(checkNotNull((request.body as FormDataContent).formData["steamID"]))
                 val fresh = loginSecure(owner, 24.hours)
@@ -131,6 +139,14 @@ class MobileSteamSessionTest {
                     """{"result":1}""",
                     HttpStatusCode.OK,
                     headersOf(HttpHeaders.SetCookie, "steamLoginSecure=$fresh; Path=/; Secure"),
+                )
+            }
+            if (request.url.host == "api.steampowered.com" && rejectedTokens.any { it in request.url.toString() }) {
+                return respond("", HttpStatusCode.Forbidden)
+            }
+            if (request.url.encodedPath == SteamEndpointsConfig().getTradeOfferPath) {
+                return respond(
+                    """{"response":{"offer":{"tradeofferid":"9","accountid_other":1,"trade_offer_state":2,"time_created":1,"time_updated":1}}}""",
                 )
             }
             return if (request.url.encodedPath == SteamEndpointsConfig().getTradeOffersPath) {
@@ -147,22 +163,76 @@ class MobileSteamSessionTest {
         /** Steam's answer to `ajaxrefresh`: [Remint.ACCEPT] also accepts the settoken that follows. */
         private fun MockRequestHandleScope.remint(request: HttpRequestData): HttpResponseData {
             val redir = (request.body as FormDataContent).formData["redir"]
+            val store = redir == "https://store.steampowered.com"
+            val accepted =
+                """{"success":true,"steamID":"${alice.value}","nonce":"n","auth":"a","redir":"$redir","login_url":"$redir/login/settoken"}"""
+            val refused = """{"success":false,"error":8}"""
+            storeRefreshFailure?.let { if (store) return respond("", it) }
             return when (remintAnswer) {
-                Remint.ACCEPT -> respond(
-                    """{"success":true,"steamID":"${alice.value}","nonce":"n","auth":"a","redir":"$redir","login_url":"$redir/login/settoken"}""",
-                )
-                Remint.REFUSE -> respond("""{"success":false,"error":8}""")
+                Remint.ACCEPT -> respond(accepted)
+                Remint.REFUSE -> respond(refused)
+                Remint.STORE_ONLY -> respond(if (store) accepted else refused)
+                Remint.REFUSE_THEN_UNREACHABLE -> if (store) respond("", HttpStatusCode.ServiceUnavailable) else respond(refused)
+                Remint.RATE_LIMITED -> respond("""{"success":false,"error":84}""")
                 Remint.FORBIDDEN -> respond("", HttpStatusCode.Forbidden)
                 Remint.UNREACHABLE -> respond("", HttpStatusCode.ServiceUnavailable)
+                Remint.OFFLINE -> error("no route to host")
+                Remint.NOT_JSON -> respond("<html></html>")
+                Remint.STORE_FORBIDDEN -> if (store) respond("", HttpStatusCode.Forbidden) else respond(accepted)
+                Remint.STORE_UNREACHABLE -> if (store) respond("", HttpStatusCode.ServiceUnavailable) else respond(accepted)
             }
         }
 
         override suspend fun clearAccountStore() = account.clear()
     }
 
-    private enum class Remint { ACCEPT, REFUSE, FORBIDDEN, UNREACHABLE }
+    private enum class Remint {
+        ACCEPT,
+        REFUSE,
+
+        /** Community refuses, the store renews its own cookie. */
+        STORE_ONLY,
+
+        /** Community refuses, the store's request then fails. */
+        REFUSE_THEN_UNREACHABLE,
+
+        /** A `success:false` whose error is temporary (EResult 84). */
+        RATE_LIMITED,
+        FORBIDDEN,
+
+        /** Steam answers 503. */
+        UNREACHABLE,
+
+        /** No answer at all: no network, a connection cut. */
+        OFFLINE,
+        NOT_JSON,
+
+        /** Community renews, the store's `ajaxrefresh` answers 403. */
+        STORE_FORBIDDEN,
+
+        /** Community renews, the store's `ajaxrefresh` answers 503. */
+        STORE_UNREACHABLE,
+    }
+
+    private val setTokenAccepted = setOf(Remint.ACCEPT, Remint.STORE_ONLY, Remint.STORE_FORBIDDEN, Remint.STORE_UNREACHABLE)
 
     private var remintAnswer = Remint.UNREACHABLE
+
+    /** What the store's `ajaxrefresh` answers whatever [remintAnswer] is; `null` = as [remintAnswer] says. */
+    private var storeRefreshFailure: HttpStatusCode? = null
+
+    /** Hosts whose `settoken` fails, with the status they answer. */
+    private val setTokenFailures = mutableMapOf<String, HttpStatusCode>()
+
+    /** Hosts whose `settoken` gets no answer. */
+    private val setTokenOffline = mutableSetOf<String>()
+
+    /** Access tokens Steam's Web API answers with a 403 although they have not expired. */
+    private val rejectedTokens = mutableListOf<String>()
+    private val events = mutableListOf<LifecycleEvent>()
+
+    /** What the host's observer does on the `session` event; `null` = nothing. */
+    private var onSessionFailure: (suspend () -> Unit)? = null
 
     private val platform = Platform()
     private val marketplace = FakeMarketplaceClient(HeartbeatResponse(ttlSeconds = 60, linkedSteamId = alice))
@@ -179,7 +249,10 @@ class MobileSteamSessionTest {
     )
 
     private fun TestScope.tracker(steamWrites: Boolean = false, mobile: MobileTracker = mobile(steamWrites)): P2pTracker =
-        mobile.tracker(backgroundScope, "https://api.test", TrackerConfig.defaults(), NoOpNetworkObserver, NoOpEventObserver)
+        mobile.tracker(backgroundScope, "https://api.test", TrackerConfig.defaults(), NoOpNetworkObserver, {
+            events += it
+            if (it is LifecycleEvent.SteamReadFailed && it.axis == "session") onSessionFailure?.invoke()
+        })
 
     private fun loginSecure(owner: SteamId, left: Duration) = "${owner.value}%7C%7C${steamAccessToken(owner.value, clock.now() + left)}"
 
@@ -279,6 +352,600 @@ class MobileSteamSessionTest {
         }
     }
 
+    /** A session Steam ended early: its token still has 20 h by its own `exp`, and Steam answers it with a 403. */
+    private suspend fun revokedSession(refreshCookie: Boolean = true) {
+        val cookies = session(alice).filter { refreshCookie || it.name != "steamRefresh_steam" }
+        platform.steamCookies.writeSteamCookies(cookies)
+        rejectedTokens += cookies.first().value.substringAfter("%7C%7C")
+        marketplace.heartbeatResponse = HeartbeatResponse(
+            activeTracking = listOf(TrackedDeal(DealId("deal-1"), OfferId("9"), watch = setOf(WatchTarget.GET_TRADE_OFFER))),
+            ttlSeconds = 86_400,
+            linkedSteamId = alice,
+        )
+    }
+
+    private fun remints() = requestPaths().count { it == "login.steampowered.com/jwt/ajaxrefresh" }
+
+    private fun sessionFailures() = events.filterIsInstance<LifecycleEvent.SteamReadFailed>().filter {
+        it.axis == "session"
+    }.map { it.reason }
+
+    @Test
+    fun aLiveTokenSteamRejectsAndWillNotRenewAsksForASteamSignInOnThatVeryUpdate() = runTest {
+        revokedSession()
+        remintAnswer = Remint.REFUSE
+        val tracker = tracker()
+
+        assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
+        assertEquals(1, sessionFailures().size, "${sessionFailures()}")
+        val asked = remints()
+
+        tracker.onPush(push)
+        assertEquals(asked, remints(), "a refused token is not asked about again")
+        assertEquals(TrackerBlock.STEAM_SESSION_MISSING, tracker.state.value.block)
+
+        // Signing in again brings another token.
+        clock.advance(1.hours)
+        tracker.importSteamSession(session(alice))
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+    }
+
+    @Test
+    fun aHostObserverThatThrowsOnTheLostSessionNeitherHidesItNorStopsThePolling() = runTest {
+        val failures = mapOf<String, suspend () -> Unit>(
+            "an error" to { error("host observer") },
+            "its own timeout" to { withTimeout(1.seconds) { awaitCancellation() } },
+        )
+        for ((case, failure) in failures) {
+            events.clear()
+            clock.advance(1.hours)
+            revokedSession()
+            remintAnswer = Remint.REFUSE
+            onSessionFailure = failure
+            val tracker = tracker(mobile = mobile())
+
+            tracker.start()
+            tracker.setForeground(true)
+            advanceTimeBy(1.minutes)
+            assertEquals(1, sessionFailures().size, "$case: ${sessionFailures()}")
+            assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession, case)
+
+            val synced = marketplace.heartbeatsSent.size
+            marketplace.heartbeatResponse = marketplace.heartbeatResponse.copy(ttlSeconds = 60)
+            clock.advance(48.hours)
+            advanceTimeBy(1.hours)
+            assertTrue(marketplace.heartbeatsSent.size > synced, "$case: the polling goes on")
+            tracker.setForeground(false)
+            tracker.stop()
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun aHostObserverThatTimesOutDoesNotFailTheSessionCheck() = runTest {
+        platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+        remintAnswer = Remint.REFUSE
+        onSessionFailure = { withTimeout(1.seconds) { awaitCancellation() } }
+        val tracker = tracker()
+
+        val checked = runCatching { tracker.checkSteamSession() }
+
+        assertEquals(SteamWebSessionState.GONE, checked.getOrNull(), "$checked")
+        assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession)
+    }
+
+    @Test
+    fun withoutARefreshCookieTheSecondRejectionOfTheTokenAsksForASteamSignIn() = runTest {
+        revokedSession(refreshCookie = false)
+        val response = marketplace.heartbeatResponse
+        val watch = setOf(WatchTarget.GET_TRADE_OFFER, WatchTarget.GET_TRADE_HISTORY)
+        marketplace.heartbeatResponse = response.copy(activeTracking = response.activeTracking.map { it.copy(watch = watch) })
+        val tracker = tracker()
+
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        val rejected = requestPaths().filter { it.startsWith("api.steampowered.com") }.toSet()
+        assertTrue(rejected.size > 1, "one cycle, several reads rejected: $rejected")
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+        assertEquals(listOf<String?>("Steam rejected the token and there is no refresh cookie"), sessionFailures())
+
+        // Rejections within 30 s of it are the same one.
+        clock.advance(29.seconds)
+        tracker.onPush(push)
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+        assertEquals(1, sessionFailures().size, "${sessionFailures()}")
+
+        // Another process: the first rejection is kept.
+        clock.advance(1.seconds)
+        val next = tracker(mobile = mobile())
+        assertEquals(UpdateFailure.STEAM_SESSION, next.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.GONE, next.state.value.steamSession)
+        assertEquals("Steam session ended: Steam rejected the token and there is no refresh cookie", sessionFailures().last())
+        assertEquals(0, remints(), "there is nothing to renew from")
+
+        // Another token starts from zero.
+        clock.advance(1.hours)
+        revokedSession(refreshCookie = false)
+        val signedIn = tracker(mobile = mobile())
+        assertEquals(UpdateFailure.STEAM, signedIn.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, signedIn.state.value.steamSession)
+    }
+
+    @Test
+    fun theThirdFailedRenewalOfATokenAsksForASteamSignInOnThatVeryUpdate() = runTest {
+        for (expired in listOf(false, true)) {
+            steamRequests.clear()
+            clock.advance(1.hours)
+            revokedSession()
+            if (expired) platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+            remintAnswer = Remint.UNREACHABLE
+
+            // Each attempt in a process of its own: the count and the pause are kept.
+            assertEquals(UpdateFailure.STEAM, tracker(mobile = mobile()).updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            clock.advance(29.seconds)
+            tracker(mobile = mobile()).updateStatus(DealId("deal-1"))
+            assertEquals(1, remints(), "expired: $expired, the first pause is 30 s")
+            clock.advance(1.seconds)
+            assertEquals(UpdateFailure.STEAM, tracker(mobile = mobile()).updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            assertEquals(2, remints(), "expired: $expired")
+            clock.advance(59.seconds)
+            tracker(mobile = mobile()).updateStatus(DealId("deal-1"))
+            assertEquals(2, remints(), "expired: $expired, the second pause is 1 min")
+            clock.advance(1.seconds)
+            val last = tracker(mobile = mobile())
+            assertEquals(UpdateFailure.STEAM_SESSION, last.updateStatus(DealId("deal-1")).failure, "expired: $expired")
+            assertEquals(SteamWebSessionState.GONE, last.state.value.steamSession, "expired: $expired")
+            assertEquals(3, remints(), "expired: $expired")
+            val reasons = sessionFailures().takeLast(3)
+            assertEquals("Steam session ended: ${reasons.first()}", reasons.last(), "expired: $expired")
+            assertTrue(reasons.dropLast(1).all { it.orEmpty().startsWith("Steam session request failed") }, "$reasons")
+
+            clock.advance(10.minutes)
+            last.onPush(push)
+            last.checkSteamSession()
+            assertEquals(3, remints(), "expired: $expired, no fourth attempt")
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun inItsLastHourALiveTokenGetsThreeRenewalsAndIsLostOnlyOnceItExpires() = runTest {
+        platform.steamCookies.writeSteamCookies(session(alice, left = 30.minutes))
+        remintAnswer = Remint.UNREACHABLE
+
+        for ((wait, asked) in listOf(0 to 1, 29 to 1, 1 to 2, 59 to 2, 1 to 3, 600 to 3)) {
+            clock.advance(wait.seconds)
+            assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession())
+            assertEquals(asked, remints(), "after $wait s")
+        }
+        assertTrue(sessionFailures().size == 3 && sessionFailures().none { it.orEmpty().startsWith("Steam session ended") })
+        val last = sessionFailures().last()
+
+        // Expired in another process: the spent attempts and the last reason are kept.
+        clock.advance(30.minutes)
+        val next = tracker(mobile = mobile())
+        assertEquals(SteamWebSessionState.GONE, next.checkSteamSession())
+        assertEquals(3, remints(), "no fourth attempt")
+        assertEquals("Steam session ended: $last", sessionFailures().last())
+    }
+
+    @Test
+    fun aTokenSteamRejectsAfterItsLastHourAttemptsAsksForASteamSignInWithNoRequest() = runTest {
+        revokedSession()
+        platform.steamCookies.writeSteamCookies(session(alice, left = 30.minutes))
+        rejectedTokens += loginSecure(alice, 30.minutes).substringAfter("%7C%7C")
+        val tracker = tracker()
+        repeat(3) {
+            tracker.checkSteamSession()
+            clock.advance(1.minutes)
+        }
+        assertEquals(3, remints())
+
+        assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(3, remints())
+    }
+
+    @Test
+    fun withoutARefreshCookieALastHourTokenIsNotAskedAboutAndItsFirstRejectionIsStillTheFirst() = runTest {
+        revokedSession()
+        platform.steamCookies.writeSteamCookies(session(alice, left = 30.minutes).filterNot { it.name == "steamRefresh_steam" })
+        rejectedTokens += loginSecure(alice, 30.minutes).substringAfter("%7C%7C")
+        val tracker = tracker()
+
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker.checkSteamSession())
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(0, remints())
+        clock.advance(30.seconds)
+        assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure)
+    }
+
+    /** The same session with its `steamRefresh_steam` gone or back; the token does not change. */
+    private suspend fun setRefreshCookie(present: Boolean) {
+        val others = platform.steamCookies.readSteamCookies().filterNot { it.name == "steamRefresh_steam" }
+        val refresh = SteamCookie("steamRefresh_steam", "refresh", "login.steampowered.com")
+        platform.steamCookies.writeSteamCookies(if (present) others + refresh else others)
+    }
+
+    @Test
+    fun aRejectionWithoutARefreshCookieIsCountedApartFromTheRenewals() = runTest {
+        revokedSession()
+        remintAnswer = Remint.UNREACHABLE
+        // Each in a process of its own: both counts are kept.
+        suspend fun update() = tracker(mobile = mobile()).updateStatus(DealId("deal-1")).failure
+
+        assertEquals(UpdateFailure.STEAM, update())
+        setRefreshCookie(present = false)
+        clock.advance(1.minutes)
+        assertEquals(UpdateFailure.STEAM, update(), "one renewal Steam answered, then the first rejection")
+
+        // The rejection cost no renewal, and a renewal keeps the rejection.
+        setRefreshCookie(present = true)
+        clock.advance(1.minutes)
+        assertEquals(UpdateFailure.STEAM, update())
+        assertEquals(2, remints())
+        assertEquals("2", attemptsStored())
+
+        setRefreshCookie(present = false)
+        clock.advance(1.minutes)
+        assertEquals(UpdateFailure.STEAM_SESSION, update(), "the second rejection")
+        assertEquals("Steam session ended: Steam rejected the token and there is no refresh cookie", sessionFailures().last())
+        assertEquals(2, remints())
+    }
+
+    @Test
+    fun attemptsStoredBeforeRejectionsWereCountedAreStillRead() = runTest {
+        val left = 30.minutes
+        platform.steamCookies.writeSteamCookies(session(alice, left))
+        val token = "${alice.value}:${(clock.now() + left).epochSeconds}"
+        val reason = "Steam session request failed: HttpStatusException HTTP 503"
+        val at = clock.now().toEpochMilliseconds()
+        platform.remintRefusals.set(DeviceVaultKeys.STEAM_REMINT_ATTEMPTS, "$token:3:3:$at:$reason")
+
+        clock.advance(left)
+        assertEquals(SteamWebSessionState.GONE, tracker().checkSteamSession())
+        assertEquals(0, remints())
+        assertEquals(listOf<String?>("Steam session ended: $reason"), sessionFailures())
+    }
+
+    @Test
+    fun anExpiredTokensRefusalKeepsItsReasonWhateverTheStoreAnswers() = runTest {
+        val refused = "Steam refused to renew the session"
+        val reasons = mapOf(
+            Remint.REFUSE to refused,
+            Remint.STORE_ONLY to refused,
+            Remint.REFUSE_THEN_UNREACHABLE to refused,
+            Remint.FORBIDDEN to "Steam refused the session request: HTTP 403",
+        )
+        for ((answer, reason) in reasons) {
+            events.clear()
+            platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+            remintAnswer = answer
+
+            assertEquals(SteamWebSessionState.GONE, tracker(mobile = mobile()).checkSteamSession(), "$answer")
+            assertEquals(listOf<String?>("Steam session ended: $reason"), sessionFailures(), "$answer")
+            platform.clearAccountState()
+        }
+    }
+
+    private suspend fun attemptsStored() = platform.remintRefusals.get("steam_remint_attempts").orEmpty().split(':').getOrNull(2)
+
+    @Test
+    fun renewalsSteamNeverAnsweredCostNoAttemptAndTheFirstOneThatGetsThroughRenews() = runTest {
+        for (atSetToken in listOf(false, true)) {
+            for (left in listOf((-120).hours, 50.minutes)) {
+                val case = "settoken: $atSetToken, left: $left"
+                events.clear()
+                clock.advance(1.hours)
+                platform.steamCookies.writeSteamCookies(session(alice, left))
+                remintAnswer = if (atSetToken) Remint.ACCEPT else Remint.OFFLINE
+                if (atSetToken) setTokenOffline += listOf("steamcommunity.com", "store.steampowered.com")
+
+                val asked = remints()
+                val perAttempt = if (atSetToken) 2 else 1
+                // Each in a process of its own: the pause is kept, 30 s and then never over 1 min.
+                val steps = listOf(0 to 1, 29 to 1, 1 to 2, 59 to 2, 1 to 3) + (4..10).map { 60 to it }
+                for ((wait, attempts) in steps) {
+                    clock.advance(wait.seconds)
+                    assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession(), case)
+                    assertEquals(asked + attempts * perAttempt, remints(), "$case, after $wait s")
+                }
+                assertEquals("0", attemptsStored(), case)
+                assertTrue(sessionFailures().none { it.orEmpty().startsWith("Steam session ended") }, case)
+
+                clock.advance(1.minutes)
+                remintAnswer = Remint.ACCEPT
+                setTokenOffline.clear()
+                assertEquals(SteamWebSessionState.ALIVE, tracker(mobile = mobile()).checkSteamSession(), case)
+                platform.clearAccountState()
+            }
+        }
+    }
+
+    @Test
+    fun aRejectedLiveTokenIsNotLostWhileSteamCannotBeReached() = runTest {
+        revokedSession()
+        remintAnswer = Remint.OFFLINE
+        val tracker = tracker()
+        repeat(6) {
+            assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+            assertEquals(it + 1, remints())
+            clock.advance(1.minutes)
+        }
+        remintAnswer = Remint.ACCEPT
+        assertNull(tracker.updateStatus(DealId("deal-1")).failure)
+    }
+
+    @Test
+    fun aRenewalWithNoAnswerBetweenAnsweredOnesKeepsTheirCount() = runTest {
+        for (answer in listOf(Remint.UNREACHABLE, Remint.NOT_JSON, Remint.RATE_LIMITED)) {
+            platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+            val tracker = tracker(mobile = mobile())
+            for ((next, counted) in listOf(answer to "1", Remint.OFFLINE to "1", answer to "2", Remint.OFFLINE to "2")) {
+                remintAnswer = next
+                assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker.checkSteamSession(), "$answer")
+                assertEquals(counted, attemptsStored(), "$answer")
+                clock.advance(1.minutes)
+            }
+            remintAnswer = answer
+            assertEquals(SteamWebSessionState.GONE, tracker.checkSteamSession(), "$answer")
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun theCommunitysSetTokenSaysWhetherSteamAnswered() = runTest {
+        remintAnswer = Remint.ACCEPT
+        for ((offline, counted) in listOf("steamcommunity.com" to "0", "store.steampowered.com" to "1")) {
+            platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+            setTokenOffline += offline
+            setTokenFailures += listOf("steamcommunity.com", "store.steampowered.com").associateWith { HttpStatusCode.ServiceUnavailable }
+
+            assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession())
+            assertEquals(counted, attemptsStored(), offline)
+            setTokenOffline.clear()
+            setTokenFailures.clear()
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun aCookieStoreThatCannotKeepTheRenewedSessionCostsNoAttempt() = runTest {
+        val web = FakeBrowserCookieStore(clock)
+        web.signIn("steamcommunity.com", "steamLoginSecure", loginSecure(alice, (-120).hours))
+        web.signIn("login.steampowered.com", "steamRefresh_steam", "refresh")
+        web.failWrites = true
+        platform.web = web
+        remintAnswer = Remint.ACCEPT
+        val tracker = tracker()
+
+        repeat(4) {
+            assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker.checkSteamSession())
+            clock.advance(1.minutes)
+        }
+        assertEquals("0", attemptsStored())
+        web.failWrites = false
+        assertEquals(SteamWebSessionState.ALIVE, tracker.checkSteamSession())
+    }
+
+    @Test
+    fun aRenewalThatLandsStartsTheAttemptsOver() = runTest {
+        revokedSession()
+        remintAnswer = Remint.UNREACHABLE
+        val tracker = tracker()
+        tracker.updateStatus(DealId("deal-1"))
+        clock.advance(30.seconds)
+        tracker.updateStatus(DealId("deal-1"))
+        clock.advance(1.minutes)
+        remintAnswer = Remint.ACCEPT
+        assertNull(tracker.updateStatus(DealId("deal-1")).failure)
+
+        rejectedTokens += platform.steamCookies.readSteamCookies()
+            .first { it.name == "steamLoginSecure" && it.domain == "steamcommunity.com" }.value.substringAfter("%7C%7C")
+        remintAnswer = Remint.UNREACHABLE
+        clock.advance(1.minutes)
+        val asked = remints()
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(asked + 1, remints())
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+    }
+
+    @Test
+    fun aLiveTokenSteamRejectsIsRenewedAndTheReadGoesAgain() = runTest {
+        revokedSession()
+        remintAnswer = Remint.ACCEPT
+        val tracker = tracker()
+
+        assertNull(tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession)
+        assertEquals(emptyList(), sessionFailures())
+    }
+
+    @Test
+    fun anAcceptWhoseSyncFindsTheSessionGoneIsNotSent() = runTest {
+        revokedSession()
+        remintAnswer = Remint.REFUSE
+
+        assertEquals(AcceptOutcome.Blocked(TrackerBlock.STEAM_SESSION_MISSING), tracker().acceptDeal(DealId("deal-1")))
+        assertEquals(emptyList(), marketplace.acceptedDeals)
+    }
+
+    @Test
+    fun aCreateWakeWhoseOfferReadEndsTheSessionFailsOnTheSteamSession() = runTest {
+        revokedSession()
+        leaseWrites()
+        remintAnswer = Remint.REFUSE
+        val tracker = tracker(steamWrites = true)
+
+        val outcome = tracker.onPush("""{"type":"wake_all","reason":"directive","wakeId":"w-1"}""")
+
+        assertTrue(requestPaths().any { it.endsWith(SteamEndpointsConfig().getTradeOffersPath) }, "${requestPaths()}")
+        assertEquals(WakeOutcome.failed(WakeCause.STEAM_SESSION), outcome)
+        assertEquals(TrackerBlock.STEAM_SESSION_MISSING, tracker.state.value.block)
+        assertTrue(steamWrites.none { it.url.encodedPath == "/tradeoffer/new/send" })
+    }
+
+    @Test
+    fun aCommunityRefusalStandsWhateverTheStoreAnswers() = runTest {
+        for (answer in listOf(Remint.STORE_ONLY, Remint.REFUSE_THEN_UNREACHABLE)) {
+            events.clear()
+            clock.advance(1.hours)
+            revokedSession()
+            remintAnswer = answer
+            val tracker = tracker()
+
+            assertEquals(UpdateFailure.STEAM_SESSION, tracker.updateStatus(DealId("deal-1")).failure, "$answer")
+            assertEquals(SteamWebSessionState.GONE, tracker.state.value.steamSession, "$answer")
+            assertEquals(listOf<String?>("Steam session ended: Steam refused to renew the session"), sessionFailures(), "$answer")
+            platform.clearAccountState()
+        }
+    }
+
+    @Test
+    fun aStoreThatCannotBeRenewedDoesNotStopTheCommunitysRenewal() = runTest {
+        for ((answer, status) in listOf(Remint.STORE_FORBIDDEN to "HTTP 403", Remint.STORE_UNREACHABLE to "HTTP 503")) {
+            for (expired in listOf(true, false)) {
+                val case = "$answer, expired: $expired"
+                events.clear()
+                clock.advance(1.hours)
+                revokedSession()
+                if (expired) platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+                remintAnswer = answer
+                val tracker = tracker(mobile = mobile())
+
+                if (expired) tracker.checkSteamSession() else assertNull(tracker.updateStatus(DealId("deal-1")).failure, case)
+                assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession, case)
+                assertNull(platform.remintRefusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED), case)
+                assertNull(attemptsStored(), case)
+                val reason = sessionFailures().single().orEmpty()
+                assertTrue(reason.startsWith("store: ") && reason.endsWith(status), "$case: $reason")
+                platform.clearAccountState()
+            }
+        }
+    }
+
+    @Test
+    fun theStoresRefusalEndsNoExpiredSessionTheCommunityAnsweredTemporarily() = runTest {
+        for (answer in listOf(Remint.RATE_LIMITED, Remint.NOT_JSON)) {
+            for (status in listOf(HttpStatusCode.Forbidden, HttpStatusCode.Unauthorized)) {
+                val case = "$answer, store $status"
+                events.clear()
+                platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+                remintAnswer = answer
+                storeRefreshFailure = status
+
+                assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession(), case)
+                assertEquals("1", attemptsStored(), case)
+                assertNull(platform.remintRefusals.get(DeviceVaultKeys.STEAM_REMINT_REFUSED), case)
+                assertEquals(listOf<String?>("ajaxrefresh gave no transfer"), sessionFailures(), case)
+                platform.clearAccountState()
+            }
+        }
+    }
+
+    @Test
+    fun theCommunitysRefusalEndsAnExpiredSessionWhenTheStoreRefusesToo() = runTest {
+        platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+        remintAnswer = Remint.REFUSE
+        storeRefreshFailure = HttpStatusCode.Forbidden
+
+        assertEquals(SteamWebSessionState.GONE, tracker().checkSteamSession())
+        assertEquals(listOf<String?>("Steam session ended: Steam refused to renew the session"), sessionFailures())
+    }
+
+    @Test
+    fun theCommunitysSetTokenDecidesWhenTheStoreCannotBeRenewed() = runTest {
+        for (answer in listOf(Remint.STORE_FORBIDDEN, Remint.STORE_UNREACHABLE)) {
+            for (offline in listOf(true, false)) {
+                platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+                remintAnswer = answer
+                if (offline) {
+                    setTokenOffline += "steamcommunity.com"
+                } else {
+                    setTokenFailures["steamcommunity.com"] = HttpStatusCode.ServiceUnavailable
+                }
+
+                assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker(mobile = mobile()).checkSteamSession(), "$answer")
+                assertEquals(if (offline) "0" else "1", attemptsStored(), "$answer, offline: $offline")
+                assertTrue(sessionFailures().last().orEmpty().startsWith("settoken not accepted: "), "${sessionFailures()}")
+                setTokenOffline.clear()
+                setTokenFailures.clear()
+                platform.clearAccountState()
+            }
+        }
+    }
+
+    @Test
+    fun aRejectedTokenTheCommunityCookieStillHoldsIsNotRenewed() = runTest {
+        revokedSession()
+        remintAnswer = Remint.ACCEPT
+        setTokenFailures["steamcommunity.com"] = HttpStatusCode.ServiceUnavailable
+        val tracker = tracker()
+
+        assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession, "Steam refused nothing")
+        val reason = sessionFailures().single().orEmpty()
+        assertTrue(reason.startsWith("settoken not accepted: Steam session request failed") && reason.endsWith("HTTP 503"), reason)
+        assertFalse("http" in reason, "no URL: $reason")
+    }
+
+    @Test
+    fun aSetTokenThatFailsEverywhereSaysWhy() = runTest {
+        revokedSession()
+        remintAnswer = Remint.ACCEPT
+        setTokenFailures["steamcommunity.com"] = HttpStatusCode.TooManyRequests
+        setTokenFailures["store.steampowered.com"] = HttpStatusCode.BadGateway
+
+        tracker().updateStatus(DealId("deal-1"))
+
+        val reason = sessionFailures().single().orEmpty()
+        assertTrue(reason.startsWith("settoken not accepted: ") && "HTTP 429" in reason, reason)
+    }
+
+    @Test
+    fun aTemporarySteamErrorIsNoRefusalOfALiveOrAnExpiredToken() = runTest {
+        remintAnswer = Remint.RATE_LIMITED
+        revokedSession()
+        val live = tracker()
+        assertEquals(UpdateFailure.STEAM, live.updateStatus(DealId("deal-1")).failure)
+        assertEquals(SteamWebSessionState.ALIVE, live.state.value.steamSession)
+        platform.clearAccountState()
+
+        platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
+        val expired = tracker()
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, expired.checkSteamSession())
+        val asked = remints()
+        expired.checkSteamSession()
+        assertEquals(asked, remints(), "the next attempt waits")
+        clock.advance(1.minutes)
+        remintAnswer = Remint.ACCEPT
+        assertEquals(SteamWebSessionState.ALIVE, expired.checkSteamSession())
+    }
+
+    @Test
+    fun aRejectedLiveTokenIsNoLostSessionWhileTheRenewalIsBlockedToo() = runTest {
+        // 403 on both hosts is also what a blocked VPN address gets.
+        for (answer in listOf(Remint.FORBIDDEN, Remint.UNREACHABLE)) {
+            steamRequests.clear()
+            events.clear()
+            clock.advance(1.hours)
+            revokedSession()
+            remintAnswer = answer
+            val tracker = tracker()
+
+            assertEquals(UpdateFailure.STEAM, tracker.updateStatus(DealId("deal-1")).failure, "$answer")
+            assertEquals(SteamWebSessionState.ALIVE, tracker.state.value.steamSession, "$answer")
+            assertTrue("HTTP" in sessionFailures().single().orEmpty(), "$answer: ${sessionFailures()}")
+            val asked = remints()
+
+            tracker.onPush(push)
+            assertEquals(asked, remints(), "$answer: the next attempt waits")
+            clock.advance(1.minutes)
+            tracker.onPush(push)
+            assertTrue(remints() > asked, "$answer: and then goes")
+            platform.clearAccountState()
+        }
+    }
+
     @Test
     fun aNewSessionAfterARefusalIsReMintedAgain() = runTest {
         platform.steamCookies.writeSteamCookies(session(alice, left = (-120).hours))
@@ -326,24 +993,15 @@ class MobileSteamSessionTest {
         assertEquals(cached, platform.vault.readSteamCredential(), "the cache stays")
         assertTrue(marketplace.heartbeatsSent.none { it.steamSession == SteamWebSessionState.GONE })
 
-        // The backoff: 30 s (+ up to 25 %), then 60 s (+ up to 25 %).
-        clock.advance(29.seconds)
-        tracker.checkSteamSession()
-        assertEquals(1, requestPaths().size, "${requestPaths()}")
-        clock.advance(11.seconds)
+        clock.advance(30.seconds)
         tracker.checkSteamSession()
         assertEquals(2, requestPaths().size, "${requestPaths()}")
-        clock.advance(59.seconds)
-        tracker.checkSteamSession()
-        assertEquals(2, requestPaths().size, "${requestPaths()}: the second wait is longer")
-        clock.advance(20.seconds)
-        tracker.checkSteamSession()
-        assertEquals(3, requestPaths().size, "${requestPaths()}")
 
-        // Another expired token (a new sign-in that expired too) starts the backoff over: asked at once.
+        // Another expired token (a new sign-in that expired too) starts from zero: asked at once, two failures left.
         tracker.importSteamSession(session(alice, left = (-30).minutes))
         tracker.checkSteamSession()
-        assertEquals(4, requestPaths().size, "${requestPaths()}")
+        assertEquals(3, requestPaths().size, "${requestPaths()}")
+        assertEquals(SteamWebSessionState.NEEDS_REFRESH, tracker.state.value.steamSession)
 
         clock.advance(40.seconds)
         remintAnswer = Remint.ACCEPT

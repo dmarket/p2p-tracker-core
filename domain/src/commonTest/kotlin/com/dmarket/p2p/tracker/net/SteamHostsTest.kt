@@ -56,6 +56,17 @@ class SteamHostsTest {
     }
 
     @Test
+    fun isAllowed_rejects_a_backslash_before_the_path() {
+        // Ktor reads the first one as host `evil.example`, a parser that keeps the backslash reads Steam's.
+        listOf(
+            "https://evil.example\\@steamcommunity.com/login/settoken",
+            "https://steamcommunity.com\\@evil.example/login/settoken",
+            "https://steamcommunity.com\\.evil.example/login/settoken",
+        ).forEach { assertFalse(SteamHosts.isAllowed(it, SteamHosts.WEB), it) }
+        assertTrue(SteamHosts.isAllowed("https://steamcommunity.com/a\\b", SteamHosts.WEB), "a backslash in the path moves no host")
+    }
+
+    @Test
     fun isAllowed_rejects_a_non_https_scheme_and_a_cross_set_host() {
         assertFalse(SteamHosts.isAllowed("http://steamcommunity.com", SteamHosts.WEB), "plaintext must not pass")
         // The two sets are separate on purpose: the settoken secrets have no business on the Web API host,

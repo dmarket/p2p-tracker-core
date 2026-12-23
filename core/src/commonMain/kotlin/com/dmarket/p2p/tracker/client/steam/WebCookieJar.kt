@@ -5,6 +5,7 @@ import com.dmarket.p2p.tracker.port.host.SteamCookieStoreException
 import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.http.HttpHeaders
 import io.ktor.http.Url
+import io.ktor.util.AttributeKey
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -47,6 +48,9 @@ class WebCookieJar(private val store: SteamCookieStore) {
     }
 }
 
+/** Set on a call whose `Set-Cookie` the store could not keep. */
+internal val SetCookieLost = AttributeKey<Unit>("SteamSetCookieLost")
+
 /**
  * Sends the [WebCookieJar]'s cookies with every request and saves every `Set-Cookie` back into it. Installed on the
  * mobile Steam client in place of the engine's own cookie store, which stays off: cookies live in the core's store
@@ -62,8 +66,9 @@ internal fun webCookiesPlugin(jar: WebCookieJar) = createClientPlugin("SteamWebC
             jar.save(response.call.request.url, response.headers.getAll(HttpHeaders.SetCookie).orEmpty())
         } catch (_: SteamCookieStoreException) {
             // Steam has answered and its answer stands: a create it made must not read as one that never left (the
-            // offer writers take this exception as "not sent"), nor as a failure. The cookies are lost; a refresh
-            // verifies its own by reading the store back.
+            // offer writers take this exception as "not sent"), nor as a failure. The cookies are lost, which only a
+            // session refresh has to know.
+            response.call.attributes.put(SetCookieLost, Unit)
         }
     }
 }

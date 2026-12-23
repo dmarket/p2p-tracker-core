@@ -878,13 +878,21 @@ class P2pTracker(
 
     /** Reads [s]'s Steam session state into [state]; under [s]'s cycle lock. */
     private suspend fun publishSteamSession(s: Session): SteamWebSessionState {
+        tellSteamSessionFailure(s)
         val steamSession = s.loop.steamSessionState()
         mutableState.update { it.copy(block = s.loop.blockingState, steamSession = steamSession).withSteamSessionFromBlock() }
         return steamSession
     }
 
+    /** A renewal of the Steam session that did not land, or landed without its store half, for the host's logs. */
+    private suspend fun tellSteamSessionFailure(s: Session) {
+        val reason = s.loop.takeSteamSessionFailure() ?: return
+        emitQuietly(LifecycleEvent.SteamReadFailed("session", reason))
+    }
+
     /** What only the loop knows, read after each cycle; deals the last heartbeat no longer tracks drop out. */
     private suspend fun refresh(s: Session) {
+        tellSteamSessionFailure(s)
         val steamSession = s.loop.steamSessionState()
         val tracked = s.loop.trackedDealIds
         val checked = watchedAt
@@ -919,7 +927,8 @@ class P2pTracker(
             dealId.value in probe.proofFailed -> UpdateFailure.NOTARY
             dealId.value in probe.proofUndelivered -> UpdateFailure.DMARKET
             dealId.value in probe.proofRefused -> UpdateFailure.PROOF_REFUSED
-            probe.steamReadFailed -> UpdateFailure.STEAM
+            // The read's 401/403 may have ended the session after the cycle got its credential.
+            probe.steamReadFailed -> if (loop.needsReLogin) UpdateFailure.STEAM_SESSION else UpdateFailure.STEAM
             dealId.value in probe.reportFailed -> UpdateFailure.DMARKET
             probe.failed -> UpdateFailure.OTHER
             else -> null
@@ -945,7 +954,7 @@ class P2pTracker(
             !run.completed -> WakeOutcome.failed(WakeCause.BUDGET)
             block == TrackerBlock.STEAM_SESSION_MISSING || block == TrackerBlock.STEAM_ACCOUNT_MISMATCH ->
                 WakeOutcome.failed(WakeCause.STEAM_SESSION)
-            loop.steamCredentialUnavailable && loop.needsReLogin -> WakeOutcome.failed(WakeCause.STEAM_SESSION)
+            (loop.steamCredentialUnavailable || probe.steamReadFailed) && loop.needsReLogin -> WakeOutcome.failed(WakeCause.STEAM_SESSION)
             block == TrackerBlock.DM_SESSION_MISSING -> WakeOutcome.failed(WakeCause.AUTH)
             block != TrackerBlock.NONE || !probe.heartbeat || probe.dmarketRateLimited -> WakeOutcome.failed(WakeCause.NETWORK)
             // No Steam credential this time (a refresh that failed on the network), or a leased write left undone or
@@ -1069,9 +1078,10 @@ class P2pTracker(
         try {
             eventObserver.onEvent(event)
         } catch (e: CancellationException) {
-            throw e
+            // The caller was cancelled (rethrow) or the observer was, by a timeout of its own (the host's failure).
+            currentCoroutineContext().ensureActive()
         } catch (_: Throwable) {
-            // A host observer's failure is the host's; the wake still syncs.
+            // A host observer's failure is the host's; the tracker goes on.
         }
     }
 

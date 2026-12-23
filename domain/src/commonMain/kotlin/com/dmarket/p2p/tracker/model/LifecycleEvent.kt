@@ -183,7 +183,9 @@ sealed interface LifecycleEvent {
      * A Steam read axis threw and its result was substituted with an empty read for this cycle. Auth
      * failures self-heal via the refreshing read client / re-login signal; this surfaces a *persistent*
      * non-auth failure (5xx, parse error) that would otherwise produce silent no-op ticks. [axis] =
-     * `offer`/`history`/`history-trade` (the single-trade fallback read); [reason] is the failure message.
+     * `offer`/`history`/`history-trade` (the single-trade fallback read), or `session` on mobile: the renewal of the
+     * Steam session did not land. [reason] is the failure message; for `session` it starts with `Steam session ended: `
+     * only when the session is lost and needs a Steam sign-in, and any other is tried again.
      */
     data class SteamReadFailed(val axis: String, val reason: String? = null) : LifecycleEvent
 

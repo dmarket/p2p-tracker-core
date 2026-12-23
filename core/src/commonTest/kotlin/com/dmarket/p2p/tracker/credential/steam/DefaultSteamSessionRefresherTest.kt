@@ -4,6 +4,7 @@ import com.dmarket.p2p.tracker.model.SteamId
 import com.dmarket.p2p.tracker.model.steam.SteamSessionCookie
 import com.dmarket.p2p.tracker.port.SessionRefreshOutcome
 import com.dmarket.p2p.tracker.port.WebCookie
+import com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionState
 import com.dmarket.p2p.tracker.support.FakeClock
 import com.dmarket.p2p.tracker.support.FakeSteamWebSessionGateway
@@ -242,6 +243,18 @@ class DefaultSteamSessionRefresherTest {
         val outcome = refresher.refreshSession()
 
         assertEquals(SessionRefreshOutcome.FAILED, outcome)
+        assertTrue(gw.setTokenPosts().isEmpty())
+    }
+
+    @Test
+    fun a_failed_store_refresh_still_reports_FAILED_on_the_web() = runTest {
+        val gw = FakeSteamWebSessionGateway(ajaxRefreshBody = flatAjaxBody)
+        val storeFails = object : SteamWebSessionGateway by gw {
+            override suspend fun postFormWithSession(url: String, form: Map<String, String>): String? =
+                if (form["redir"] == "https://store.steampowered.com") error("HTTP 503") else gw.postFormWithSession(url, form)
+        }
+
+        assertEquals(SessionRefreshOutcome.FAILED, DefaultSteamSessionRefresher(storeFails, clock).refreshSession())
         assertTrue(gw.setTokenPosts().isEmpty())
     }
 

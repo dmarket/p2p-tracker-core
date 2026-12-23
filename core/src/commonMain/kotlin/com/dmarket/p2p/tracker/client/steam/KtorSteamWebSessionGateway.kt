@@ -2,9 +2,12 @@ package com.dmarket.p2p.tracker.client.steam
 
 import com.dmarket.p2p.tracker.client.HttpStatusException
 import com.dmarket.p2p.tracker.client.suppressResponseBodyCapture
+import com.dmarket.p2p.tracker.credential.steam.DefaultSteamSessionRefresher.Companion.REDIR_FIELD
+import com.dmarket.p2p.tracker.credential.steam.DefaultSteamSessionRefresher.Companion.REFRESH_PATH
 import com.dmarket.p2p.tracker.port.SteamSessionRefusedException
 import com.dmarket.p2p.tracker.port.TransientSessionException
 import com.dmarket.p2p.tracker.port.WebCookie
+import com.dmarket.p2p.tracker.port.host.SteamCookieStoreException
 import com.dmarket.p2p.tracker.port.steam.SteamWebSessionGateway
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
@@ -32,7 +35,8 @@ import kotlin.coroutines.cancellation.CancellationException
  * refreshed (`redir` of `ajaxrefresh`, the host of a `settoken`). Steam refuses a cross-site POST without them.
  *
  * Non-OK statuses and transport failures throw [TransientSessionException], per the port's contract, except 401 and
- * 403: Steam refused the request, so they throw [SteamSessionRefusedException].
+ * 403: Steam refused the request, so they throw [SteamSessionRefusedException]. A non-OK status is the exception's cause
+ * ([HttpStatusException]); with no such cause Steam did not answer, or its cookies could not be stored.
  */
 class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val jar: WebCookieJar) : SteamWebSessionGateway {
     override suspend fun readCookie(domain: String, name: String): WebCookie? =
@@ -44,7 +48,9 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
     override suspend fun getWithSession(url: String): String? = call { httpClient.get(url) { browserHeaders(originOf(url)) } }
 
     override suspend fun postFormWithSession(url: String, form: Map<String, String>): String? = call {
-        val origin = form[REDIR]?.let(::originOf) ?: originOf(url)
+        // Only ajaxrefresh names the refreshed domain in `redir`. The settoken form echoes Steam's answer, whose `redir` is empty.
+        val redir = form[REDIR_FIELD].takeIf { Url(url).encodedPath == REFRESH_PATH }
+        val origin = originOf(redir ?: url)
         httpClient.submitForm(url, parameters { form.forEach { (key, value) -> append(key, value) } }) {
             browserHeaders(origin)
         }
@@ -58,15 +64,19 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
     }
 
     private suspend fun call(request: suspend () -> HttpResponse): String = try {
-        request().bodyAsText()
+        val response = request()
+        if (response.call.attributes.contains(SetCookieLost)) throw SteamCookieStoreException("the answer's cookies were not stored")
+        response.bodyAsText()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         if (e is HttpStatusException && (e.statusCode == 401 || e.statusCode == 403)) {
             throw SteamSessionRefusedException("Steam refused the session request: HTTP ${e.statusCode}")
         }
-        // The sanitized client throws on a non-2xx with no URL secret or body in the message; keep only its type.
-        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}")
+        // The sanitized client throws on a non-2xx with no URL secret or body in the message; keep only its type and status.
+        val status = e as? HttpStatusException
+        val code = status?.let { " HTTP ${it.statusCode}" }.orEmpty()
+        throw TransientSessionException("Steam session request failed: ${e::class.simpleName}$code", status)
     }
 
     private fun rootOf(domain: String): Url = Url("https://${domain.lowercase()}/")
@@ -75,6 +85,5 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
 
     private companion object {
         const val SESSION_COOKIE = "steamLoginSecure"
-        const val REDIR = "redir"
     }
 }

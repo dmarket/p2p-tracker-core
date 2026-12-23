@@ -968,8 +968,16 @@ class TradeTrackerLoop(
         return released.isNotEmpty()
     }
 
-    /** Emit a lifecycle event to the (optional) observer; never lets a sink failure break the cycle. */
+    /**
+     * Emit a lifecycle event to the (optional) observer; never lets a sink failure break the cycle.
+     *
+     * Mobile: every failed Steam read passes here, and its 401/403 may have ended the session. That is recorded first, so
+     * [blockingState] says it in this very cycle.
+     */
     private suspend fun emit(event: LifecycleEvent) {
+        if (event is LifecycleEvent.SteamReadFailed && config.steamSessionInVault && credentials.sessionMissing) {
+            setSteamSessionMissing(true)
+        }
         if (eventObserver !== NoOpEventObserver) runCatching { eventObserver.onEvent(event) }
     }
 
@@ -1448,6 +1456,9 @@ class TradeTrackerLoop(
      */
     val needsReLogin: Boolean get() = credentials.lastRefreshFailedLoggedOut
 
+    /** Why the Steam session's last renewal did not land, told once (mobile only). */
+    fun takeSteamSessionFailure(): String? = credentials.takeSessionFailure()
+
     /**
      * `true` if the last DMarket marketplace-credential refresh failed because no authenticated
      * `dmarket.com` session was available. Always `false` when no [MarketplaceCredentialProvider] was
@@ -1526,7 +1537,8 @@ class TradeTrackerLoop(
     /**
      * Backing field for [steamSessionMissing]: set at the Steam-credential gate in [runOnce] when the
      * provider reports corroborated proof that there is no Steam web session
-     * ([SteamCredentialProvider.sessionMissing]), cleared the moment a credential is acquired again.
+     * ([SteamCredentialProvider.sessionMissing]), and on mobile by a failed Steam read that ended the session ([emit]);
+     * cleared the moment a credential is acquired again.
      * Mutated only inside [runOnce] under [cycleMutex].
      *
      * Written through to [loopState] (best-effort), because unlike every other blocking input this one
@@ -4469,6 +4481,16 @@ class TradeTrackerLoop(
     }
 
     /**
+     * Mobile: the credential that replaced [credential] during the cycle's reads (Steam rejected its token and the session
+     * was renewed), if it is the same account's; else [credential]. No network.
+     */
+    private suspend fun currentCredential(credential: SteamCredential): SteamCredential {
+        if (!config.steamSessionInVault) return credential
+        val stored = runCatchingUnlessCancelled { credentials.stored() }.getOrNull()
+        return stored?.takeIf { it.subjectSteamId == credential.subjectSteamId } ?: credential
+    }
+
+    /**
      * One notary session for [binding]: the proof, or `null` when it failed, in which case the attempt has already had its
      * say. See [mintAndSubmit] for why the failure handling lives here and nowhere else.
      */
@@ -4481,7 +4503,8 @@ class TradeTrackerLoop(
         demanded: Boolean,
         attemptStartedAt: () -> Instant,
     ): ProofSubmission? {
-        val outcome = runCatching { notary.proveTransition(binding, source, credential) }
+        val current = currentCredential(credential)
+        val outcome = runCatching { notary.proveTransition(binding, source, current) }
         if (spentNotarySession(outcome.exceptionOrNull())) onNotarySession?.invoke(binding.dealId)
         return outcome.getOrElse { failure ->
             // Withdrawn by this loop as the slot was granted: said once, as ProofSuppressed, and no failure of any kind.

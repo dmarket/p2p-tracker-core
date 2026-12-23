@@ -385,6 +385,9 @@ class FakeNotaryProver(private val payload: String = "proof-bytes") : NotaryProv
      */
     val provenTradeIds = mutableListOf<TradeId?>()
 
+    /** The Steam token each proof was made with. */
+    val provenTokens = mutableListOf<String>()
+
     /**
      * Fail *generation* rather than delivery — the WASM prover's own failure mode (a refused notary
      * handshake, a torn-down offscreen document, an MPC abort), which the marketplace fake cannot stand in
@@ -419,6 +422,7 @@ class FakeNotaryProver(private val payload: String = "proof-bytes") : NotaryProv
         proven += binding.dealId to source
         provenOnlineBudgets += binding.minOnlineBudget
         provenTradeIds += binding.tradeId
+        provenTokens += credential.token
         return proveRead(binding, source.defaultProvenReadKind, credential)
     }
 }
