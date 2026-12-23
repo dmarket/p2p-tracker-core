@@ -1,0 +1,30 @@
+---
+# Every test task of `./gradlew check`; a test atom is one Gradle test task (:core:jvmTest). The same commonTest
+# class runs in up to three of them, so a class name would not say which run failed. Tasks are found from the
+# source sets: a module with src/commonTest has the JVM and Node ones, and one that ships as a Maven artifact
+# (dmarket.kmp.published) also has the Android host one. A test task this misses still runs, in the Check step of
+# config.yml, which leaves out only the tasks listed here.
+name: tests
+discover: |
+  for dir in */src/commonTest; do
+    module="${dir%%/*}"
+    echo ":$module:jvmTest"
+    echo ":$module:jsNodeTest"
+    if grep -q 'id("dmarket.kmp.published")' "$module/build.gradle.kts"; then echo ":$module:testAndroidHostTest"; fi
+  done
+# Gradle writes its JUnit XML per task and names no file in it, so each report is copied with its task as the
+# `file` of every test case: that is how a result finds its atom (timings, rerun of failed tests).
+run: |
+  status=0
+  ./gradlew --continue --stacktrace << test.atoms >> || status=$?
+  mkdir -p "<< outputs.junit-directory >>"
+  for atom in << test.atoms >>; do
+    module="${atom#:}"; task="${module#*:}"; module="${module%%:*}"
+    for report in "$module/build/test-results/$task"/*.xml; do
+      [ -f "$report" ] || continue
+      sed "s|^\( *\)<testcase |\1<testcase file=\"$atom\" |" "$report" > "<< outputs.junit-directory >>/$module-$task-${report##*/}"
+    done
+  done
+  exit "$status"
+options:
+  store-test-results: true
