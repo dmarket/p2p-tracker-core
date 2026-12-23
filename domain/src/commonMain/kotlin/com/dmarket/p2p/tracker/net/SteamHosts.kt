@@ -37,6 +37,8 @@ object SteamHosts {
         val afterScheme = url.substring(schemeEnd + 3)
         val end = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
         val authority = if (end < 0) afterScheme else afterScheme.substring(0, end)
+        // Parsers disagree on a backslash here (some end the host at it), so the host checked could differ from the one called.
+        if ('\\' in authority) return null
         val host = authority.substringAfterLast('@').substringBefore(':').lowercase()
         return host.ifEmpty { null }
     }
