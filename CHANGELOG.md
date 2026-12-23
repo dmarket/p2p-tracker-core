@@ -14,20 +14,22 @@ GitHub Release.
 
 ## [Unreleased]
 
+## [2.0.2-beta] - 2026-12-23
+
 ### Fixed
 
-- Mobile: a Steam session is renewed again before and after its token expires. Steam refused every renewal because `settoken` was sent with `Origin: http://localhost` (DMA-1534).
-- A Steam URL with a backslash before its path is refused, so session secrets cannot reach another host through it.
-- The mobile tracker now sends `reversalInitiatorSteamId` with a reversal it reports, as the web tracker does.
-- Mobile: a Steam session that Steam ended before its token expired is now renewed, or reads `GONE` when Steam refuses, so the app asks for a Steam sign-in instead of failing every status update.
-- Mobile: a Steam session renewal that did not land is now reported as `SteamReadFailed("session")` with its reason. The reason starts with `Steam session ended: ` only when the user must sign in to Steam again.
-- Mobile: a Steam session whose renewal Steam answered three times without renewing it, or which Steam rejected twice with no way to renew it, now reads `GONE`, so the app asks for a Steam sign-in.
-- Mobile: in the last hour of a Steam token, failed renewals now pause between attempts and stop after three that Steam answered, instead of repeating on every cycle.
-- Mobile: a Steam session renewal that got no answer from Steam (no network, a timeout) is tried again after a pause and never ends the session.
-- Mobile: a Steam session is now renewed, and not ended, when only `store.steampowered.com` fails to renew. `SteamReadFailed("session")` then has a reason that starts with `store: `.
-- Mobile: a cancellation or a timeout inside the host's own `EventObserver` no longer stops a tracker cycle or fails `checkSteamSession` and `importSteamSession`.
-- Mobile: `acceptDeal` is no longer sent when its sync finds the Steam session ended, and a wake that ends the same way reports `STEAM_SESSION`.
-- Mobile: a proof made right after the Steam session was renewed now uses the new session instead of failing on the old one.
+- Mobile: a Steam session is renewed again before and after its token expires (DMA-1534).
+- A Steam URL with a backslash before its path is refused.
+- Mobile: a reversal report now carries `reversalInitiatorSteamId`.
+- Mobile: a Steam session that Steam ends before its token expires is renewed, or reads `GONE` so the app can ask for a Steam sign-in.
+- Mobile: a failed Steam session renewal is reported as `SteamReadFailed("session")` with its reason. A reason that starts with `Steam session ended: ` means the user must sign in to Steam again.
+- Mobile: a Steam session reads `GONE` after Steam answers three renewals without renewing it, or rejects it twice when it cannot be renewed.
+- Mobile: in the last hour of a Steam token, failed renewals pause between attempts and stop after three that Steam answered.
+- Mobile: a Steam session renewal that got no answer from Steam is retried and never ends the session.
+- Mobile: a Steam session stays alive when only `store.steampowered.com` fails to renew it. `SteamReadFailed("session")` then has a reason that starts with `store: `.
+- Mobile: a cancellation or a timeout inside the host's `EventObserver` no longer stops a tracker cycle or fails `checkSteamSession` and `importSteamSession`.
+- Mobile: `acceptDeal` is not sent when its sync finds the Steam session ended, and a wake that ends this way reports `STEAM_SESSION`.
+- Mobile: a proof made right after a Steam session renewal uses the new session.
 
 ## [2.0.1-beta] - 2026-12-15
 
@@ -801,7 +803,8 @@ behind a host-supplied proving context and stays inert until the backend flips p
   than the token — the claims are what actually distinguish "wrong scope", "expired" and "transport
   problem", so redaction costs no diagnostic power.
 
-[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.1-beta...HEAD
+[Unreleased]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.2-beta...HEAD
+[2.0.2-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.1-beta...v2.0.2-beta
 [2.0.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v2.0.0-beta...v2.0.1-beta
 [2.0.0-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.1-beta...v2.0.0-beta
 [1.6.1-beta]: https://github.com/dmarket/p2p-tracker-core/compare/v1.6.0-beta...v1.6.1-beta
