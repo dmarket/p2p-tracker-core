@@ -501,7 +501,7 @@ class DefaultSteamSessionRefresher(
         // POST with `redir` as a FORM FIELD — the shape Steam's own login page and every reference client
         // use. Sending it as a GET query string is answered `{"success":false,"error":8}` (InvalidParam),
         // measured back-to-back against this call on one live session: the GET failed, the POST succeeded.
-        val body = gateway.postFormWithSession("$loginBaseUrl/jwt/ajaxrefresh", mapOf("redir" to redir))
+        val body = gateway.postFormWithSession("$loginBaseUrl$REFRESH_PATH", mapOf(REDIR_FIELD to redir))
         if (redir == communityBaseUrl && SteamRefreshResponseParser.refused(body)) {
             failure = RENEWAL_REFUSED
             onCommunityRefused()
@@ -596,6 +596,10 @@ class DefaultSteamSessionRefresher(
 
         /** The durable refresh cookie on the login host; only its presence is read ([expiredRemint]). */
         const val REFRESH_COOKIE = "steamRefresh_steam"
+
+        /** The `ajaxrefresh` path and its form field for the refreshed domain; the mobile gateway takes `Origin` from it. */
+        const val REFRESH_PATH = "/jwt/ajaxrefresh"
+        const val REDIR_FIELD = "redir"
 
         /** Failed renewals of one token before it is given up on, and the pauses between them (owner, 2026-12-22). */
         private const val MAX_ATTEMPTS = 3

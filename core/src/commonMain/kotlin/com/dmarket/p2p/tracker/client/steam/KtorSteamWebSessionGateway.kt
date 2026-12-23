@@ -2,6 +2,8 @@ package com.dmarket.p2p.tracker.client.steam
 
 import com.dmarket.p2p.tracker.client.HttpStatusException
 import com.dmarket.p2p.tracker.client.suppressResponseBodyCapture
+import com.dmarket.p2p.tracker.credential.steam.DefaultSteamSessionRefresher.Companion.REDIR_FIELD
+import com.dmarket.p2p.tracker.credential.steam.DefaultSteamSessionRefresher.Companion.REFRESH_PATH
 import com.dmarket.p2p.tracker.port.SteamSessionRefusedException
 import com.dmarket.p2p.tracker.port.TransientSessionException
 import com.dmarket.p2p.tracker.port.WebCookie
@@ -47,7 +49,7 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
 
     override suspend fun postFormWithSession(url: String, form: Map<String, String>): String? = call {
         // Only ajaxrefresh names the refreshed domain in `redir`. The settoken form echoes Steam's answer, whose `redir` is empty.
-        val redir = form[REDIR].takeIf { Url(url).encodedPath == REFRESH_PATH }
+        val redir = form[REDIR_FIELD].takeIf { Url(url).encodedPath == REFRESH_PATH }
         val origin = originOf(redir ?: url)
         httpClient.submitForm(url, parameters { form.forEach { (key, value) -> append(key, value) } }) {
             browserHeaders(origin)
@@ -83,7 +85,5 @@ class KtorSteamWebSessionGateway(private val httpClient: HttpClient, private val
 
     private companion object {
         const val SESSION_COOKIE = "steamLoginSecure"
-        const val REDIR = "redir"
-        const val REFRESH_PATH = "/jwt/ajaxrefresh"
     }
 }
